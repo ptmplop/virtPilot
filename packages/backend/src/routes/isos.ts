@@ -11,6 +11,7 @@ import type { StorageDir } from '../services/storageDirService.js';
 import { checkUrl, Downloads, firstBytes, folderOf, intoNewFile, isTrue, receiveFile, withUpload } from '../services/arrivalService.js';
 import { assertIsoFree } from '../services/diskUseService.js';
 import { runInto } from '../services/safeExec.js';
+import { isoFilename } from '../lib/arrivalNames.js';
 import { validateFilename } from '../lib/validate.js';
 import { whileThereIsRoom } from '../lib/diskRoom.js';
 import { badRequest, HttpError, sendFailure } from '../lib/httpError.js';
@@ -19,15 +20,6 @@ import { arrivingName } from '../lib/moveFile.js';
 export const isosRouter = Router();
 
 const downloads = new Downloads('iso');
-
-/** What an ISO will be called, from a name that may be of an archive it is in: debian.iso.gz and debian.tar.gz both become debian.iso. */
-export function isoFilename(raw: string): string {
-  const name = `${path.basename(raw.trim()).replace(/\.(?:tar\.gz|tgz|gz)$/i, '').replace(/\.iso$/i, '')}.iso`;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,240}$/.test(name)) {
-    throw badRequest('An ISO\'s file name must start with a letter or number and contain only letters, numbers, dots, hyphens and underscores.');
-  }
-  return name;
-}
 
 // Cap on the *decompressed* size of an upload. The upload's own limit is on the
 // bytes on the wire, so without this a few-MB gzip bomb can fill the volume that

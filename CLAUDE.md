@@ -189,6 +189,8 @@ shellcheck bootstrap.sh install.sh update.sh uninstall.sh scripts/*.sh
   validators, XML generation, rule building, schedule arithmetic, chain
   resolution. Anything that shells out to `virsh`/`qemu-img` is proved on real
   hardware via [QA.md](QA.md) instead; mocking libvirt would test the mock.
+- **They have to pass without root**, as in CI. A test must not load what makes folders under `/var/lib/virtpilot` as
+  it loads (the upload routes do): as root it passes, and leaves the folder behind. What it is about goes in `lib/`.
 - `tsconfig.json` excludes `*.test.ts` so tests never reach `dist/`;
   `tsconfig.test.json` is what typechecks them. CI fails if a test file appears
   in the build output.

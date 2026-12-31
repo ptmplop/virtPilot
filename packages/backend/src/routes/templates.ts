@@ -6,25 +6,13 @@ import type { StorageDir } from '../services/storageDirService.js';
 import { checkUrl, Downloads, folderOf, isTrue, receiveFile, withUpload } from '../services/arrivalService.js';
 import { assertTemplateFree } from '../services/diskUseService.js';
 import { saveUserSettings } from '../services/userSettingsService.js';
+import { templateFilename } from '../lib/arrivalNames.js';
 import { validateFilename } from '../lib/validate.js';
 import { badRequest, failureOf, sendFailure } from '../lib/httpError.js';
 
 export const templatesRouter = Router();
 
 const downloads = new Downloads('template');
-
-/**
- * What an image will be called. Only .qcow2 and .img are listed, so anything else gets the first
- * of those on the end: what is inside has to be qcow2 whatever it was called.
- */
-export function templateFilename(raw: string): string {
-  const name = path.basename(raw.trim()).replace(/\.(qcow2|img)$/i, (ext) => ext.toLowerCase());
-  const listed = /\.(?:qcow2|img)$/.test(name) ? name : `${name}.qcow2`;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,240}$/.test(listed)) {
-    throw badRequest('A template\'s file name must start with a letter or number and contain only letters, numbers, dots, hyphens and underscores.');
-  }
-  return listed;
-}
 
 /** Checks an image that has fully arrived and puts it in its place, with its display name if it has one. */
 async function accept(arrived: string, dir: StorageDir, filename: string, displayName: unknown, overwrite: boolean): Promise<void> {

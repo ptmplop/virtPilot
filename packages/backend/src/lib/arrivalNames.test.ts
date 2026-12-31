@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isoFilename } from './isos.js';
-import { templateFilename } from './templates.js';
+import { isoFilename, templateFilename } from './arrivalNames.js';
 
 describe('what a file that arrives is called', () => {
   it('gives an ISO the name of what is in its archive', () => {
