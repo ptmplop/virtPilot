@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cn } from '@/lib/cn';
 
 interface MetricChartProps {
   data: number[];
@@ -280,7 +281,8 @@ export function MetricChart({
           return (
             <span
               key={idx}
-              className="nums absolute top-1 whitespace-nowrap text-[11px] text-muted-foreground"
+              // A phone has room for three of the five: times with seconds would run into each other.
+              className={cn('nums absolute top-1 whitespace-nowrap text-[11px] text-muted-foreground', i % 2 === 1 && 'max-sm:hidden')}
               style={{ left: `${left}%`, transform }}
             >
               {formatX(ts)}

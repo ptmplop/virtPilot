@@ -19,6 +19,10 @@ describe('a NIC on a NAT network', () => {
     expect(yaml).not.toContain('mtu');
     expect(yaml).not.toContain('optional');
   });
+
+  it('is known by its MAC address, which a copy of the VM does not share', () => {
+    expect(buildNetworkConfig([nicCloudInitFor(network({}), MAC, true)])).toContain('dhcp-identifier: mac');
+  });
 });
 
 describe('a NIC on a VXLAN', () => {

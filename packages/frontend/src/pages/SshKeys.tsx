@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { Check, KeyRound, Plus, Trash2, X } from 'lucide-react';
-import axios from 'axios';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Spinner } from '@/components/ui/Spinner';
+import { apiErrorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { useSshKeys, useAddSshKey, useDeleteSshKey } from '@/hooks/useSshKeys';
 
@@ -26,8 +27,7 @@ function AddKeyForm({ onDone }: { onDone: () => void }) {
       onDone();
     } catch (err) {
       // The server says why (not an OpenSSH key, or already saved under another name).
-      const reason = axios.isAxiosError(err) ? (err.response?.data as { error?: string } | undefined)?.error : undefined;
-      toast.error(reason ?? 'Failed to add SSH key');
+      toast.error(apiErrorMessage(err, 'Failed to add SSH key'), { duration: 10_000 });
     }
   };
 
@@ -99,8 +99,8 @@ function KeyRow({ id, name, publicKey, createdAt }: { id: string; name: string; 
     try {
       await deleteKey.mutateAsync(id);
       toast.success(`Key "${name}" removed`);
-    } catch {
-      toast.error('Failed to remove key');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to remove key'), { duration: 10_000 });
     }
   };
 
@@ -148,7 +148,7 @@ function KeyRow({ id, name, publicKey, createdAt }: { id: string; name: string; 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function SshKeysPage() {
-  const { data: keys, isLoading } = useSshKeys();
+  const { data: keys, isLoading, error, refetch } = useSshKeys();
   const [showForm, setShowForm] = useState(false);
 
   return (
@@ -171,7 +171,9 @@ export function SshKeysPage() {
             <div className="flex items-center justify-center py-12">
               <Spinner className="h-5 w-5 text-muted-foreground" />
             </div>
-          ) : !keys?.length ? (
+          ) : !keys ? (
+            <LoadFailed what="SSH keys" error={error} onRetry={refetch} />
+          ) : !keys.length ? (
             <div className="flex flex-col items-center justify-center py-20 text-center">
               <KeyRound className="mb-3 h-5 w-5 text-muted-foreground" />
               <p className="text-sm font-semibold text-foreground">No SSH keys saved</p>

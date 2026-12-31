@@ -1,18 +1,11 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import type { TemplateSetItem } from '@/data/templateSets';
+import type { DownloadJob } from '@/types';
 
-interface JobState {
-  filename: string;
-  bytesDownloaded: number;
-  totalBytes: number;
-  status: 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
-  error?: string;
-}
-
-interface ActiveJob {
+export interface ActiveJob {
   jobId: string;
-  job: JobState;
+  job: DownloadJob;
 }
 
 // Per-item state for the starter template-set bulk download. Lives in the
@@ -24,7 +17,7 @@ export interface TemplateBulkState {
   total: number;
   current: TemplateSetItem;
   jobId: string | null;      // backend job id (for cancel)
-  job: JobState | null;      // latest poll result for the current item
+  job: DownloadJob | null;      // latest poll result for the current item
   succeeded: number;
   failed: number;
 }
@@ -44,13 +37,11 @@ interface UploadProgressState {
   setTemplateUploadPct: (pct: number | null) => void;
   setTemplateUploadName: (name: string) => void;
   setTemplateActiveJob: (job: ActiveJob | null) => void;
-  updateTemplateActiveJob: (updater: (prev: ActiveJob | null) => ActiveJob | null) => void;
   setTemplateUploadAbort: (fn: (() => void) | null) => void;
 
   setIsoUploadPct: (pct: number | null) => void;
   setIsoUploadName: (name: string) => void;
   setIsoActiveJob: (job: ActiveJob | null) => void;
-  updateIsoActiveJob: (updater: (prev: ActiveJob | null) => ActiveJob | null) => void;
   setIsoUploadAbort: (fn: (() => void) | null) => void;
 
   setTemplateBulk: (b: TemplateBulkState | null) => void;
@@ -82,15 +73,11 @@ export const useUploadProgressStore = create<UploadProgressState>()(
       setTemplateUploadPct: (pct) => set({ templateUploadPct: pct }),
       setTemplateUploadName: (name) => set({ templateUploadName: name }),
       setTemplateActiveJob: (job) => set({ templateActiveJob: job }),
-      updateTemplateActiveJob: (updater) =>
-        set((s) => ({ templateActiveJob: updater(s.templateActiveJob) })),
       setTemplateUploadAbort: (fn) => set({ templateUploadAbort: fn }),
 
       setIsoUploadPct: (pct) => set({ isoUploadPct: pct }),
       setIsoUploadName: (name) => set({ isoUploadName: name }),
       setIsoActiveJob: (job) => set({ isoActiveJob: job }),
-      updateIsoActiveJob: (updater) =>
-        set((s) => ({ isoActiveJob: updater(s.isoActiveJob) })),
       setIsoUploadAbort: (fn) => set({ isoUploadAbort: fn }),
 
       setTemplateBulk: (b) => set({ templateBulk: b }),

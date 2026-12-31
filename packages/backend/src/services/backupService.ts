@@ -3,17 +3,34 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { config, VERSION } from '../config.js';
-import { getUserSettings } from './userSettingsService.js';
-import { findVm, getVmInfo, getVmXml, getVmDisks, heldBecause, parseInterfacesFromXml, refreshDomainBackingChain } from './vmService.js';
-import { getVmMeta, type VmMeta } from './vmMetaService.js';
+import { isImage } from '../lib/domainDisks.js';
+import { conflict, failureForLog, failureOf, HttpError, notFound } from '../lib/httpError.js';
+import { makeFolder } from '../lib/makeFolder.js';
+import { arrivingName } from '../lib/moveFile.js';
+import { plainDashes } from '../lib/plainDashes.js';
+import { replaceFile } from '../lib/jsonFile.js';
+import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
+import { layerTarget } from '../lib/snapshotChain.js';
+import { validateVmUuid } from '../lib/validate.js';
+import { assertCopiesFit } from './copyRoom.js';
+import { copyVmDisks, type CopyMethod, type DiskCopyOptions, type DiskCopyResult, type DiskCopySpec } from './diskCopyService.js';
+import { fileExists } from './diskChain.js';
+import { ALL_DAY, dropSavedMemory, findVm, getVmXml, isLive, listDomains, needVm, readDefinitions, type VmBasics } from './domain.js';
+import { assertNothingBuiltOn, forgetCachedChain, mergeEverything, settleLayers } from './imageLayers.js';
+import * as libvirtBackup from './libvirtBackupService.js';
 import { appendLog } from './logService.js';
 import { qemuImg } from './safeExec.js';
-import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
-import { validateVmUuid } from '../lib/validate.js';
-import { plainDashes } from '../lib/plainDashes.js';
-import * as storageDirService from './storageDirService.js';
-import * as libvirtBackup from './libvirtBackupService.js';
-import { copyVmDisks, type CopyMethod, type DiskCopySpec } from './diskCopyService.js';
+import { namesOf, readSnapshots } from './snapshotRecords.js';
+import { assertFileReady } from './storageDirService.js';
+import { assertFolderReady, backupFolder, canRead, diskModes, folderHealth, openToQemu, openWayTo } from './storageHealth.js';
+import { makeImage } from './storageService.js';
+import type { TraceEntry } from './traceService.js';
+import { getUserSettings } from './userSettingsService.js';
+import { copyNvram, nvramOf } from './nvram.js';
+import { copyNames, planCopy } from './vmDisks.js';
+import { HOLD_DISKS, HOLD_EVERYTHING, HOLD_FROM_CHANGE, whileHolding } from './vmHold.js';
+import { getVmMeta, type VmMeta } from './vmMetaService.js';
+import { parseInterfacesFromXml } from './vmService.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -24,7 +41,7 @@ export type BackupKind = 'full' | 'incremental';
 export type BackupKindRequest = BackupKind | 'auto';
 
 function deriveConsistency(vmStateAtBackup: string, consistent: boolean): BackupConsistency {
-  if (vmStateAtBackup !== 'running') return 'offline';
+  if (vmStateAtBackup === 'stopped') return 'offline';
   return consistent ? 'app-consistent' : 'crash-consistent';
 }
 export type BackupFrequency = 'hourly' | 'daily' | 'weekly' | 'monthly';
@@ -72,6 +89,7 @@ export interface BackupManifest {
   /** Operator-facing explanations of any fallback taken while copying. */
   notes?: string[];
   consistent: boolean;
+  /** The VM's status, or 'saved' if it was stopped with its memory saved. */
   vmStateAtBackup: string;
   hostname: string;
   vmConfig: {
@@ -79,6 +97,11 @@ export interface BackupManifest {
     memoryMb: number;
   };
   disks: BackupDiskEntry[];
+  /**
+   * The file with a copy of the VM's UEFI variables. In them is how the firmware finds the guest's boot
+   * loader, so without them many a guest installed from an ISO won't boot. Absent before 2.18.0.
+   */
+  nvram?: string;
   nics: Array<{ model: string; mac: string; source: string }>;
   /**
    * VM metadata as of the backup, used to rebuild cloud-init when restoring
@@ -171,6 +194,8 @@ export interface BackupVmSummary {
   // false when the VM has been deleted but its backup metadata directory remains.
   // Lets the UI mark orphan rows as detached and offer a "purge metadata" action.
   vmExists: boolean;
+  /** With no such VM here: the other host its backups were made on, by name. */
+  madeOn?: string;
 }
 
 /** How a schedule decides between full and incremental runs. */
@@ -216,16 +241,15 @@ const vmBackupDir = (vmUuid: string) => path.join(backupRoot(), vmUuid);
 const backupDir = (vmUuid: string, id: string) => path.join(vmBackupDir(vmUuid), id);
 const schedulesFile = () => path.join(config.storageRoot, 'backup-schedules.json');
 
-/** Absolute path of a backup's directory. Exported for the restore-as-new flow. */
-export function getBackupDir(vmUuid: string, id: string): string {
-  return backupDir(vmUuid, id);
-}
-
 function backupId(): string {
   const now = new Date();
   return now.toISOString().replace(/[:\-]/g, '').replace('.', '').slice(0, 15) + 'Z'
     + '-' + crypto.randomBytes(3).toString('hex');
 }
+
+/** What `backupId` makes. Nothing else is a backup, in a request or in a folder of them. */
+export const isBackupId = (id: unknown): id is string => typeof id === 'string' && /^\d{8}T\d{6}Z-[0-9a-f]{6}$/.test(id);
+const isVmFolder = (name: string): boolean => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name);
 
 // ─── Manifest secret handling ────────────────────────────────────────────────
 
@@ -259,8 +283,8 @@ interface BackupInProgressEntry {
   vmName: string;
   startedAt: string;
   triggerType: BackupTrigger;
-  /** Filled in once the id is minted, so scans can skip the directory in flight. */
-  backupId?: string;
+  /** So that scans can skip its directory until it is finished. */
+  backupId: string;
 }
 const backupsInProgress = new Map<string, BackupInProgressEntry>();
 
@@ -268,6 +292,21 @@ export function getBackupsInProgress(): Array<{ vmUuid: string; vmName: string; 
   return Array.from(backupsInProgress.entries()).map(([vmUuid, { vmName, startedAt, triggerType }]) => ({
     vmUuid, vmName, startedAt, triggerType,
   }));
+}
+
+// VMs with a backup being read, for a restore or a check. None of that VM's backups may go meanwhile,
+// by hand or by age: the one being read can stand on any of them.
+const beingRead = new Map<string, number>();
+
+export async function whileReadingBackups<T>(vmUuid: string, work: () => Promise<T>): Promise<T> {
+  beingRead.set(vmUuid, (beingRead.get(vmUuid) ?? 0) + 1);
+  try {
+    return await work();
+  } finally {
+    const left = beingRead.get(vmUuid)! - 1;
+    if (left > 0) beingRead.set(vmUuid, left);
+    else beingRead.delete(vmUuid);
+  }
 }
 
 // ─── Schedule persistence ─────────────────────────────────────────────────────
@@ -278,7 +317,7 @@ export function getBackupsInProgress(): Array<{ vmUuid: string; vmName: string; 
  * Only a genuinely absent file counts as "no schedules". Anything else — a
  * truncated write, a JSON syntax error, EACCES after a botched chown — throws.
  * Swallowing those into `{}` was indistinguishable from an empty store, and the
- * next `saveSchedule` would then persist that emptiness, permanently deleting
+ * next write would then persist that emptiness, permanently deleting
  * every other VM's schedule while the scheduler silently stopped backing
  * anything up. Callers that only display schedules use `readSchedulesForDisplay`.
  */
@@ -316,18 +355,7 @@ export async function readSchedulesForDisplay(): Promise<Record<string, BackupSc
 }
 
 export async function writeSchedules(schedules: Record<string, BackupSchedule>): Promise<void> {
-  // Write-then-rename: a plain writeFile truncates first, so a crash or a full
-  // filesystem mid-write leaves an unparseable store behind. rename(2) within
-  // one directory is atomic, so a reader sees either the old file or the new one.
-  const target = schedulesFile();
-  const tmp = `${target}.${process.pid}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(schedules, null, 2), 'utf8');
-    await fs.rename(tmp, target);
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
+  await replaceFile(schedulesFile(), JSON.stringify(schedules, null, 2));
 }
 
 export async function getSchedule(vmUuid: string): Promise<BackupSchedule | null> {
@@ -340,7 +368,7 @@ export async function getScheduleForDisplay(vmUuid: string): Promise<BackupSched
   return (await readSchedulesForDisplay())[vmUuid] ?? null;
 }
 
-// saveSchedule/deleteSchedule are read-modify-writes of one shared file, and the
+// amendSchedule/deleteSchedule are read-modify-writes of one shared file, and the
 // scheduler fires every due VM concurrently (all schedules created through the
 // dialog default to 02:00, so several really do land in the same tick). Without
 // this, two writers both read the pre-update snapshot and the second silently
@@ -355,10 +383,12 @@ function withScheduleLock<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-export async function saveSchedule(schedule: BackupSchedule): Promise<void> {
+/** Changes some of a VM's schedule. One that was deleted meanwhile stays deleted. */
+export async function amendSchedule(vmUuid: string, changes: Partial<BackupSchedule>): Promise<void> {
   await withScheduleLock(async () => {
     const all = await readSchedules();
-    all[schedule.vmUuid] = schedule;
+    if (!all[vmUuid]) return;
+    all[vmUuid] = { ...all[vmUuid], ...changes };
     await writeSchedules(all);
   });
 }
@@ -367,7 +397,7 @@ export async function saveSchedule(schedule: BackupSchedule): Promise<void> {
  * Builds and stores a VM's schedule with the current stored value in hand,
  * entirely inside the lock.
  *
- * `getSchedule` then `saveSchedule` looks equivalent but is not: the read
+ * `getSchedule` and then a write looks equivalent but is not: the read
  * happens outside the lock, so a scheduler write landing in between is read
  * back stale and written over. That matters for the fields the caller is
  * *preserving* rather than setting — `lastRunAt`, `lastRunStatus`, `lastError`
@@ -391,6 +421,7 @@ export async function updateSchedule(
 export async function deleteSchedule(vmUuid: string): Promise<void> {
   await withScheduleLock(async () => {
     const all = await readSchedules();
+    if (!all[vmUuid]) return;
     delete all[vmUuid];
     await writeSchedules(all);
   });
@@ -434,6 +465,22 @@ export function isSuppressedInFlightDir(
   return dir.why === 'incomplete' && inFlightId !== undefined && dir.id === inFlightId;
 }
 
+/** The folders in one of ours. None if it isn't there, as the first backup makes it, and nothing else is taken for "none". */
+async function foldersIn(dir: string): Promise<string[]> {
+  try {
+    return (await fs.readdir(dir, { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+/** The VMs with backups. What else is in there isn't VirtPilot's: a volume's own `lost+found`, or what a NAS puts in every folder. */
+async function vmsWithBackups(): Promise<string[]> {
+  await assertFolderReady(backupFolder(), { toRead: true });
+  return (await foldersIn(backupRoot())).filter(isVmFolder);
+}
+
 /**
  * Reads every backup manifest under a VM, and reports the directories it could
  * not use rather than silently dropping them.
@@ -446,14 +493,9 @@ export function isSuppressedInFlightDir(
  * cascaded, so one bad read could take the whole chain.
  */
 async function scanManifests(vmUuid: string): Promise<ManifestScan> {
+  await assertFolderReady(backupFolder(), { toRead: true });
   const dir = vmBackupDir(vmUuid);
-  let subdirs: string[];
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    subdirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    return { manifests: [], unusable: [] };
-  }
+  const subdirs = (await foldersIn(dir)).filter(isBackupId);
 
   // The backup this VM is copying right now has no `.complete` marker yet, and
   // reporting it as leftover junk while its progress bar is on screen is both
@@ -494,13 +536,15 @@ async function scanManifests(vmUuid: string): Promise<ManifestScan> {
         // it read as `incomplete` would put a complete backup in front of the
         // sweep's rm -rf.
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return describe('incomplete');
-        return describe('unreadable', `could not check the completion marker: ${String(err).slice(0, 160)}`);
+        return describe('unreadable', `could not check the completion marker: ${failureOf(err).error.slice(0, 160)}`);
       }
       try {
-        const raw = await fs.readFile(path.join(bdir, 'manifest.json'), 'utf8');
-        return JSON.parse(raw) as BackupManifest;
+        const manifest = JSON.parse(await fs.readFile(path.join(bdir, 'manifest.json'), 'utf8')) as BackupManifest;
+        if (!Array.isArray(manifest?.disks)) throw new Error('it lists no disks');
+        // Where it is says which backup it is, whatever it was copied from.
+        return { ...manifest, id: entry, vmUuid };
       } catch (err) {
-        return describe('unreadable', String(err).slice(0, 200));
+        return describe('unreadable', failureOf(err).error.slice(0, 200));
       }
     }),
   );
@@ -520,32 +564,8 @@ async function scanManifests(vmUuid: string): Promise<ManifestScan> {
   return { manifests, unusable };
 }
 
-async function readManifests(vmUuid: string): Promise<BackupManifest[]> {
-  return (await scanManifests(vmUuid)).manifests;
-}
-
-/**
- * Backup directories carrying no usable manifest — leftovers from a run the
- * backend died in the middle of, or a backup whose manifest has gone bad.
- *
- * Exported because nothing else in the product could see them: they are
- * filtered out of every listing, so their bytes were absent from every size
- * total VirtPilot reports while still occupying the disk.
- */
-export async function listUnusableBackupDirs(vmUuid: string): Promise<UnusableBackupDir[]> {
-  return (await scanManifests(vmUuid)).unusable;
-}
-
 export async function listBackupsForVm(vmUuid: string): Promise<BackupEntry[]> {
-  return listBackupsFromScan(vmUuid, await scanManifests(vmUuid));
-}
-
-// Takes the scan rather than re-running it, because callers that need both the
-// backups and the unusable directories would otherwise walk the whole backup
-// tree twice per request — a readdir, a `.complete` probe, a manifest read and
-// a size walk per backup, on a page that polls every 30 seconds.
-function listBackupsFromScan(vmUuid: string, scan: ManifestScan): Promise<BackupEntry[]> {
-  return buildBackupEntries(vmUuid, scan.manifests);
+  return buildBackupEntries(vmUuid, (await scanManifests(vmUuid)).manifests);
 }
 
 async function buildBackupEntries(vmUuid: string, manifests: BackupManifest[]): Promise<BackupEntry[]> {
@@ -617,56 +637,65 @@ async function buildBackupEntries(vmUuid: string, manifests: BackupManifest[]): 
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+/**
+ * The other host that made backups of a VM. Two can have theirs in one folder on a NAS, or this one was
+ * given the folder of one that is gone. Either way a VM that isn't here isn't known to be deleted.
+ */
+const otherHostOf = (manifests: readonly BackupManifest[]): string | undefined =>
+  manifests.find((m) => m.hostname && m.hostname !== os.hostname())?.hostname;
+
 export async function getBackupManifest(vmUuid: string, id: string): Promise<BackupManifest | null> {
+  return (await scanManifests(vmUuid)).manifests.find((manifest) => manifest.id === id) ?? null;
+}
+
+interface VmBackups { summary: BackupVmSummary; backups: BackupEntry[]; unusable: UnusableBackupDir[] }
+
+/** Everything there is for every VM with backups or a schedule. */
+async function readAllBackups(): Promise<VmBackups[]> {
+  const schedules = await readSchedulesForDisplay();
+  // Not knowing which VMs there are doesn't make an orphan of any of these.
+  const names = await listDomains().then((vms) => new Map(vms.map((vm) => [vm.id, vm.name])), () => null);
+  const all: VmBackups[] = [];
+  for (const vmUuid of new Set([...await vmsWithBackups(), ...Object.keys(schedules)])) {
+    const { manifests, unusable } = await scanManifests(vmUuid);
+    const schedule = schedules[vmUuid] ?? null;
+    if (manifests.length === 0 && unusable.length === 0 && !schedule) continue;
+    const backups = await buildBackupEntries(vmUuid, manifests);
+    const vmExists = names === null || names.has(vmUuid);
+    all.push({
+      backups,
+      unusable,
+      summary: {
+        vmUuid,
+        // What it is called now, then, or when it was scheduled.
+        vmName: names?.get(vmUuid) ?? backups[0]?.vmName ?? schedule?.vmName ?? vmUuid,
+        backupCount: backups.length,
+        totalSizeBytes: backups.reduce((sum, b) => sum + b.sizeBytes, 0),
+        unusableSizeBytes: unusable.reduce((sum, u) => sum + u.sizeBytes, 0),
+        unusableCount: unusable.length,
+        lastBackupAt: backups[0]?.createdAt ?? null,
+        schedule,
+        vmExists,
+        madeOn: vmExists ? undefined : otherHostOf(manifests),
+      },
+    });
+  }
+  return all;
+}
+
+export const listAllVmBackupSummaries = async (): Promise<BackupVmSummary[]> => (await readAllBackups()).map(({ summary }) => summary);
+
+/**
+ * The names a VM's backups keep disks under. A new disk can't have one: restoring an older backup
+ * would put another disk's contents in it. Null while they can't be read.
+ */
+export async function diskNamesInBackups(vmUuid: string): Promise<string[] | null> {
   try {
-    const raw = await fs.readFile(path.join(backupDir(vmUuid, id), 'manifest.json'), 'utf8');
-    return JSON.parse(raw) as BackupManifest;
+    const { manifests, unusable } = await scanManifests(vmUuid);
+    return unusable.some((u) => u.why === 'unreadable') ? null : [...new Set(manifests.flatMap((m) => m.disks.map((disk) => disk.filename)))];
   } catch {
     return null;
   }
-}
-
-export async function listAllVmBackupSummaries(): Promise<BackupVmSummary[]> {
-  await fs.mkdir(backupRoot(), { recursive: true });
-  let vmUuids: string[];
-  try {
-    const entries = await fs.readdir(backupRoot(), { withFileTypes: true });
-    vmUuids = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    vmUuids = [];
-  }
-
-  const schedules = await readSchedulesForDisplay();
-  // Also include VMs that have a schedule but no backup directory yet
-  for (const uuid of Object.keys(schedules)) {
-    if (!vmUuids.includes(uuid)) vmUuids.push(uuid);
-  }
-
-  const summaries: BackupVmSummary[] = [];
-  for (const vmUuid of vmUuids) {
-    const scan = await scanManifests(vmUuid);
-    const backups = await listBackupsFromScan(vmUuid, scan);
-    const unusable = scan.unusable;
-    const totalSizeBytes = backups.reduce((s, b) => s + b.sizeBytes, 0);
-    const lastBackupAt = backups.length > 0 ? backups[0].createdAt : null;
-    // Undefined is libvirt not answering, which doesn't make a VM an orphan.
-    const live = await findVm(vmUuid).catch(() => undefined);
-    const vmExists = live !== null;
-    // Resolve a friendly name in this priority: live VM > most recent manifest > schedule
-    const vmName = live?.name ?? backups[0]?.vmName ?? schedules[vmUuid]?.vmName ?? vmUuid;
-    summaries.push({
-      vmUuid,
-      vmName,
-      backupCount: backups.length,
-      totalSizeBytes,
-      unusableSizeBytes: unusable.reduce((s, u) => s + u.sizeBytes, 0),
-      unusableCount: unusable.length,
-      lastBackupAt,
-      schedule: schedules[vmUuid] ?? null,
-      vmExists,
-    });
-  }
-  return summaries;
 }
 
 // ─── Incremental chain planning ──────────────────────────────────────────────
@@ -699,46 +728,33 @@ export interface IncrementalReadiness {
  * to read it, and the parent's own chain has to be intact or the new link would
  * extend a chain that cannot be read back.
  */
-export async function assessIncrementalReadiness(vmUuid: string, running: boolean): Promise<IncrementalReadiness> {
+async function assessIncrementalReadiness(vmUuid: string, live: boolean, disks: ReadonlyArray<{ target: string; filename: string }>): Promise<IncrementalReadiness> {
   const backups = await listBackupsForVm(vmUuid);
   const chainLength = countChainLength(backups);
+  const notReady = (reason: string, more: Partial<IncrementalReadiness> = {}): IncrementalReadiness => ({ ready: false, chainLength, reason, ...more });
 
-  if (!running) {
-    return { ready: false, chainLength, reason: 'the VM is not running (libvirt cannot read dirty bitmaps from a stopped domain)' };
-  }
-  if (!(await libvirtBackup.isBackupSupported())) {
-    return { ready: false, chainLength, reason: 'this host\'s libvirt/qemu does not support incremental backup' };
-  }
+  if (!live) return notReady('the VM was off, and only a running one can say what has changed');
+  if (!(await libvirtBackup.isBackupSupported())) return notReady('this host\'s libvirt does not support incremental backups');
 
   // The newest complete backup is the only valid parent: chaining onto an older
   // one would silently discard everything written since.
   const parent = backups.find((b) => !b.chainBroken);
-  if (!parent) {
-    return { ready: false, chainLength, firstBackup: true, reason: 'this is the first backup of this VM' };
+  if (!parent) return notReady('this is the first backup of this VM', { firstBackup: true });
+  if (parent.id !== backups[0]?.id) return notReady('the most recent backup is unreadable, so a new link would be built on a broken chain');
+  // Says what is missing and why it is missing. A backup only carries a
+  // checkpoint when it was itself taken with incremental backups switched on,
+  // so a perfectly good full backup legitimately has none.
+  if (!parent.hasCheckpoint) {
+    return notReady('the previous backup carries no checkpoint to measure changes against (only backups taken with incremental backups switched on record one)');
   }
-  if (parent.id !== backups[0]?.id) {
-    return { ready: false, chainLength, reason: 'the most recent backup is unreadable, so a new link would be built on a broken chain' };
+  // A disk added since has nothing in the parent to be an increment of.
+  if (disks.some((disk) => !parent.disks.some((had) => had.target === disk.target && had.filename === disk.filename))) {
+    return notReady('the VM has a disk that the previous backup does not');
   }
-
-  const manifest = await getBackupManifest(vmUuid, parent.id);
-  const checkpoint = manifest?.checkpointName;
-  if (!checkpoint) {
-    // Says what is missing and why it is missing. A backup only carries a
-    // checkpoint when it was itself taken with incremental backups switched on,
-    // so a perfectly good full backup legitimately has none — and the previous
-    // wording ("the previous backup did not record a checkpoint") read as a
-    // fault in that backup instead of a consequence of the mode setting.
-    return {
-      ready: false,
-      chainLength,
-      reason: 'the previous backup carries no checkpoint to measure changes against '
-        + '(only backups taken with incremental backups switched on record one)',
-    };
-  }
+  const checkpoint = libvirtBackup.checkpointNameFor(parent.id);
   if (!(await libvirtBackup.checkpointExists(vmUuid, checkpoint))) {
-    return { ready: false, chainLength, reason: `checkpoint "${checkpoint}" no longer exists in libvirt` };
+    return notReady('what has changed since the previous backup is no longer on record, as after a restore');
   }
-
   return { ready: true, parent, parentCheckpoint: checkpoint, chainLength };
 }
 
@@ -751,57 +767,13 @@ export interface IncrementalStatus {
   canChain: boolean;
 }
 
-/**
- * Cheap enough to answer on every poll of the backups page: reads manifests off
- * disk and the cached capability probe, but never asks libvirt to enumerate
- * checkpoints. The authoritative check happens in `assessIncrementalReadiness`
- * when a backup actually runs.
- */
-export async function getIncrementalStatus(vmUuid: string): Promise<IncrementalStatus> {
-  const supported = await libvirtBackup.isBackupSupported();
-  const backups = await listBackupsForVm(vmUuid);
-  const newest = backups[0];
-  let canChain = false;
-  if (newest && !newest.chainBroken) {
-    const manifest = await getBackupManifest(vmUuid, newest.id);
-    canChain = !!manifest?.checkpointName;
-  }
-  return { supported, chainLength: countChainLength(backups), canChain };
-}
-
-/**
- * The filename a disk's backup image should carry: the VM's own disk, not a
- * transient overlay stacked on top of it.
- *
- * Walks the backing chain outwards-in and returns the first link that VirtPilot
- * actually tracks as one of this VM's disks. That stops one link short of the
- * template a VM was created from — a template is shared, and naming a backup
- * after it would be both wrong and dangerous on restore.
- */
-async function canonicalDiskFilename(vmUuid: string, source: string): Promise<string> {
-  const base = path.basename(source);
-  let recorded: Set<string>;
-  try {
-    const locs = await storageDirService.listDiskLocationsForVm(vmUuid);
-    recorded = new Set(locs.map((l) => l.diskFilename));
-  } catch {
-    return base;
-  }
-  // Nothing tracked (a VM defined outside VirtPilot) — take the live name.
-  if (recorded.size === 0 || recorded.has(base)) return base;
-
-  try {
-    const out = await qemuImg(['info', '-U', '--output=json', '--backing-chain', source], { timeout: 60_000 });
-    const chain = JSON.parse(out) as Array<{ filename?: string }>;
-    for (const link of chain) {
-      if (!link.filename) continue;
-      const name = path.basename(link.filename);
-      if (recorded.has(name)) return name;
-    }
-  } catch {
-    // Unreadable chain — fall back to the live name rather than failing the backup.
-  }
-  return base;
+/** Cheap enough for every poll of a VM's page. The answer that counts is `assessIncrementalReadiness`, when a backup runs. */
+export async function getIncrementalStatus(backups: BackupEntry[]): Promise<IncrementalStatus> {
+  return {
+    supported: await libvirtBackup.isBackupSupported(),
+    chainLength: countChainLength(backups),
+    canChain: !!backups[0] && !backups[0].chainBroken && backups[0].hasCheckpoint,
+  };
 }
 
 /** How many incrementals sit on top of the most recent full backup. */
@@ -827,100 +799,76 @@ export interface CreateBackupOptions {
   fullEvery?: number;
 }
 
-export async function createBackup(vmUuid: string, opts: CreateBackupOptions): Promise<BackupEntry> {
-  const held = heldBecause(vmUuid);
-  if (held) throw new Error(`A backup of this VM has to wait: ${held}.`);
-  if (backupsInProgress.has(vmUuid)) {
-    throw new Error(`Backup already in progress for VM "${vmUuid}"`);
-  }
-  // The friendly name is captured at backup time; fallback to UUID if lookup fails.
-  let vmName = vmUuid;
-  try {
-    vmName = (await findVm(vmUuid))?.name ?? vmUuid;
-  } catch { /* proceed with UUID as the label */ }
-  backupsInProgress.set(vmUuid, { vmName, startedAt: new Date().toISOString(), triggerType: opts.triggerType });
-
-  try {
-    return await _createBackupInner(vmUuid, vmName, opts);
-  } finally {
-    backupsInProgress.delete(vmUuid);
-  }
+export async function createBackup(vmUuidRaw: string, opts: CreateBackupOptions): Promise<BackupEntry> {
+  const vmUuid = validateVmUuid(vmUuidRaw);
+  if (backupsInProgress.has(vmUuid)) throw conflict('This VM is being backed up already.');
+  const vm = await needVm(vmUuid);
+  // One that is off has to stay off while its disks are read. One that runs can do as it likes.
+  return whileHolding(vmUuid, 'it is being backed up', isLive(vm.status) ? HOLD_FROM_CHANGE : HOLD_DISKS, async () => {
+    // Before its directory exists, so no scan can see that without knowing what it is.
+    const id = backupId();
+    backupsInProgress.set(vmUuid, { vmName: vm.name, startedAt: new Date().toISOString(), triggerType: opts.triggerType, backupId: id });
+    try {
+      return await takeBackup(vm, id, opts);
+    } finally {
+      backupsInProgress.delete(vmUuid);
+    }
+  });
 }
 
-async function _createBackupInner(
-  vmUuid: string,
-  vmName: string,
-  opts: CreateBackupOptions,
-): Promise<BackupEntry> {
-  const settings = await getUserSettings();
-  const retentionDays = opts.retentionDaysOverride != null ? opts.retentionDaysOverride : settings.backup.retentionDays;
-  const compress = settings.backup.compression;
+/** A backup's directory, which qemu writes to as well as VirtPilot: see diskModes. */
+async function makeBackupDir(vmUuid: string, id: string): Promise<string> {
+  const dir = backupDir(vmUuid, id);
+  const firstMade = await makeFolder(dir);
+  const mode = (await diskModes(dir)).folder;
+  // The backup folder itself is its owner's to set up, unless there was none.
+  if (firstMade && backupRoot().startsWith(firstMade)) await fs.chmod(backupRoot(), mode).catch(() => {});
+  await fs.chmod(vmBackupDir(vmUuid), mode).catch(() => {});
+  await fs.chmod(dir, mode);
+  await openWayTo(dir);
+  return dir;
+}
 
-  const id = backupId();
-  // Published before the directory exists, so no scan can ever see the
-  // directory without also knowing a backup is being written into it.
-  const inProgress = backupsInProgress.get(vmUuid);
-  if (inProgress) inProgress.backupId = id;
+/** Deletes a backup's directory, and the VM's with it if that was the last. Not while its storage is away, or this never comes back. */
+async function removeBackupFiles(vmUuid: string, id: string): Promise<void> {
+  await assertFolderReady(backupFolder());
+  await fs.rm(backupDir(vmUuid, id), { recursive: true, force: true });
+  await fs.rmdir(vmBackupDir(vmUuid)).catch(() => { /* it has others */ });
+}
 
-  const bdir = backupDir(vmUuid, id);
-  await fs.mkdir(bdir, { recursive: true });
-  // The copy runs as libvirt-qemu (either qemu-img via sudo, or the qemu
-  // process itself for push-mode backups) and writes the destination image
-  // here. libvirt-qemu is in the `virtpilot` group via install.sh, so g+w on
-  // bdir and its vmUuid parent gets the write through without widening
-  // anything to other.
-  await fs.chmod(path.dirname(bdir), 0o770);
-  await fs.chmod(bdir, 0o770);
+const NVRAM_COPY = 'nvram.fd';
+/** A backup's copy of the VM's UEFI variables, if it has one. */
+export const nvramIn = (manifest: BackupManifest, bdir: string): string | null => (manifest.nvram ? path.join(bdir, NVRAM_COPY) : null);
 
-  let vmStateAtBackup = 'unknown';
-  let vmInfo: Awaited<ReturnType<typeof getVmInfo>> | null = null;
-  let xml = '';
+const listed = (names: readonly string[]): string => names.join(names.length === 2 ? ' and ' : ', ');
 
-  try {
-    vmInfo = await getVmInfo(vmUuid);
-    vmStateAtBackup = vmInfo.status;
-    // Captured before any snapshot so the recorded XML names the VM's real disk
-    // paths, not a transient overlay. This is what a restore-into-a-new-VM
-    // rebuilds the domain from.
-    xml = await getVmXml(vmUuid);
-  } catch (err) {
-    await fs.rm(bdir, { recursive: true, force: true });
-    throw new Error(`VM "${vmUuid}" not found: ${err}`);
-  }
-
-  const running = vmInfo.status === 'running';
+async function takeBackup(vm: VmBasics, id: string, opts: CreateBackupOptions): Promise<BackupEntry> {
+  const { id: vmUuid, name: vmName } = vm;
+  const trace: TraceEntry[] = [];
   const notes: string[] = [];
-  // Flipped the moment the backup becomes restorable on disk, so the error
-  // path can tell "the copy failed, clean up after it" from "the copy worked
-  // and something afterwards went wrong".
-  let succeeded = false;
+  let bdir: string | null = null;
+  let manifest: BackupManifest;
+  let summary: string;
 
   try {
-    const allDisks = await getVmDisks(vmUuid);
-    const copyable = allDisks.filter((d) => d.type === 'disk' && d.source);
-    if (copyable.length === 0) throw new Error('VM has no disks to back up');
+    const settings = await getUserSettings();
+    const retentionDays = opts.retentionDaysOverride ?? settings.backup.retentionDays;
+    await assertFolderReady(backupFolder());
+    await settleLayers(vmUuid, trace);
 
-    // Name each backup image after the VM's *own* disk rather than whatever the
-    // domain happens to be pointing at right now. With an external snapshot
-    // active the live source is an overlay, and recording that name meant a
-    // later restore wrote a file called `<vm>-vda-snap1.qcow2` next to the real
-    // disk — the VM carried on booting the untouched original and the restore
-    // silently achieved nothing.
-    const canonicalNames = await Promise.all(copyable.map((d) => canonicalDiskFilename(vmUuid, d.source)));
-
-    // Backup images are keyed by filename, so two disks sharing one would
-    // silently overwrite each other in the backup directory.
-    const duplicate = canonicalNames.find((n, i) => canonicalNames.indexOf(n) !== i);
-    if (duplicate) {
-      throw new Error(`Two of this VM's disks are both named "${duplicate}" - cannot back up until one is renamed`);
-    }
+    const definitions = await readDefinitions(vmUuid);
+    const { live } = definitions;
+    const { images, rest, notes: without } = planCopy(definitions, 'this backup');
+    if (images.length === 0) throw conflict("None of this VM's disks is kept in an image file, so there is nothing to back up.");
+    notes.push(...without);
+    const names = await copyNames(vmUuid, images);
+    // What a restore builds a VM from is the definition this one starts with next.
+    const xml = await getVmXml(vmUuid);
 
     // ── Decide full vs incremental ──────────────────────────────────────────
     const requested: BackupKindRequest = opts.kind ?? 'full';
     const fullEvery = clampFullEvery(opts.fullEvery);
-    let kind: BackupKind = 'full';
-    let parentBackupId: string | undefined;
-    let incrementalFrom: string | undefined;
+    let parent: BackupEntry | undefined;
 
     // Set when this run degraded to a full, so the note can be finalised after
     // the copy — only then is it known whether a checkpoint was actually laid
@@ -929,7 +877,7 @@ async function _createBackupInner(
     let degradedReason: string | undefined;
 
     if (requested !== 'full') {
-      const readiness = await assessIncrementalReadiness(vmUuid, running);
+      const readiness = await assessIncrementalReadiness(vmUuid, live, images.map(({ target }, i) => ({ target, filename: names[i] })));
       if (!readiness.ready) {
         // A schedule's very first run has nothing to chain onto and never did;
         // saying so would be noise. Every other cause is worth recording.
@@ -939,83 +887,61 @@ async function _createBackupInner(
       } else if (readiness.chainLength >= fullEvery) {
         notes.push(`Chain reached ${readiness.chainLength} incrementals (limit ${fullEvery}) - took a fresh full backup.`);
       } else {
-        kind = 'incremental';
-        parentBackupId = readiness.parent!.id;
-        incrementalFrom = readiness.parentCheckpoint!;
+        parent = readiness.parent;
       }
     }
 
     // ── Copy ────────────────────────────────────────────────────────────────
-    // Only leave a checkpoint behind when incrementals are actually being used.
-    //
-    // A checkpoint pins a persistent dirty bitmap inside the qcow2, and libvirt
-    // refuses *every* block operation on a disk that has one — so creating them
-    // unconditionally meant a single backup permanently disabled snapshots,
-    // snapshot deletion and reverts for that VM. Somebody who never touches
-    // incremental backups should never pay that price.
+    // Only leave a checkpoint behind when incrementals are actually being used:
+    // it pins a dirty bitmap in the qcow2, which QEMU keeps up to date with
+    // every write, and which has to go before a restore of a snapshot inside
+    // the image. Somebody who never touches incrementals shouldn't pay for it.
     //
     // Asking for `incremental` (or a schedule running in incremental mode, which
     // sends `auto`) is the opt-in. The first such run finds no parent, takes a
     // full backup and lays down the checkpoint; the run after it can be a true
     // incremental.
     const wantsChain = requested !== 'full';
-    const checkpointName = wantsChain && running && (await libvirtBackup.isBackupSupported())
+    const checkpointName = wantsChain && live && (await libvirtBackup.isBackupSupported())
       ? libvirtBackup.checkpointNameFor(id)
       : undefined;
 
-    // Resolve the parent image each incremental will be layered on *before* the
-    // copy: the target is created with its backing pointer already in place, so
-    // there is never a window in which the delta exists as an unreadable
-    // orphan. Relative paths keep the whole backup tree relocatable.
-    const parentManifest = parentBackupId ? await getBackupManifest(vmUuid, parentBackupId) : null;
-    const copySpecs = copyable.map((d, i) => {
-      const spec: DiskCopySpec = {
-        target: d.target,
-        sourcePath: d.source,
-        destPath: path.join(bdir, canonicalNames[i]),
-      };
-      if (kind === 'incremental' && parentBackupId) {
-        const parentDisk = parentManifest?.disks.find((pd) => pd.target === d.target);
-        if (!parentDisk) {
-          throw new Error(`Parent backup ${parentBackupId} has no image for ${d.target} - cannot chain this incremental`);
-        }
-        const filename = assertSafeBackupDiskFilename(parentDisk.filename);
-        spec.backing = {
-          absolutePath: path.join(backupDir(vmUuid, parentBackupId), filename),
-          relativePath: `../${parentBackupId}/${filename}`,
-        };
-      }
-      return spec;
+    bdir = await makeBackupDir(vmUuid, id);
+    const disks = images.map((disk, i): DiskCopySpec => ({
+      target: disk.target,
+      sourcePath: disk.source,
+      format: disk.format,
+      destPath: path.join(bdir!, names[i]),
+      // In the image from the start, so that it is never there without what it is built on.
+      // Relative, so that the whole backup tree can be moved.
+      ...(parent ? { backing: `../${parent.id}/${names[i]}` } : {}),
+    }));
+    const nvram = await copyNvram(nvramOf(xml), path.join(bdir, NVRAM_COPY), trace).catch((err: unknown) => {
+      notes.push(`Its UEFI variables could not be copied, so a new VM made from this backup may not find its boot loader. ${failureOf(err).error}`);
+      return false;
     });
-    const excludeTargets = allDisks.filter((d) => !copyable.includes(d)).map((d) => d.target);
-
-    const copy = await copyDisksWithFullFallback({
+    // What is in it is what the disks held now, however long the copy takes.
+    const createdAt = new Date().toISOString();
+    const copy = await copyInFullIfNeedBe({
       vmUuid,
-      vmName,
-      running,
-      disks: copySpecs,
-      excludeTargets,
-      compress,
+      live,
+      disks,
+      excludeTargets: rest,
+      compress: settings.backup.compression,
       createCheckpoint: checkpointName,
-      incrementalFrom,
-      snapshotLabel: libvirtBackup.checkpointNameFor(id),
-      notes,
-    });
-    if (copy.degradedToFull) {
-      kind = 'full';
-      parentBackupId = undefined;
-      incrementalFrom = undefined;
-    }
-    notes.push(...copy.result.notes);
+      incrementalFrom: parent && libvirtBackup.checkpointNameFor(parent.id),
+      label: libvirtBackup.checkpointNameFor(id),
+      trace,
+    }, notes);
+    if (copy.inFull) parent = undefined;
+    const kind: BackupKind = parent ? 'incremental' : 'full';
+    notes.push(...copy.notes);
 
-    // Now that the copy has run, say what actually happened. The old wording
-    // ("the previous backup did not record a checkpoint") named a symptom of
-    // yesterday's run and stopped there — it read as a fault in a backup that
-    // was perfectly good, and never mentioned that this run had already fixed
-    // it. Which of the two sentences applies is only knowable here.
+    // Now that the copy has run, say what actually happened: whether this run
+    // has put right what kept it from being an incremental is only known here.
     if (degradedReason) {
       let outcome: string;
-      if (copy.result.checkpointCreated) {
+      if (copy.checkpointCreated) {
         outcome = 'This run has recorded a checkpoint, so the next one can be a true incremental.';
       } else if (!checkpointName) {
         // No checkpoint was ever asked for, because the conditions for one were
@@ -1026,55 +952,43 @@ async function _createBackupInner(
         // One was requested and the run still came back without it, which only
         // happens when the copy dropped off the libvirt tier.
         outcome = 'No checkpoint could be recorded, because the copy fell back to '
-          + `${copy.result.method}, so the next run will be a full backup as well.`;
+          + `${copy.method}, so the next run will be a full backup as well.`;
       }
       notes.push(`Took a full backup - ${degradedReason}. ${outcome}`);
     }
 
-    const diskEntries: BackupDiskEntry[] = [];
-    for (const spec of copySpecs) {
-      const stat = await fs.stat(spec.destPath);
-      diskEntries.push({
-        target: spec.target,
-        filename: path.basename(spec.destPath),
-        format: 'qcow2',
-        sizeBytes: stat.size,
-        originalPath: spec.sourcePath,
-        // Only meaningful if the copy actually stayed incremental — a fallback
-        // to a full backup produces a standalone image with no parent.
-        ...(kind === 'incremental' && spec.backing ? { backingFilename: spec.backing.relativePath } : {}),
-      });
-    }
-
-    const vmMeta = await getVmMeta(vmUuid);
-
-    const manifest: BackupManifest = {
+    manifest = {
       id,
       vmUuid,
       vmName,
-      createdAt: new Date().toISOString(),
+      createdAt,
       virtpilotVersion: VERSION,
       triggerType: opts.triggerType,
       scheduleFrequency: opts.scheduleFrequency,
       kind,
-      ...(parentBackupId ? { parentBackupId } : {}),
-      ...(copy.result.checkpointCreated && checkpointName ? { checkpointName } : {}),
+      ...(parent ? { parentBackupId: parent.id } : {}),
+      ...(copy.checkpointCreated && checkpointName ? { checkpointName } : {}),
       ...(wantsChain ? { chainRequested: true } : {}),
-      method: copy.result.method,
-      compressed: copy.result.compressed,
+      method: copy.method,
+      compressed: copy.compressed,
       ...(notes.length ? { notes } : {}),
-      consistent: copy.result.consistent,
-      vmStateAtBackup,
+      consistent: copy.consistent,
+      vmStateAtBackup: definitions.memorySaved && !live ? 'saved' : isLive(vm.status) === live ? vm.status : live ? 'running' : 'stopped',
       hostname: os.hostname(),
-      vmConfig: {
-        cpus: vmInfo.cpus,
-        memoryMb: vmInfo.memoryMb,
-      },
-      disks: diskEntries,
+      vmConfig: { cpus: vm.cpus, memoryMb: vm.memoryMb },
+      disks: await Promise.all(disks.map(async ({ target, sourcePath, destPath, backing }): Promise<BackupDiskEntry> => ({
+        target,
+        filename: path.basename(destPath),
+        format: 'qcow2',
+        sizeBytes: (await fs.stat(destPath)).size,
+        originalPath: sourcePath,
+        ...(parent && backing ? { backingFilename: backing } : {}),
+      }))),
+      ...(nvram ? { nvram: NVRAM_COPY } : {}),
       // What the saved definition holds, which is what a restore gets. From the XML kept below,
       // so a libvirt hiccup with the disks already copied can't leave a backup saying it had none.
       nics: parseInterfacesFromXml(xml),
-      vmMeta: encodeMetaForManifest(vmMeta),
+      vmMeta: encodeMetaForManifest(await getVmMeta(vmUuid)),
       libvirtXml: xml,
       retentionDays,
     };
@@ -1082,78 +996,28 @@ async function _createBackupInner(
     await fs.writeFile(path.join(bdir, 'manifest.json'), JSON.stringify(manifest, null, 2), { encoding: 'utf8', mode: 0o600 });
     await fs.writeFile(path.join(bdir, '.complete'), '', 'utf8');
 
-    // Past this line the backup is real and restorable, so nothing below may
-    // be allowed to reach the catch — its first act is to rm -rf this
-    // directory. A retention pass that threw on an unreadable settings file
-    // used to destroy a backup that had already fully succeeded, then sweep its
-    // checkpoint, so the *next* run degraded to a full as well.
-    succeeded = true;
-
-    await appendLog({
-      type: 'backup.create',
-      subject: vmName,
-      subjectUuid: vmUuid,
-      status: 'success',
-      output: [
-        `Backup ${id} created (${kind}, ${diskEntries.length} disk(s), method=${copy.result.method}, consistent=${copy.result.consistent})`,
-        ...notes,
-      ].join('\n'),
-    });
-
-    // Housekeeping, not part of the backup: a failure here must be reported,
-    // never allowed to invalidate the backup that just succeeded.
-    await applyRetention(vmUuid).catch((err: unknown) => {
-      console.warn(`[backup] Retention pass failed after ${id}: ${String(err)}`);
-    });
-    // Only after the manifest is on disk, so the checkpoint we just created is
-    // recognised as belonging to a real backup.
-    await reconcileCheckpoints(vmUuid).catch(() => { /* best-effort tidy-up */ });
-
-    const sizeBytes = await dirSizeBytes(bdir);
-    return {
-      id,
-      vmUuid,
-      vmName,
-      createdAt: manifest.createdAt,
-      sizeBytes,
-      consistency: deriveConsistency(vmStateAtBackup, copy.result.consistent),
-      triggerType: opts.triggerType,
-      scheduleFrequency: opts.scheduleFrequency,
-      vmStateAtBackup,
-      retentionDays,
-      disks: diskEntries,
-      kind,
-      parentBackupId,
-      method: copy.result.method,
-      compressed: copy.result.compressed,
-      notes: notes.length ? notes : undefined,
-      hasCheckpoint: !!manifest.checkpointName,
-      chainRequested: !!manifest.chainRequested,
-      chainBroken: false,
-      hasDependents: false,
-      chainSizeBytes: sizeBytes,
-    };
+    summary = `Backup ${id} created (${kind}, ${disks.length} disk(s), method=${copy.method}, consistent=${copy.consistent})`;
   } catch (err) {
-    if (succeeded) {
-      // The backup itself is fine — only the bookkeeping after it failed.
-      // Deleting it here would turn a good backup into a lost one.
-      console.error(`[backup] ${id} completed but post-backup bookkeeping failed: ${String(err)}`);
-      await appendLog({
-        type: 'backup.create',
-        subject: vmName,
-        subjectUuid: vmUuid,
-        status: 'error',
-        output: `Backup ${id} was written successfully, but the bookkeeping afterwards failed: ${String(err)}`,
-      });
-      throw err;
-    }
-    await fs.rm(bdir, { recursive: true, force: true }).catch(() => {});
+    // Left to the sweep if its storage is what went.
+    if (bdir) await removeBackupFiles(vmUuid, id).catch(() => {});
     // A checkpoint may have been created before the failure; without a manifest
     // referencing it, it would linger as a bitmap on the disk forever.
     await reconcileCheckpoints(vmUuid).catch(() => {});
-    await appendLog({ type: 'backup.create', subject: vmName, subjectUuid: vmUuid, status: 'error', output: String(err) });
+    await appendLog({ type: 'backup.create', subject: vmName, subjectUuid: vmUuid, status: 'error', output: failureForLog(err) });
     throw err;
   }
+
+  // The backup is there and can be restored. Nothing from here on may undo it, or
+  // pass for its failure: a retention pass that threw once deleted a good one.
+  await appendLog({ type: 'backup.create', subject: vmName, subjectUuid: vmUuid, status: 'success', output: [summary, ...notes].join('\n') });
+  await applyRetention(vmUuid).catch((err: unknown) => {
+    console.warn(`[backup] Retention pass failed after ${id}: ${failureOf(err).error}`);
+  });
+  // Only after the manifest is on disk, so the checkpoint we just created is
+  // recognised as belonging to a real backup.
+  await reconcileCheckpoints(vmUuid).catch(() => { /* best-effort tidy-up */ });
+  const all = await listBackupsForVm(vmUuid).catch(() => []);
+  return all.find((b) => b.id === id) ?? (await buildBackupEntries(vmUuid, [manifest]))[0];
 }
 
 function clampFullEvery(value: number | undefined): number {
@@ -1164,52 +1028,22 @@ function clampFullEvery(value: number | undefined): number {
 // An incremental has exactly one mechanism, so it cannot degrade to a lesser
 // tier the way a full backup can. When it fails, retry the whole thing as a
 // full backup rather than leaving the operator with no backup at all.
-async function copyDisksWithFullFallback(args: {
-  vmUuid: string;
-  vmName: string;
-  running: boolean;
-  disks: DiskCopySpec[];
-  excludeTargets: string[];
-  compress: boolean;
-  createCheckpoint?: string;
-  incrementalFrom?: string;
-  snapshotLabel: string;
-  notes: string[];
-}): Promise<{ result: Awaited<ReturnType<typeof copyVmDisks>>; degradedToFull: boolean }> {
-  const base = {
-    vmUuid: args.vmUuid,
-    vmName: args.vmName,
-    running: args.running,
-    // A full backup must be a standalone image, so the parent pointer that
-    // makes sense for an incremental is stripped from the fallback.
-    disks: args.disks.map(({ backing: _backing, ...rest }) => rest),
-    excludeTargets: args.excludeTargets,
-    compress: args.compress,
-    createCheckpoint: args.createCheckpoint,
-    snapshotLabel: args.snapshotLabel,
-  };
-
-  if (!args.incrementalFrom) {
-    return { result: await copyVmDisks(base), degradedToFull: false };
-  }
-
-  try {
-    return { result: await copyVmDisks({ ...base, disks: args.disks, incrementalFrom: args.incrementalFrom }), degradedToFull: false };
-  } catch (err) {
-    args.notes.push(`Incremental backup failed (${String(err)}); retried as a full backup.`);
-    for (const d of args.disks) await fs.unlink(d.destPath).catch(() => {});
-    // libvirt creates the checkpoint when the job *starts*, so a job that
-    // failed afterwards leaves it behind — and the retry would then collide
-    // with its own checkpoint name.
-    if (args.createCheckpoint) {
-      try {
-        if (await libvirtBackup.checkpointExists(args.vmUuid, args.createCheckpoint)) {
-          await libvirtBackup.deleteCheckpoint(args.vmUuid, args.createCheckpoint);
-        }
-      } catch { /* reconcileCheckpoints sweeps it later */ }
+async function copyInFullIfNeedBe(opts: DiskCopyOptions, notes: string[]): Promise<DiskCopyResult & { inFull: boolean }> {
+  if (opts.incrementalFrom) {
+    try {
+      return { ...(await copyVmDisks(opts)), inFull: false };
+    } catch (err) {
+      // A full one is larger still.
+      if (failureOf(err).status === 507 || !await libvirtBackup.canCopyAgain(opts.vmUuid)) throw err;
+      notes.push(`It could not be an incremental, so it was taken in full. ${failureOf(err).error}`);
+      // libvirt makes the checkpoint when the job *starts*, so a job that failed
+      // afterwards leaves it behind, and the next try would collide with it.
+      const name = opts.createCheckpoint;
+      if (name && await libvirtBackup.checkpointExists(opts.vmUuid, name)) await libvirtBackup.deleteCheckpoint(opts.vmUuid, name);
     }
-    return { result: await copyVmDisks(base), degradedToFull: true };
   }
+  const disks = opts.disks.map(({ backing: _none, ...disk }) => disk);
+  return { ...(await copyVmDisks({ ...opts, disks, incrementalFrom: undefined })), inFull: true };
 }
 
 // ─── Checkpoint housekeeping ─────────────────────────────────────────────────
@@ -1244,15 +1078,17 @@ export async function reconcileCheckpoints(vmUuid: string): Promise<void> {
 
   for (const name of ours) {
     if (live.has(name)) continue;
-    try {
-      await libvirtBackup.deleteCheckpoint(vmUuid, name);
-    } catch (err) {
-      console.warn(`[backup] Could not delete stale checkpoint ${name} for ${vmUuid}: ${String(err)}`);
-    }
+    await libvirtBackup.deleteCheckpoint(vmUuid, name).catch((err: unknown) => {
+      // libvirt can't while the VM is off. The next backup of it running does.
+      console.warn(`[backup] Could not delete stale checkpoint ${name} for ${vmUuid}: ${failureOf(err).error}`);
+    });
   }
 }
 
 // ─── Delete backup ────────────────────────────────────────────────────────────
+
+/** Refused because others are built on it. The page offers to delete them all. */
+export class NeedsCascade extends HttpError {}
 
 /**
  * Removes a backup's files and its libvirt checkpoint.
@@ -1262,12 +1098,16 @@ export async function reconcileCheckpoints(vmUuid: string): Promise<void> {
  * subtree instead.
  */
 export async function deleteBackup(vmUuid: string, id: string, opts: { cascade?: boolean } = {}): Promise<void> {
+  await assertFolderReady(backupFolder());
+  if (backupsInProgress.has(vmUuid)) throw conflict('That has to wait: this VM is being backed up.');
+  if (beingRead.has(vmUuid)) throw conflict("That has to wait: one of this VM's backups is being restored or verified.");
   const backups = await listBackupsForVm(vmUuid);
   const target = backups.find((b) => b.id === id);
 
   // An id with no manifest (already half-deleted) still gets its directory
   // cleared, so a corrupt entry can never become undeletable.
   if (!target) {
+    if (!(await foldersIn(vmBackupDir(vmUuid))).includes(id)) throw notFound('Backup not found');
     await removeBackupFiles(vmUuid, id);
     return;
   }
@@ -1277,10 +1117,8 @@ export async function deleteBackup(vmUuid: string, id: string, opts: { cascade?:
     const names = descendants
       .map((d) => new Date(d.createdAt).toISOString().replace('T', ' ').slice(0, 16))
       .join(', ');
-    throw new Error(
-      `${descendants.length} incremental backup(s) depend on this one (${names}). ` +
-      'Delete them first, or use the "delete this and everything built on it" option.',
-    );
+    throw new NeedsCascade(409, `${descendants.length} incremental backup(s) depend on this one (${names}). ` +
+      'Delete them first, or use the "delete this and everything built on it" option.');
   }
 
   // Newest first, so the tree is never momentarily missing a middle link.
@@ -1314,10 +1152,6 @@ function collectDescendants(backups: BackupEntry[], rootId: string): BackupEntry
   return out;
 }
 
-async function removeBackupFiles(vmUuid: string, id: string): Promise<void> {
-  await fs.rm(backupDir(vmUuid, id), { recursive: true, force: true });
-}
-
 async function dropCheckpointFor(vmUuid: string, id: string): Promise<void> {
   const name = libvirtBackup.checkpointNameFor(id);
   try {
@@ -1326,144 +1160,124 @@ async function dropCheckpointFor(vmUuid: string, id: string): Promise<void> {
     }
   } catch (err) {
     // Losing a checkpoint costs the next incremental, not the backup itself.
-    console.warn(`[backup] Could not delete checkpoint ${name} for ${vmUuid}: ${String(err)}`);
+    console.warn(`[backup] Could not delete checkpoint ${name} for ${vmUuid}: ${failureOf(err).error}`);
   }
 }
 
 // ─── Restore backup ───────────────────────────────────────────────────────────
 
 /**
- * Restores a backup's disk images over an existing VM's disks.
+ * Restores a backup's disk images over an existing VM's disks, each found by its name: a target
+ * such as vdb can have become another disk's since.
  *
- * Incrementals are flattened on the way out: `qemu-img convert` follows the
- * backing chain, so the VM receives one standalone image regardless of how many
- * links the backup is made of.
+ * Every image is written beside the disk it replaces first, whole, whatever the backup is layered
+ * on. Only then do they all change places, so a restore that fails leaves the VM as it was. Returns
+ * what the VM is left with that isn't in the backup, or the other way round.
  */
-export async function restoreBackup(sourceVmUuid: string, id: string, targetVmUuidArg?: string): Promise<void> {
-  const held = heldBecause(targetVmUuidArg ?? sourceVmUuid);
-  if (held) throw new Error(`Restoring this VM has to wait: ${held}.`);
-  const { manifest, bdir } = await openBackupForRestore(sourceVmUuid, id);
-
-  // The restore target's UUID must be a valid UUID — never a free-form name.
-  const targetVmUuid = validateVmUuid(targetVmUuidArg ?? sourceVmUuid);
-
-  // Only a VM libvirt says it doesn't have goes on as gone. If it can't say this throws, as this
-  // replaces the disks of a VM that may be running. A paused VM has its disks open as well.
-  const vmInfo = (await findVm(targetVmUuid)) ? await getVmInfo(targetVmUuid) : null;
-  if (vmInfo && vmInfo.status !== 'stopped') {
-    throw new Error(`VM "${targetVmUuid}" must be stopped before restoring`);
-  }
-
-  // Restore replaces files by name; it does not rewrite the domain definition.
-  // If the VM is currently booting off an external snapshot overlay, writing
-  // the backup back over the base disk would leave the guest running the
-  // untouched overlay — a restore that reports success and changes nothing.
-  if (vmInfo) {
-    const liveNames = new Set(
-      vmInfo.disks.filter((d) => d.type === 'disk' && d.source).map((d) => path.basename(d.source)),
-    );
-    const unmatched = manifest.disks
-      .map((d) => path.basename(d.filename))
-      .filter((name) => !liveNames.has(name));
-    if (liveNames.size > 0 && unmatched.length === manifest.disks.length) {
-      throw new Error(
-        `This VM is not currently booting from ${unmatched.join(', ')} - it has a snapshot overlay active. ` +
-        'Delete the VM\'s snapshots first, then restore.',
-      );
+export async function restoreBackup(sourceVmUuid: string, id: string, targetVmUuid?: string): Promise<{ warnings: string[] }> {
+  const vmUuid = validateVmUuid(targetVmUuid ?? sourceVmUuid);
+  // Only a VM libvirt says it doesn't have counts as gone.
+  if (!await findVm(vmUuid)) throw conflict('This VM no longer exists. Restore the backup as a new VM instead.');
+  const restore = async (): Promise<{ warnings: string[] }> => {
+    const trace: TraceEntry[] = [];
+    const warnings: string[] = [];
+    const { manifest, bdir } = await openBackupForRestore(sourceVmUuid, id);
+    const { name: vmName } = await assertOff(vmUuid);
+    const snapshots = await readSnapshots(vmUuid);
+    if (snapshots.length > 0) {
+      const them = snapshots.length === 1 ? 'it' : 'them';
+      throw conflict(`This VM has ${snapshots.length === 1 ? 'the snapshot' : 'the snapshots'} ${namesOf(snapshots)}, and a restore replaces the disks ${them === 'it' ? 'it belongs' : 'they belong'} to. Delete ${them} first, or restore the backup as a new VM.`);
     }
-  }
+    // So that each disk is one file again, with its own name.
+    await mergeEverything(vmUuid, trace);
 
-  // Resolve the target storage dir per disk. v2.2 introduced multiple storage
-  // dirs — restoring blindly into config.vmsDir would orphan the file from
-  // both vm_disk_locations and the libvirt domain XML for any VM whose disks
-  // live elsewhere. Look each disk up in vm_disk_locations; fall back to the
-  // default vmDisks dir for a brand-new restore where no rows exist yet.
-  // Replacing the images invalidates every dirty bitmap they carry. Drop the
-  // checkpoints *first*, while the old images are still intact and libvirt can
-  // remove them cleanly — otherwise the VM is left with checkpoints pointing at
-  // bitmaps that no longer exist, which cannot be deleted and stop qemu opening
-  // the disk at all.
-  const clearedCheckpoints = await libvirtBackup.clearVirtpilotCheckpoints(targetVmUuid);
-
-  const existingLocs = await storageDirService.listDiskLocationsForVm(targetVmUuid);
-  const locByFilename = new Map(existingLocs.map((l) => [l.diskFilename, l.storageDirId]));
-  const fallbackDir = await storageDirService.getDefaultDirFor('vmDisks');
-
-  for (const disk of manifest.disks) {
-    const safeFilename = assertSafeBackupDiskFilename(disk.filename);
-
-    const targetDirId = locByFilename.get(safeFilename);
-    let targetDir = targetDirId ? await storageDirService.getDir(targetDirId) : null;
-    if (!targetDir) targetDir = fallbackDir;
-    if (!targetDir) {
-      throw new Error('No vmDisks storage directory available - register one before restoring backups');
-    }
-
-    const targetVmDir = path.join(storageDirService.getVmDisksSubdir(targetDir), targetVmUuid);
-    await fs.mkdir(targetVmDir, { recursive: true });
-    await fs.chmod(targetVmDir, 0o770).catch(() => {});
-
-    const dest = path.join(targetVmDir, safeFilename);
-    await materialiseBackupDisk(path.join(bdir, safeFilename), dest);
-
-    // Make sure vm_disk_locations reflects where the file is now. For an
-    // overwriting restore this is a no-op (row already exists); for restore
-    // into a brand-new VM uuid the row is freshly inserted.
-    await storageDirService.recordDiskLocation(targetVmUuid, safeFilename, targetDir.id);
-  }
-
-  // The images just changed underneath libvirt, so whatever backing chain it
-  // had cached for them is now fiction. Re-probe before anything tries to boot.
-  if (vmInfo) {
-    await refreshDomainBackingChain(targetVmUuid).catch((err: unknown) => {
-      console.warn(`[backup] Could not refresh the backing chain for ${targetVmUuid}: ${String(err)}`);
+    const images = (await readDefinitions(vmUuid)).saved.filter(isImage);
+    const names = await copyNames(vmUuid, images);
+    const swaps = manifest.disks.flatMap((had) => {
+      const filename = assertSafeBackupDiskFilename(had.filename);
+      // Before 2.9.0 a backup taken with a snapshot active was named after its layer.
+      const at = names.findIndex((name, i) => name === filename || layerTarget(filename, sourceVmUuid) === images[i].target);
+      return at < 0 ? [] : [{ from: path.join(bdir, filename), disk: images[at], arriving: path.join(path.dirname(images[at].source), arrivingName()) }];
     });
-  }
+    const gone = manifest.disks.filter((had) => !swaps.some(({ from }) => path.basename(from) === path.basename(had.filename))).map((had) => had.filename);
+    if (swaps.length === 0) throw conflict(`None of the disks in this backup (${listed(gone)}) is attached to this VM. Restore the backup as a new VM instead.`);
+    await assertNothingBuiltOn(vmUuid, swaps.map(({ disk }) => disk));
+    if (gone.length > 0) warnings.push(`${listed(gone)} ${gone.length === 1 ? 'was' : 'were'} left out, as this VM doesn't have ${gone.length === 1 ? 'it' : 'them'} attached any more. Restore the backup as a new VM to get ${gone.length === 1 ? 'it' : 'them'} back.`);
+    const untouched = images.filter((disk) => !swaps.some((swap) => swap.disk === disk)).map((disk) => disk.target);
+    if (untouched.length > 0) warnings.push(`${listed(untouched)} ${untouched.length === 1 ? 'is' : 'are'} not in the backup, and ${untouched.length === 1 ? 'was' : 'were'} left as ${untouched.length === 1 ? 'it is' : 'they are'}.`);
+    for (const { disk } of swaps) {
+      await assertFileReady(disk.source, { toRead: false });
+      // A VM made elsewhere can have them where only root may write.
+      const folder = path.dirname(disk.source);
+      await fs.access(folder, fs.constants.W_OK).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'EACCES') throw conflict(`VirtPilot's service user is not allowed to write in ${folder}, where this VM has its disks. Restore the backup as a new VM instead.`);
+      });
+    }
 
-  await appendLog({
-    type: 'backup.restore',
-    subject: vmInfo?.name ?? targetVmUuid,
-    subjectUuid: targetVmUuid,
-    status: 'success',
-    output: [
-      `Restored from backup ${id} (${manifest.kind ?? 'full'}, source VM: ${manifest.vmName})`,
-      clearedCheckpoints.length
-        ? `Cleared ${clearedCheckpoints.length} backup checkpoint(s) - the next backup of this VM will be a full one.`
-        : '',
-    ].filter(Boolean).join('\n'),
-  });
+    try {
+      await materialiseBackupDisks(swaps.map(({ from, disk, arriving }) => ({ src: from, dest: arriving, format: disk.format })), trace).catch((err: unknown) => {
+        if (failureOf(err).status !== 507) throw err;
+        throw new HttpError(507, `${failureOf(err).error} The disks this VM has now are only replaced once all of the backup has been written out beside them.`, err);
+      });
+      // Something outside VirtPilot may have started it in the hours that can have taken.
+      await assertOff(vmUuid);
+      // It would go on from there on disks that are no longer the ones it knows.
+      await dropSavedMemory(vmUuid, trace);
+      const tracked = await libvirtBackup.stopTracking(vmUuid, images.filter((disk) => disk.format === 'qcow2').map((disk) => disk.source));
+      if (tracked) warnings.push('The next backup of this VM will be a full one.');
+      for (const { disk, arriving } of swaps) {
+        await fs.rename(arriving, disk.source);
+        await openToQemu(disk.source);
+      }
+      // With the disks, as its boot entries are about what is on them.
+      const nvram = nvramOf(await getVmXml(vmUuid));
+      if (nvram) {
+        await copyNvram(nvramIn(manifest, bdir), nvram, trace).catch((err: unknown) => {
+          warnings.push(`Its UEFI variables are still the ones it had. ${failureOf(err).error}`);
+        });
+      }
+    } finally {
+      for (const { arriving } of swaps) await fs.rm(arriving, { force: true }).catch(() => {});
+    }
+    await forgetCachedChain(vmUuid);
+
+    await appendLog({
+      type: 'backup.restore',
+      subject: vmName,
+      subjectUuid: vmUuid,
+      status: 'success',
+      output: [`Restored from backup ${id} (${manifest.kind ?? 'full'}, source VM: ${manifest.vmName})`, ...warnings].join('\n'),
+    });
+    return { warnings };
+  };
+  return whileHolding(vmUuid, 'a backup is being restored to it', HOLD_EVERYTHING, () => whileReadingBackups(sourceVmUuid, restore));
+}
+
+async function assertOff(vmUuid: string): Promise<VmBasics> {
+  const vm = await needVm(vmUuid);
+  if (isLive(vm.status)) throw conflict('Stop the VM before restoring a backup to it.');
+  return vm;
 }
 
 /**
  * Validates a backup is complete and readable and hands back its manifest.
  * Shared by the overwrite restore and the restore-into-a-new-VM flow.
  */
-export async function openBackupForRestore(
-  vmUuid: string,
-  id: string,
-): Promise<{ manifest: BackupManifest; bdir: string }> {
-  const bdir = backupDir(vmUuid, id);
-  try {
-    await fs.access(path.join(bdir, '.complete'));
-  } catch {
-    throw new Error('Backup is incomplete or corrupt');
+export async function openBackupForRestore(vmUuid: string, id: string): Promise<{ manifest: BackupManifest; bdir: string }> {
+  const { manifests, unusable } = await scanManifests(vmUuid);
+  const manifest = manifests.find((m) => m.id === id);
+  if (!manifest) {
+    const bad = unusable.find((dir) => dir.id === id);
+    if (!bad) throw notFound('Backup not found');
+    throw conflict(bad.why === 'incomplete' ? 'This backup was never finished, so there is nothing to restore.' : `This backup can't be read: ${bad.detail}`);
   }
-
-  const manifest = await getBackupManifest(vmUuid, id);
-  if (!manifest) throw new Error('Backup manifest not found');
-
   // An incremental whose ancestors have gone missing reads as a sparse image
   // full of holes — restoring it would hand back a silently corrupt disk.
-  const entries = await listBackupsForVm(vmUuid);
-  const entry = entries.find((b) => b.id === id);
-  if (entry?.chainBroken) {
-    throw new Error(
-      'This incremental backup cannot be restored because one of the backups it builds on is missing. ' +
-      'Restore an earlier full backup instead.',
-    );
+  if ((await buildBackupEntries(vmUuid, manifests)).find((b) => b.id === id)?.chainBroken) {
+    throw conflict('This incremental backup cannot be restored because one of the backups it builds on is missing. ' +
+      'Restore an earlier full backup instead.');
   }
-
-  return { manifest, bdir };
+  return { manifest, bdir: backupDir(vmUuid, id) };
 }
 
 // Disk filenames (disk.qcow2, extra-disk-N.qcow2) are not VM-name-prefixed.
@@ -1472,29 +1286,16 @@ export async function openBackupForRestore(
 export function assertSafeBackupDiskFilename(filename: string): string {
   const safe = path.basename(filename);
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.qcow2$/i.test(safe)) {
-    throw new Error(`Refusing to restore: invalid disk filename in manifest (${filename})`);
+    throw new HttpError(422, `Refusing to restore: invalid disk filename in manifest (${filename})`);
   }
   return safe;
 }
 
-/**
- * Writes one standalone qcow2 at `dest` from a backup image that may sit on top
- * of a backing chain. Goes via a temporary name so a failure part-way cannot
- * leave a half-written image where a working disk used to be.
- */
-export async function materialiseBackupDisk(src: string, dest: string): Promise<void> {
-  const tmp = `${dest}.restoring`;
-  // Clear any leftover from an interrupted restore — qemu-img refuses to write
-  // over an existing file.
-  await fs.unlink(tmp).catch(() => {});
-  try {
-    // convert flattens the backing chain, so incrementals come out whole.
-    await qemuImg(['convert', '-f', 'qcow2', '-O', 'qcow2', src, tmp], { timeout: 6 * 60 * 60_000 });
-    await fs.rename(tmp, dest);
-    await fs.chmod(dest, 0o660).catch(() => { /* owned by libvirt-qemu — it can already write it */ });
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
+/** Writes a backup's images out as ones that stand alone, whatever chain they sit on, under names nothing has yet. */
+export async function materialiseBackupDisks(disks: ReadonlyArray<{ src: string; dest: string; format?: string }>, trace: TraceEntry[]): Promise<void> {
+  await assertCopiesFit(disks.map(({ src, dest }) => ({ file: src, format: 'qcow2', dest })));
+  for (const { src, dest, format = 'qcow2' } of disks) {
+    await makeImage(dest, () => qemuImg(['convert', '-f', 'qcow2', '-O', format, src, dest], { timeout: ALL_DAY, trace }));
   }
 }
 
@@ -1512,27 +1313,31 @@ export async function readVerifyRecord(vmUuid: string, id: string): Promise<Back
   }
 }
 
+interface ImageCheck { ok: boolean; detail?: string }
+
 /**
- * Runs `qemu-img check` on one image and classifies the result.
- *
- * qemu-img exits 3 for leaked clusters, which is untidy but not data loss, so
- * that is reported as healthy with a note rather than failing the backup.
+ * What `qemu-img check --output=json` found, or null if that isn't its report. It leaves out what it
+ * found none of. Leaked clusters are untidy and no more: nothing is lost, only some space.
  */
-async function checkImage(imagePath: string): Promise<{ ok: boolean; detail?: string }> {
+export function readImageCheck(stdout: string): ImageCheck | null {
+  let found: { corruptions?: number; leaks?: number; 'check-errors'?: number };
   try {
-    const out = await qemuImg(['check', '-U', '--output=json', imagePath], { timeout: 60 * 60_000 });
-    const info = JSON.parse(out) as { corruptions?: number; leaks?: number };
-    if (info.corruptions && info.corruptions > 0) {
-      return { ok: false, detail: `${info.corruptions} corrupt cluster(s)` };
-    }
-    if (info.leaks && info.leaks > 0) return { ok: true, detail: `${info.leaks} leaked cluster(s)` };
-    return { ok: true };
+    found = JSON.parse(stdout.slice(stdout.indexOf('{'), stdout.lastIndexOf('}') + 1));
+  } catch {
+    return null;
+  }
+  if (found.corruptions) return { ok: false, detail: `${found.corruptions} corrupt cluster(s)` };
+  if (found['check-errors']) return { ok: false, detail: `${found['check-errors']} part(s) of it could not be checked` };
+  return found.leaks ? { ok: true, detail: `${found.leaks} leaked cluster(s)` } : { ok: true };
+}
+
+async function checkImage(imagePath: string): Promise<ImageCheck> {
+  try {
+    const out = await qemuImg(['check', '-U', '-f', 'qcow2', '--output=json', imagePath], { timeout: ALL_DAY });
+    return readImageCheck(out) ?? { ok: false, detail: 'qemu-img said nothing about it' };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    // Exit 3 is leaked-clusters-only; qemu-img still printed its JSON.
-    const leaksOnly = /"corruptions":\s*0/.test(message) && /"leaks":\s*[1-9]/.test(message);
-    if (leaksOnly) return { ok: true, detail: 'leaked clusters' };
-    return { ok: false, detail: message.split('\n').slice(-2).join(' ').trim().slice(0, 200) };
+    // It fails for whatever it finds, with its report all the same.
+    return readImageCheck(String((err as { stdout?: unknown })?.stdout ?? '')) ?? { ok: false, detail: failureOf(err).error.slice(0, 200) };
   }
 }
 
@@ -1544,11 +1349,11 @@ async function checkImage(imagePath: string): Promise<{ ok: boolean; detail?: st
  * day someone needs them. This walks the whole chain, confirms each link is on
  * disk, and asks qemu-img to check each image.
  */
-export async function verifyBackup(vmUuid: string, id: string): Promise<BackupVerifyResult> {
+export const verifyBackup = (vmUuid: string, id: string): Promise<BackupVerifyResult> => whileReadingBackups(vmUuid, async () => {
   const entries = await listBackupsForVm(vmUuid);
   const byId = new Map(entries.map((b) => [b.id, b]));
   const target = byId.get(id);
-  if (!target) throw new Error('Backup not found');
+  if (!target) throw notFound('Backup not found');
 
   // Collect the chain root-first so the report reads bottom-up.
   const chain: BackupEntry[] = [];
@@ -1565,17 +1370,10 @@ export async function verifyBackup(vmUuid: string, id: string): Promise<BackupVe
   const rootMissing = chain[0]?.kind === 'incremental';
 
   for (const b of chain) {
-    const manifest = await getBackupManifest(vmUuid, b.id);
-    for (const disk of manifest?.disks ?? []) {
+    for (const disk of b.disks) {
       const filename = path.basename(disk.filename);
       const abs = path.join(backupDir(vmUuid, b.id), filename);
-      let present = true;
-      try {
-        await fs.access(abs);
-      } catch {
-        present = false;
-      }
-      if (!present) {
+      if (!await fileExists(abs)) {
         links.push({ backupId: b.id, kind: b.kind, target: disk.target, filename, present: false, ok: false, detail: 'image missing' });
         continue;
       }
@@ -1609,15 +1407,16 @@ export async function verifyBackup(vmUuid: string, id: string): Promise<BackupVe
   });
 
   return result;
-}
+});
 
 // ─── Alerting ─────────────────────────────────────────────────────────────────
 
 export interface BackupAlert {
-  vmUuid: string;
+  /** Null for one that is about every VM. */
+  vmUuid: string | null;
   vmName: string;
   severity: 'error' | 'warning';
-  kind: 'schedule-failed' | 'chain-broken' | 'schedule-overdue' | 'verify-failed' | 'incremental-degraded' | 'orphaned-data';
+  kind: 'folder-unavailable' | 'schedules-unreadable' | 'schedule-failed' | 'chain-broken' | 'schedule-overdue' | 'verify-failed' | 'incremental-degraded' | 'orphaned-data';
   message: string;
 }
 
@@ -1665,33 +1464,28 @@ const OVERDUE_GRACE_MS = 2 * 60 * 60_000;
  */
 export async function getBackupAlerts(): Promise<BackupAlert[]> {
   const alerts: BackupAlert[] = [];
-  const summaries = await listAllVmBackupSummaries();
+  const everyVm = (kind: BackupAlert['kind'], message: string) => alerts.push({ vmUuid: null, vmName: 'All VMs', severity: 'error', kind, message });
 
-  for (const s of summaries) {
-    const schedule = s.schedule;
+  // The scheduler reads them for itself and does nothing without them.
+  await readSchedules().catch((err: unknown) => everyVm('schedules-unreadable', `No scheduled backup runs until this is put right. ${failureOf(err).error}`));
+  const health = await folderHealth(backupFolder());
+  if (health.words) everyVm('folder-unavailable', `No backup can be taken until this is put right. ${health.words}`);
+  const all = canRead(health)
+    ? await readAllBackups()
+    : Object.values(await readSchedulesForDisplay()).map((schedule) => ({ summary: { vmUuid: schedule.vmUuid, vmName: schedule.vmName, schedule }, backups: [], unusable: [] }));
+
+  for (const { summary: { vmUuid, vmName, schedule }, backups, unusable } of all) {
+    const say = (severity: BackupAlert['severity'], kind: BackupAlert['kind'], message: string) => alerts.push({ vmUuid, vmName, severity, kind, message });
+
     if (schedule?.lastRunStatus === 'error') {
-      alerts.push({
-        vmUuid: s.vmUuid,
-        vmName: s.vmName,
-        severity: 'error',
-        kind: 'schedule-failed',
-        message: `The last scheduled backup failed: ${schedule.lastError ?? 'no detail recorded'}`,
-      });
+      say('error', 'schedule-failed', `The last scheduled backup failed: ${schedule.lastError ?? 'no detail recorded'}`);
     }
     if (schedule?.enabled && schedule.nextRunAt) {
       const due = new Date(schedule.nextRunAt).getTime();
       if (Number.isFinite(due) && Date.now() - due > OVERDUE_GRACE_MS) {
-        alerts.push({
-          vmUuid: s.vmUuid,
-          vmName: s.vmName,
-          severity: 'warning',
-          kind: 'schedule-overdue',
-          message: `A scheduled backup was due ${new Date(due).toISOString()} and has not run`,
-        });
+        say('warning', 'schedule-overdue', `A scheduled backup was due ${new Date(due).toISOString()} and has not run`);
       }
     }
-
-    const backups = await listBackupsForVm(s.vmUuid);
 
     // A schedule set to incremental that keeps producing checkpoint-less fulls
     // is the failure this product used to hide completely: every run still
@@ -1704,61 +1498,32 @@ export async function getBackupAlerts(): Promise<BackupAlert[]> {
         // tiers push their own notes afterwards, so quoting the tail could
         // attach an unrelated consistency warning to this sentence.
         const why = backups[0]?.notes?.find((n) => n.startsWith('Took a full backup -'));
-        alerts.push({
-          vmUuid: s.vmUuid,
-          vmName: s.vmName,
-          severity: 'warning',
-          kind: 'incremental-degraded',
-          message:
-            `This VM is scheduled for incremental backups, but the last ${degraded} runs each took a full backup `
-            + 'and recorded no checkpoint, so the next one cannot be incremental either'
-            + (why ? `: ${why}` : '.'),
-        });
+        say('warning', 'incremental-degraded',
+          `This VM is scheduled for incremental backups, but the last ${degraded} runs each took a full backup `
+          + 'and recorded no checkpoint, so the next one cannot be incremental either'
+          + (why ? `: ${why}` : '.'));
       }
     }
 
-    if (s.unusableCount > 0) {
+    if (unusable.length > 0) {
       // Retention refuses to prune anything at all while a manifest is
       // unreadable, so if that is what we are looking at, this alert is the
       // only place the operator will ever learn that expiry has stopped — and
       // which directory to look at to unblock it.
-      const unreadable = (await listUnusableBackupDirs(s.vmUuid)).filter((u) => u.why === 'unreadable');
-      alerts.push({
-        vmUuid: s.vmUuid,
-        vmName: s.vmName,
-        severity: 'warning',
-        kind: 'orphaned-data',
-        message: unreadable.length > 0
-          ? `${plural(unreadable.length, 'backup manifest')} cannot be read `
-            + `(${unreadable.map((u) => u.id).join(', ')}), so retention has stopped removing expired backups for `
-            + `this VM until ${unreadable.length === 1 ? 'that directory is' : 'those directories are'} repaired or deleted`
-          : `${plural(s.unusableCount, 'backup directory', 'backup directories')} `
-            + `${s.unusableCount === 1 ? 'holds' : 'hold'} ${formatBytes(s.unusableSizeBytes)} that no backup can use, `
-            + `left behind by ${s.unusableCount === 1 ? 'an interrupted run' : 'interrupted runs'}`,
-      });
+      const unreadable = unusable.filter((u) => u.why === 'unreadable');
+      say('warning', 'orphaned-data', unreadable.length > 0
+        ? `${plural(unreadable.length, 'backup manifest')} cannot be read `
+          + `(${unreadable.map((u) => u.id).join(', ')}), so retention has stopped removing expired backups for `
+          + `this VM until ${unreadable.length === 1 ? 'that directory is' : 'those directories are'} repaired or deleted`
+        : `${plural(unusable.length, 'backup directory', 'backup directories')} `
+          + `${unusable.length === 1 ? 'holds' : 'hold'} ${formatBytes(unusable.reduce((sum, u) => sum + u.sizeBytes, 0))} that no backup can use, `
+          + `left behind by ${unusable.length === 1 ? 'an interrupted run' : 'interrupted runs'}`);
     }
 
     const broken = backups.filter((b) => b.chainBroken);
-    if (broken.length > 0) {
-      alerts.push({
-        vmUuid: s.vmUuid,
-        vmName: s.vmName,
-        severity: 'error',
-        kind: 'chain-broken',
-        message: `${broken.length} backup(s) cannot be restored because a backup they build on is missing`,
-      });
-    }
-    for (const b of backups) {
-      const rec = await readVerifyRecord(s.vmUuid, b.id);
-      if (rec && !rec.ok) {
-        alerts.push({
-          vmUuid: s.vmUuid,
-          vmName: s.vmName,
-          severity: 'error',
-          kind: 'verify-failed',
-          message: `Verification failed for the backup of ${new Date(b.createdAt).toISOString()}: ${rec.summary}`,
-        });
-      }
+    if (broken.length > 0) say('error', 'chain-broken', `${broken.length} backup(s) cannot be restored because a backup they build on is missing`);
+    for (const { createdAt, lastVerify } of backups) {
+      if (lastVerify && !lastVerify.ok) say('error', 'verify-failed', `Verification failed for the backup of ${new Date(createdAt).toISOString()}: ${lastVerify.summary}`);
     }
   }
   // Alerts quote stored text (a schedule's last error, a verify summary) that versions before
@@ -1768,17 +1533,48 @@ export async function getBackupAlerts(): Promise<BackupAlert[]> {
 
 // ─── Retention ────────────────────────────────────────────────────────────────
 
-// Each backup's stored retentionDays governs its own expiry. Falls back to
-// the current global setting only when the backup was created with the
-// "keep forever" policy (retentionDays=0).
-//
-// Chain-aware: a backup is only ever removed once nothing depends on it, so an
-// expired full backup that still has a live incremental on top of it survives
-// until that incremental expires too. Deleting it on age alone would destroy
-// every incremental in the chain.
-export async function applyRetention(vmUuid: string): Promise<void> {
+type Aged = Pick<BackupEntry, 'id' | 'createdAt' | 'retentionDays' | 'triggerType' | 'parentBackupId' | 'chainBroken' | 'lastVerify'>;
+
+/** Which of a VM's backups have had their time. `schedule` is null once it has none. */
+export function expiredBackups(
+  backups: readonly Aged[],
+  { now, globalDays, schedule, vmExists }: { now: number; globalDays: number; schedule: Pick<BackupSchedule, 'retentionDays'> | null; vmExists: boolean },
+): string[] {
+  // Each one's own number of days counts. One made with none, to be kept for good, goes by what is set
+  // now. A schedule that is gone, as it is once its VM is deleted, can't change its mind about that.
+  const daysFor = (b: Aged): number => {
+    if (b.retentionDays > 0) return b.retentionDays;
+    if (schedule) return schedule.retentionDays ?? globalDays;
+    return b.triggerType === 'scheduled' ? 0 : globalDays;
+  };
+  const byId = new Map(backups.map((b) => [b.id, b]));
+  const isGood = (b: Aged): boolean => {
+    if (b.chainBroken) return false;
+    // Verifying one checks all that it is built on.
+    if (b.lastVerify) return b.lastVerify.ok;
+    const parent = byId.get(b.parentBackupId ?? '');
+    return !parent || isGood(parent);
+  };
+  // While its backups fail, or if it was only ever backed up by hand, a VM's newest good one is all there is.
+  const newest = vmExists ? backups.filter(isGood).reduce<Aged | undefined>((a, b) => (a && a.createdAt >= b.createdAt ? a : b), undefined) : undefined;
+  const expired = (b: Aged): boolean => b !== newest && daysFor(b) > 0 && new Date(b.createdAt).getTime() < now - daysFor(b) * 24 * 60 * 60_000;
+
+  // Only what nothing else is built on, again and again: with one gone, what it was built on may be next.
+  const gone: string[] = [];
+  for (let left = [...backups]; ;) {
+    const under = new Set(left.map((b) => b.parentBackupId));
+    const next = left.filter((b) => !under.has(b.id) && expired(b));
+    if (next.length === 0) return gone;
+    gone.push(...next.map((b) => b.id));
+    left = left.filter((b) => !next.includes(b));
+  }
+}
+
+async function applyRetention(vmUuid: string): Promise<void> {
+  // What is being read can stand on what has expired. The next pass has it.
+  if (beingRead.has(vmUuid)) return;
   // An unreadable manifest is indistinguishable from a backup that does not
-  // exist, and the peel loop below reads absence as "nothing depends on this".
+  // exist, and `expiredBackups` reads absence as "nothing depends on this".
   // One transient EIO on an incremental's manifest would make its parent look
   // like a childless leaf, delete it, and cascade down the chain — leaving
   // every backup above permanently unrestorable. Refuse to prune at all until
@@ -1800,59 +1596,33 @@ export async function applyRetention(vmUuid: string): Promise<void> {
   // than silently fall back to the global retention and delete backups the
   // operator had asked to keep for longer.
   const settings = await getUserSettings();
-  const schedules = await readSchedules();
-  const schedule = schedules[vmUuid];
-  const globalRetention = schedule?.retentionDays != null
-    ? schedule.retentionDays
-    : settings.backup.retentionDays;
-
-  const backups = await listBackupsFromScan(vmUuid, scan);
-  const childCount = new Map<string, number>();
-  for (const b of backups) {
-    if (b.parentBackupId) childCount.set(b.parentBackupId, (childCount.get(b.parentBackupId) ?? 0) + 1);
-  }
-
-  const isExpired = (b: BackupEntry): boolean => {
-    const days = b.retentionDays > 0 ? b.retentionDays : globalRetention;
-    if (days === 0) return false;
-    return new Date(b.createdAt).getTime() < Date.now() - days * 24 * 60 * 60 * 1000;
-  };
-
-  // Peel expired leaves off repeatedly: removing one can make its parent a leaf.
-  const removed = new Set<string>();
-  let progress = true;
-  while (progress) {
-    progress = false;
-    for (const b of backups) {
-      if (removed.has(b.id)) continue;
-      if ((childCount.get(b.id) ?? 0) > 0) continue;
-      if (!isExpired(b)) continue;
-      await removeBackupFiles(vmUuid, b.id);
-      await dropCheckpointFor(vmUuid, b.id);
-      removed.add(b.id);
-      if (b.parentBackupId) {
-        childCount.set(b.parentBackupId, (childCount.get(b.parentBackupId) ?? 1) - 1);
-      }
-      progress = true;
-    }
+  const schedule = (await readSchedules())[vmUuid] ?? null;
+  // libvirt not answering doesn't make it gone.
+  const vmExists = await findVm(vmUuid).then((vm) => vm !== null, () => true);
+  // When another host's go is for that host to say: it may keep them longer, and it knows which is the
+  // last good one of a VM it still has.
+  if (!vmExists && otherHostOf(scan.manifests)) return;
+  const ids = expiredBackups(await buildBackupEntries(vmUuid, scan.manifests), {
+    now: Date.now(),
+    globalDays: settings.backup.retentionDays,
+    schedule,
+    vmExists,
+  });
+  for (const id of ids) {
+    await removeBackupFiles(vmUuid, id);
+    await dropCheckpointFor(vmUuid, id);
   }
 }
 
 export async function applyRetentionAll(): Promise<void> {
-  await fs.mkdir(backupRoot(), { recursive: true });
-  let vmUuids: string[];
-  try {
-    const entries = await fs.readdir(backupRoot(), { withFileTypes: true });
-    vmUuids = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-  } catch {
-    return;
-  }
-  for (const vmUuid of vmUuids) {
+  for (const vmUuid of await vmsWithBackups()) {
+    // A backup being taken may be building on one that has expired, and does this itself once it is done.
+    if (backupsInProgress.has(vmUuid)) continue;
     await applyRetention(vmUuid).catch((err: unknown) => {
-      console.warn(`[backup] Retention pass failed for ${vmUuid}: ${String(err)}`);
+      console.warn(`[backup] Retention pass failed for ${vmUuid}: ${failureOf(err).error}`);
     });
     await sweepAbandonedBackupDirs(vmUuid).catch((err: unknown) => {
-      console.warn(`[backup] Abandoned-directory sweep failed for ${vmUuid}: ${String(err)}`);
+      console.warn(`[backup] Abandoned-directory sweep failed for ${vmUuid}: ${failureOf(err).error}`);
     });
   }
 }
@@ -1864,17 +1634,16 @@ export async function applyRetentionAll(): Promise<void> {
 // still filling the volume.
 //
 // Generous, because deleting a *live* backup's directory would be far worse
-// than leaving a stale one: the longest copy the engine will wait for is 6
-// hours, so 24 hours is well past anything that could still be running, and a
-// VM with a backup in flight is skipped outright.
+// than leaving a stale one: 24 hours without a byte written is well past
+// anything that could still be running, and a VM with a backup in flight is
+// skipped outright.
 const ABANDONED_BACKUP_AGE_MS = 24 * 60 * 60_000;
 
-export async function sweepAbandonedBackupDirs(vmUuid: string): Promise<string[]> {
-  if (backupsInProgress.has(vmUuid)) return [];
+async function sweepAbandonedBackupDirs(vmUuid: string): Promise<void> {
 
   const cutoff = Date.now() - ABANDONED_BACKUP_AGE_MS;
   const swept: string[] = [];
-  for (const dir of await listUnusableBackupDirs(vmUuid)) {
+  for (const dir of (await scanManifests(vmUuid)).unusable) {
     // Only ever the never-finished ones. A directory marked `.complete` whose
     // manifest merely failed to read may be a perfectly good backup behind a
     // transient I/O error, and is left for the operator to decide about.
@@ -1895,7 +1664,6 @@ export async function sweepAbandonedBackupDirs(vmUuid: string): Promise<string[]
         + `left by an interrupted run: ${swept.join(', ')}`,
     });
   }
-  return swept;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

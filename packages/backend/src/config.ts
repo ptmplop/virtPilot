@@ -65,6 +65,8 @@ if (isProd && !authPasswordHash && authPasswordLegacy.length < 8) {
   throw new Error('AUTH_PASSWORD is shorter than 8 characters - refusing to start');
 }
 
+const envFilePath = path.resolve(__dirname, '..', '.env');
+
 // Encryption key for at-rest secrets (TOTP, VM passwords). Optional: defaults
 // to a value derived from JWT_SECRET when missing, so existing installs don't
 // break. install.sh writes a dedicated key going forward.
@@ -119,5 +121,7 @@ export const config = {
   tlsKeyPath: process.env.TLS_KEY_PATH ?? path.join(storageRoot, 'tls', 'key.pem'),
   // Dotted env file path so the auth route can rewrite the hash after a
   // successful legacy-plaintext login.
-  envFilePath: path.resolve(__dirname, '..', '.env'),
+  envFilePath,
+  // In seconds, as a token's time is. See lib/session.
+  envChangedAt: (fs.statSync(envFilePath, { throwIfNoEntry: false })?.mtimeMs ?? 0) / 1000,
 };

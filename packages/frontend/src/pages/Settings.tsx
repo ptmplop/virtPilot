@@ -4,48 +4,22 @@ import { toast } from 'sonner';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { SectionHeading } from '@/components/ui/SectionHeading';
 import { Layout } from '@/components/layout/Layout';
+import { LoadFailed } from '@/components/ui/LoadFailed';
+import { Panel } from '@/components/ui/Panel';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { CodeInput } from '@/components/ui/CodeInput';
 import { Dialog } from '@/components/ui/Dialog';
 import { useSettings } from '@/hooks/useSettings';
-import { api } from '@/lib/api';
+import { api, apiErrorMessage } from '@/lib/api';
+import { covers, isIpRange } from '@/lib/ipRange';
 import type { Settings, BackupSettings } from '@/types';
 
 type TotpSetupState = 'idle' | 'setup';
 
-// Whether an allowlist entry (an address, or an IPv4 CIDR range) covers an address —
-// so the page offers to add yours only when the list doesn't already let you in.
-function ipv4ToInt(ip: string): number | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  let n = 0;
-  for (const p of parts) {
-    const v = Number(p);
-    if (!/^\d{1,3}$/.test(p) || v > 255) return null;
-    n = n * 256 + v;
-  }
-  return n;
-}
-
-function entryCovers(entry: string, ip: string): boolean {
-  if (entry === ip) return true;
-  const [net, bitsText] = entry.split('/');
-  if (bitsText === undefined) return false;
-  const a = ipv4ToInt(net);
-  const b = ipv4ToInt(ip);
-  const bits = Number(bitsText);
-  if (a === null || b === null || !(bits >= 0 && bits <= 32)) return false;
-  const size = 2 ** (32 - bits);
-  return Math.floor(a / size) === Math.floor(b / size);
-}
-
-function apiError(err: unknown): string | undefined {
-  return (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-}
-
 export function SettingsPage() {
-  const { data: settings, isLoading } = useSettings();
+  const { data: settings, isLoading, error, refetch } = useSettings();
   const queryClient = useQueryClient();
 
   const [maxLogs, setMaxLogs] = useState<string>('');
@@ -70,7 +44,7 @@ export function SettingsPage() {
       queryClient.setQueryData(['settings'], (prev: typeof settings) => prev ? { ...prev, ...updated } : prev);
       toast.success('Settings saved');
     },
-    onError: () => toast.error('Failed to save settings'),
+    onError: (err) => toast.error(apiErrorMessage(err, 'Failed to save settings')),
   });
 
   const saveIpWhitelist = useMutation({
@@ -80,10 +54,10 @@ export function SettingsPage() {
     },
     onSuccess: (updated) => {
       queryClient.setQueryData(['settings'], (prev: typeof settings) => prev ? { ...prev, ...updated } : prev);
-      toast.success('IP whitelist saved');
+      toast.success('IP allowlist saved');
     },
     // The server refuses a list that would shut you out, and says which address it saw.
-    onError: (err) => toast.error(apiError(err) ?? 'Failed to save IP whitelist'),
+    onError: (err) => toast.error(apiErrorMessage(err, 'Failed to save the IP allowlist'), { duration: 10_000 }),
   });
 
   function handleSaveMaxLogs() {
@@ -95,18 +69,11 @@ export function SettingsPage() {
     saveSettings.mutate({ maxLogs: n });
   }
 
-  function isValidIpEntry(value: string): boolean {
-    if (/^(\d{1,3}\.){3}\d{1,3}$/.test(value)) return true;
-    if (/^(\d{1,3}\.){3}\d{1,3}\/(\d|[12]\d|3[0-2])$/.test(value)) return true;
-    if (value.includes(':') && /^[0-9a-fA-F:]{2,}$/.test(value)) return true;
-    return false;
-  }
-
   function handleAddIp() {
     const value = newIp.trim();
     if (!value) return;
-    if (!isValidIpEntry(value)) {
-      setIpError('Invalid IP address or CIDR range');
+    if (!isIpRange(value)) {
+      setIpError('Not an IP address or CIDR range');
       return;
     }
     if (ipWhitelist.includes(value)) {
@@ -136,7 +103,7 @@ export function SettingsPage() {
       setTotpSetupState('setup');
       setTimeout(() => totpConfirmRef.current?.focus(), 50);
     },
-    onError: () => toast.error('Failed to start 2FA setup'),
+    onError: (err) => toast.error(apiErrorMessage(err, 'Failed to start 2FA setup')),
   });
 
   const enable2fa = useMutation({
@@ -153,14 +120,26 @@ export function SettingsPage() {
       setTotpSecret('');
       toast.success('Two-factor authentication enabled');
     },
-    onError: () => toast.error('Invalid code - please try again'),
+    onError: (err) => {
+      toast.error(apiErrorMessage(err, 'Failed to turn on 2FA'));
+      setTotpConfirmCode('');
+      totpConfirmRef.current?.focus();
+    },
   });
 
-  // Removing 2FA clears the secret (the authenticator must be enrolled again), so it asks first.
+  // Removing 2FA clears the secret (the authenticator must be enrolled again), so it asks first,
+  // and for a code: a session alone must not be enough to turn the second factor off.
   const [removeTotpOpen, setRemoveTotpOpen] = useState(false);
+  const [removeCode, setRemoveCode] = useState('');
+  const [removeError, setRemoveError] = useState<string>();
+  const openRemoveTotp = () => {
+    setRemoveCode('');
+    setRemoveError(undefined);
+    setRemoveTotpOpen(true);
+  };
   const disable2fa = useMutation({
-    mutationFn: async () => {
-      await api.delete('/api/2fa');
+    mutationFn: async (code: string) => {
+      await api.delete('/api/2fa', { data: { code } });
     },
     onSuccess: () => {
       queryClient.setQueryData(['settings'], (prev: typeof settings) =>
@@ -169,7 +148,10 @@ export function SettingsPage() {
       setRemoveTotpOpen(false);
       toast.success('Two-factor authentication removed');
     },
-    onError: () => toast.error('Failed to remove 2FA'),
+    onError: (err) => {
+      setRemoveError(apiErrorMessage(err, 'Failed to remove 2FA'));
+      setRemoveCode('');
+    },
   });
 
   // Backup settings
@@ -191,7 +173,7 @@ export function SettingsPage() {
       queryClient.setQueryData(['settings'], (prev: typeof settings) => prev ? { ...prev, ...updated } : prev);
       toast.success('Backup settings saved');
     },
-    onError: () => toast.error('Failed to save backup settings'),
+    onError: (err) => toast.error(apiErrorMessage(err, 'Failed to save backup settings')),
   });
 
   function handleSaveBackup() {
@@ -211,7 +193,7 @@ export function SettingsPage() {
     && (parseInt(backupRetentionDays, 10) !== settings.backup.retentionDays || backupCompression !== settings.backup.compression);
   const ipDirty = JSON.stringify(ipWhitelist) !== JSON.stringify(rawWhitelist ?? []);
   const clientIp = settings?.clientIp;
-  const clientCovered = !!clientIp && ipWhitelist.some((e) => entryCovers(e, clientIp));
+  const clientCovered = !!clientIp && ipWhitelist.some((e) => covers(e, clientIp));
 
   const configRows: [string, string][] = settings ? [
     ['Storage root',        settings.storageRoot],
@@ -225,6 +207,11 @@ export function SettingsPage() {
 
   return (
     <Layout title="Settings" subtitle="Host configuration, log retention and access control.">
+      {/* Not the fields without their values: an allowlist that couldn't be read would show as empty,
+          and saving would then replace it. */}
+      {!settings && !isLoading ? (
+        <Panel><LoadFailed what="settings" error={error} onRetry={refetch} /></Panel>
+      ) : (
       <div className="space-y-8">
 
       {/* Host configuration */}
@@ -301,7 +288,8 @@ export function SettingsPage() {
           <SectionHeading label="Backups" />
           <p className="mt-2 text-xs text-muted-foreground">
             Global defaults for all VM backups. Individual schedules can override the retention period.
-            Set retention to <span className="font-mono">0</span> to keep backups forever.
+            Set retention to <span className="font-mono">0</span> to keep backups forever. A VM's newest good backup
+            stays whatever its age.
           </p>
         </div>
         <div className="overflow-hidden rounded-xl border border-border bg-card px-5 py-4">
@@ -346,9 +334,10 @@ export function SettingsPage() {
         <div>
           <SectionHeading label="IP access control" />
           <p className="mt-2 text-xs text-muted-foreground">
-            Restrict login and API access to specific IP addresses or CIDR ranges (e.g.{' '}
-            <span className="font-mono">203.0.113.1</span> or{' '}
-            <span className="font-mono">10.0.0.0/8</span>). Leave empty to allow all IPs.
+            Restrict login and API access to specific IP addresses or CIDR ranges, IPv4 or IPv6 (e.g.{' '}
+            <span className="font-mono">203.0.113.1</span>,{' '}
+            <span className="font-mono">10.0.0.0/8</span> or{' '}
+            <span className="font-mono">2001:db8::/32</span>). Leave empty to allow all IPs.
           </p>
         </div>
         <div className="overflow-hidden rounded-xl border border-border bg-card px-5 py-4">
@@ -447,7 +436,7 @@ export function SettingsPage() {
               </div>
               <Button
                 variant="dangerOutline"
-                onClick={() => setRemoveTotpOpen(true)}
+                onClick={openRemoveTotp}
                 disabled={disable2fa.isPending}
               >
                 <ShieldOff className="h-3.5 w-3.5" />
@@ -488,22 +477,12 @@ export function SettingsPage() {
               </div>
               <div className="flex flex-wrap items-end gap-3">
                 <div className="w-40">
-                  <Input
+                  <CodeInput
                     ref={totpConfirmRef}
                     label="Confirm code"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    placeholder="000000"
                     value={totpConfirmCode}
-                    onChange={(e) => setTotpConfirmCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && totpConfirmCode.length === 6) {
-                        e.preventDefault();
-                        enable2fa.mutate(totpConfirmCode);
-                      }
-                    }}
+                    onChange={setTotpConfirmCode}
+                    onEnter={() => enable2fa.mutate(totpConfirmCode)}
                   />
                 </div>
                 <Button
@@ -526,18 +505,20 @@ export function SettingsPage() {
       </section>
 
       </div>
+      )}
 
       <Dialog
         open={removeTotpOpen}
         onClose={() => setRemoveTotpOpen(false)}
         title="Remove two-factor authentication"
         size="sm"
+        note={removeCode.length !== 6 ? 'Enter the code.' : undefined}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setRemoveTotpOpen(false)} disabled={disable2fa.isPending}>
               Cancel
             </Button>
-            <Button variant="danger" size="sm" onClick={() => disable2fa.mutate()} disabled={disable2fa.isPending}>
+            <Button variant="danger" size="sm" onClick={() => disable2fa.mutate(removeCode)} disabled={disable2fa.isPending || removeCode.length !== 6}>
               {disable2fa.isPending ? 'Removing…' : 'Remove 2FA'}
             </Button>
           </>
@@ -547,6 +528,15 @@ export function SettingsPage() {
           Signing in will need only the password. The authenticator's secret is deleted, so turning
           2FA back on means scanning a new code.
         </p>
+        <div className="mt-4 w-40">
+          <CodeInput
+            label="Authenticator code"
+            value={removeCode}
+            onChange={(code) => { setRemoveCode(code); setRemoveError(undefined); }}
+            onEnter={() => disable2fa.mutate(removeCode)}
+          />
+        </div>
+        {removeError && <p role="alert" className="mt-1.5 text-xs text-destructive">{removeError}</p>}
       </Dialog>
     </Layout>
   );

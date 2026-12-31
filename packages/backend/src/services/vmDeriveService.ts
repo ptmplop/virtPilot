@@ -14,17 +14,26 @@ import fs from 'fs/promises';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
-import * as vmService from './vmService.js';
-import * as storageService from './storageService.js';
-import * as networkService from './networkService.js';
-import * as vmMetaService from './vmMetaService.js';
-import * as backupService from './backupService.js';
-import { copyVmDisks } from './diskCopyService.js';
-import { buildCloudInitIso, getHostSshPublicKey, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
-import { generateMac } from './xmlBuilder.js';
-import { type TraceEntry, formatTrace } from './traceService.js';
-import { validateVmName, validateVmUuid, validateMac, escapeXml } from '../lib/validate.js';
+import { otherTargets, parseDomainDisks } from '../lib/domainDisks.js';
+import { withoutDiscs } from '../lib/domainEdits.js';
 import { parseHostdevs, stripBackingStores, stripHostdevs } from '../lib/hostdevXml.js';
+import { conflict, failureOf, HttpError } from '../lib/httpError.js';
+import { validateVmName, validateVmUuid, validateMac, escapeXml } from '../lib/validate.js';
+import * as backupService from './backupService.js';
+import { buildCloudInitIso, getHostSshPublicKey, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
+import { copyVmDisks } from './diskCopyService.js';
+import { findVm, getVmXml, isLive, needVm, readDefinitions, virsh } from './domain.js';
+import { settleLayers } from './imageLayers.js';
+import * as networkService from './networkService.js';
+import { copyNvram, nvramOf } from './nvram.js';
+import * as storageService from './storageService.js';
+import { type TraceEntry, formatTrace } from './traceService.js';
+import { undoPartialVm } from './vmCreateService.js';
+import { copyNames, missingDiscs, planCopy } from './vmDisks.js';
+import { HOLD_DISKS, HOLD_FROM_CHANGE, whileHolding } from './vmHold.js';
+import * as vmMetaService from './vmMetaService.js';
+import { nicSourceExists, parseInterfacesFromXml } from './vmService.js';
+import { generateMac } from './xmlBuilder.js';
 
 // ─── Domain XML derivation ────────────────────────────────────────────────────
 
@@ -37,7 +46,7 @@ export interface DeriveDomainXmlOptions {
   sourceXml: string;
   newUuid: string;
   newName: string;
-  /** libvirt disk target (`vda`) -> absolute path of the new VM's image. */
+  /** libvirt disk target (`vda`) -> absolute path of the new VM's image, always a qcow2. A disk with none is left out. */
   diskPathByTarget: Map<string, string>;
   nicMacs: DerivedNic[];
   /** Where the new VM's UEFI variables live. Omit for a BIOS domain. */
@@ -102,9 +111,9 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
     return mapped ? `<mac address="${escapeXml(mapped.newMac)}"/>` : whole;
   });
 
-  xml = xml.replace(/<disk\b[^>]*>[\s\S]*?<\/disk>/g, (block) => {
+  xml = xml.replace(/[ \t]*<disk\b[^>]*>[\s\S]*?<\/disk>\n?/g, (block) => {
     const target = block.match(/<target\s+dev=['"]([^'"]+)['"]/)?.[1];
-    const isCdrom = /^<disk\b[^>]*device=['"]cdrom['"]/.test(block);
+    const isCdrom = /^\s*<disk\b[^>]*device=['"]cdrom['"]/.test(block);
 
     if (isCdrom) {
       const currentSource = block.match(/<source\s+file=['"]([^'"]+)['"]/)?.[1];
@@ -113,7 +122,7 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
         // Pointing the new VM at the source's seed would leave it depending on
         // a file that disappears when the source VM is deleted.
         return opts.cloudInitIsoPath
-          ? block.replace(SOURCE_ELEMENT, `<source file="${escapeXml(opts.cloudInitIsoPath)}"/>`)
+          ? block.replace(SOURCE_ELEMENT, () => `<source file="${escapeXml(opts.cloudInitIsoPath!)}"/>`)
           : block.replace(SOURCE_ELEMENT, '');
       }
       // Any other CD is a shared, read-only ISO in a storage dir — both VMs can
@@ -121,10 +130,12 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
       return block;
     }
 
-    if (!target) return block;
-    const newPath = opts.diskPathByTarget.get(target);
-    if (!newPath) return block;
-    return block.replace(SOURCE_ELEMENT, `<source file="${escapeXml(newPath)}"/>`);
+    // One that wasn't copied is the source's own. Both VMs writing to it would ruin it.
+    const newPath = target && opts.diskPathByTarget.get(target);
+    if (!newPath) return '';
+    return block
+      .replace(SOURCE_ELEMENT, () => `<source file="${escapeXml(newPath)}"/>`)
+      .replace(/(<driver\b[^>]*\btype=)(['"])[^'"]*\2/, '$1$2qcow2$2');
   });
 
   return xml;
@@ -200,7 +211,7 @@ async function deriveNetworking(
         }
       }
       if (!free) {
-        throw new Error(
+        throw conflict(
           `Network "${network!.name}" has no free IP addresses left - free one before creating another VM on it${refused ? `. The last one tried: ${refused}` : ''}`,
         );
       }
@@ -238,7 +249,9 @@ interface ProvisionOptions {
   /** Disks to give the new VM, keyed by the source's libvirt target. */
   disks: Array<{ target: string; filename: string }>;
   /** Writes the images. Called once with every resolved destination path. */
-  copyDisks: (placements: DiskPlacement[]) => Promise<void>;
+  copyDisks: (placements: DiskPlacement[], trace: TraceEntry[]) => Promise<void>;
+  /** The source's UEFI variables, if there are any. */
+  nvram: string | null;
   sourceMeta: vmMetaService.VmMeta | null;
   newName: string;
   storageDirId?: string;
@@ -260,26 +273,31 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
 
   // libvirt enforces name uniqueness; catch it here rather than half-way
   // through, once disks have already been written.
-  if (await vmService.findVm(newName)) throw new Error(`A VM named "${newName}" already exists`);
+  if (await findVm(newName)) throw conflict(`A VM named "${newName}" already exists`);
 
-  if (opts.disks.length === 0) throw new Error('The source has no disks to copy');
+  if (opts.disks.length === 0) throw new HttpError(422, 'The source has no disks to copy');
 
   const uuid = randomUUID();
   const trace: TraceEntry[] = [];
   const warnings: string[] = [];
 
   // Until libvirt has heard of it, nothing else keeps its networks here, and a copy can take hours.
-  const sourceNics = vmService.parseInterfacesFromXml(opts.sourceXml);
+  const sourceNics = parseInterfacesFromXml(opts.sourceXml);
   const releaseNetworks = await networkService.holdNetworks(sourceNics.map((n) => n.source), newName);
 
   try {
     // After the hold, or a delete under way would be missed. Restoring a VM whose network has gone
     // is still worth having: its NIC can be replaced once it is here.
     for (const [index, nic] of sourceNics.entries()) {
-      if (nic.source !== '-' && !(await vmService.nicSourceExists(nic.source))) {
+      if (nic.source !== '-' && !(await nicSourceExists(nic.source))) {
         warnings.push(`NIC ${index + 1} is on ${nic.source}, which is no longer on this host. The VM won't start until that NIC is removed.`);
       }
     }
+
+    // A disc whose storage is away is as good as gone: this is how a VM comes back when that storage doesn't.
+    const drives = parseDomainDisks(opts.sourceXml).filter((disk) => !disk.source.startsWith(config.cloudInitDir + path.sep));
+    const discs = (await Promise.all(drives.map((drive) => missingDiscs([drive]).catch(() => [drive.source])))).flat();
+    if (discs.length > 0) warnings.push(`The CD drive is empty, as its disc can't be found: ${discs.map((disc) => path.basename(disc)).join(', ')}.`);
 
     // ── Networking ──────────────────────────────────────────────────────────
     // Ahead of the disks: a pool with nothing to give should say so before an hours-long copy.
@@ -288,7 +306,7 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
     const net = await deriveNetworking(sourceNics, opts.sourceMeta, uuid);
     warnings.push(...net.warnings);
 
-    await storageService.ensureDirs();
+    await storageService.ensureSystemDirs();
     await storageService.ensureSystemVmDir(uuid);
 
     // ── Disks ───────────────────────────────────────────────────────────────
@@ -297,7 +315,10 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       const destPath = await storageService.prepareVmDiskPath(uuid, disk.filename, opts.storageDirId);
       placements.push({ target: disk.target, filename: disk.filename, destPath });
     }
-    await opts.copyDisks(placements);
+    await opts.copyDisks(placements, trace);
+
+    // Its state belongs to the source, and libvirt keeps that to itself.
+    if (/<tpm\b/.test(opts.sourceXml)) warnings.push('The new VM has a TPM of its own with nothing in it, so a guest that keeps its disk key there, as BitLocker does, asks for its recovery key.');
 
     const passedThrough = parseHostdevs(opts.sourceXml).length;
     if (passedThrough > 0) {
@@ -336,8 +357,14 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       ? path.join(storageService.getSystemVmDir(uuid), `${uuid}-nvram.fd`)
       : undefined;
 
+    if (nvramPath) {
+      await copyNvram(opts.nvram, nvramPath, trace).catch((err: unknown) => {
+        warnings.push(`The source's UEFI variables could not be copied, so the new VM may not find its boot loader. ${failureOf(err).error}`);
+      });
+    }
+
     const domainXml = deriveDomainXml({
-      sourceXml: opts.sourceXml,
+      sourceXml: withoutDiscs(opts.sourceXml, discs),
       newUuid: uuid,
       newName,
       diskPathByTarget: new Map(placements.map((p) => [p.target, p.destPath])),
@@ -348,7 +375,7 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
 
     const xmlPath = path.join(config.cloudInitDir, `${uuid}-domain.xml`);
     await fs.writeFile(xmlPath, domainXml, 'utf8');
-    await vmService.defineVm(xmlPath, trace);
+    await virsh(['define', xmlPath], trace);
 
     await storageService.writeVmNameMarker(uuid, newName);
     await vmMetaService.saveVmMeta({
@@ -366,27 +393,11 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
     // Roll back everything this call created. Without it a failure half-way
     // leaves multi-GB disks and an IP allocation attached to a VM that libvirt
     // never learned about.
-    await rollbackPartialVm(uuid);
+    await undoPartialVm(uuid);
     throw err;
   } finally {
     releaseNetworks();
   }
-}
-
-async function rollbackPartialVm(uuid: string): Promise<void> {
-  try {
-    await vmService.deleteVm(uuid, false);
-  } catch { /* never defined — nothing to undefine */ }
-  await storageService.deleteVmDir(uuid).catch(() => {});
-  await networkService.deallocateVmIps(uuid).catch(() => {});
-  await vmMetaService.deleteVmMeta(uuid).catch(() => {});
-  const seed = path.join(config.cloudInitDir, `${uuid}-seed.iso`);
-  const domainXml = path.join(config.cloudInitDir, `${uuid}-domain.xml`);
-  await Promise.all([
-    fs.rm(path.join(config.cloudInitDir, uuid), { recursive: true, force: true }).catch(() => {}),
-    fs.unlink(seed).catch(() => {}),
-    fs.unlink(domainXml).catch(() => {}),
-  ]);
 }
 
 // ─── Clone ────────────────────────────────────────────────────────────────────
@@ -401,77 +412,48 @@ export interface CloneVmOptions {
   password?: string;
 }
 
-// Two clones of the same running VM would each try to take their own snapshot
-// or block job against it, and libvirt allows only one at a time.
-const clonesInProgress = new Set<string>();
-
-export function getClonesInProgress(): string[] {
-  return [...clonesInProgress];
-}
-
 export async function cloneVm(opts: CloneVmOptions): Promise<ProvisionResult & { consistency: string }> {
   const sourceUuid = validateVmUuid(opts.sourceUuid);
-  if (clonesInProgress.has(sourceUuid)) {
-    throw new Error('A clone of this VM is already running - wait for it to finish');
-  }
-  clonesInProgress.add(sourceUuid);
-  try {
-    return await cloneVmInner(sourceUuid, opts);
-  } finally {
-    clonesInProgress.delete(sourceUuid);
-  }
-}
+  const { status } = await needVm(sourceUuid);
+  return whileHolding(sourceUuid, 'it is being cloned', isLive(status) ? HOLD_FROM_CHANGE : HOLD_DISKS, async () => {
+    const before: TraceEntry[] = [];
+    await settleLayers(sourceUuid, before);
+    const definitions = await readDefinitions(sourceUuid);
+    const { live } = definitions;
+    const { images, rest, notes: without } = planCopy(definitions, 'the clone');
+    if (images.length === 0) throw conflict("None of this VM's disks is an image file, so there is nothing to clone.");
+    const names = await copyNames(sourceUuid, images);
+    const sourceXml = await getVmXml(sourceUuid);
+    const sourceMeta = await vmMetaService.getVmMeta(sourceUuid);
 
-async function cloneVmInner(
-  sourceUuid: string,
-  opts: CloneVmOptions,
-): Promise<ProvisionResult & { consistency: string }> {
-  const source = await vmService.getVmInfo(sourceUuid);
-  const sourceXml = await vmService.getVmXml(sourceUuid);
-  const sourceMeta = await vmMetaService.getVmMeta(sourceUuid);
-  const running = source.status === 'running';
-
-  const copyable = source.disks.filter((d) => d.type === 'disk' && d.source);
-  if (copyable.length === 0) throw new Error('The source VM has no disks to clone');
-
-  const basenames = copyable.map((d) => path.basename(d.source));
-  const duplicate = basenames.find((n, i) => basenames.indexOf(n) !== i);
-  if (duplicate) {
-    throw new Error(`Two of the source VM's disks are both named "${duplicate}" - cannot clone until one is renamed`);
-  }
-  const excludeTargets = source.disks.filter((d) => !copyable.includes(d)).map((d) => d.target);
-
-  let consistency = 'offline';
-
-  const result = await provisionDerivedVm({
-    sourceXml,
-    disks: copyable.map((d) => ({ target: d.target, filename: path.basename(d.source) })),
-    copyDisks: async (placements) => {
-      const copy = await copyVmDisks({
-        vmUuid: sourceUuid,
-        vmName: source.name,
-        running,
-        disks: placements.map((p) => ({
-          target: p.target,
-          sourcePath: copyable.find((d) => d.target === p.target)!.source,
-          destPath: p.destPath,
-        })),
-        excludeTargets,
-        // Cloning must never leave a checkpoint (and its dirty bitmap) behind on
-        // the source VM — that is the backup engine's business, not this one's.
-        snapshotLabel: `vpclone-${Date.now().toString(36)}`,
-      });
-      consistency = running ? (copy.consistent ? 'app-consistent' : 'crash-consistent') : 'offline';
-    },
-    sourceMeta,
-    newName: opts.newName,
-    storageDirId: opts.storageDirId,
-    regenerateCloudInit: opts.regenerateCloudInit ?? true,
-    passwordOverride: opts.password,
-    sourceTemplateFilename: sourceMeta?.sourceTemplateFilename,
+    let consistency = 'offline';
+    let notes: string[] = [];
+    const made = await provisionDerivedVm({
+      sourceXml,
+      disks: images.map(({ target }, i) => ({ target, filename: names[i] })),
+      copyDisks: async (placements, trace) => {
+        const copy = await copyVmDisks({
+          vmUuid: sourceUuid,
+          live,
+          disks: placements.map(({ destPath }, i) => ({ target: images[i].target, sourcePath: images[i].source, format: images[i].format, destPath })),
+          excludeTargets: rest,
+          // No checkpoint: that is for backups, and would stay behind on the source.
+          label: `vpclone-${Date.now().toString(36)}`,
+          trace,
+        });
+        notes = copy.notes;
+        if (live || !copy.consistent) consistency = copy.consistent ? 'app-consistent' : 'crash-consistent';
+      },
+      nvram: nvramOf(sourceXml),
+      sourceMeta,
+      newName: opts.newName,
+      storageDirId: opts.storageDirId,
+      regenerateCloudInit: opts.regenerateCloudInit ?? true,
+      passwordOverride: opts.password,
+      sourceTemplateFilename: sourceMeta?.sourceTemplateFilename,
+    });
+    return { ...made, warnings: [...without, ...made.warnings], output: [formatTrace(before), ...notes, made.output].filter(Boolean).join('\n'), consistency };
   });
-
-  return { ...result, consistency };
 }
 
 // ─── Restore into a new VM ────────────────────────────────────────────────────
@@ -490,38 +472,42 @@ export interface RestoreAsNewVmOptions {
  * one's disks — the path that turns backups into "recover the machine I
  * deleted" instead of only "roll this machine back".
  */
-export async function createVmFromBackup(
-  opts: RestoreAsNewVmOptions,
-): Promise<ProvisionResult & { sourceVmName: string }> {
+export async function createVmFromBackup(opts: RestoreAsNewVmOptions): Promise<ProvisionResult & { sourceVmName: string }> {
   const sourceVmUuid = validateVmUuid(opts.sourceVmUuid);
-  const { manifest, bdir } = await backupService.openBackupForRestore(sourceVmUuid, opts.backupId);
+  return backupService.whileReadingBackups(sourceVmUuid, async () => {
+    const { manifest, bdir } = await backupService.openBackupForRestore(sourceVmUuid, opts.backupId);
+    if (!manifest.libvirtXml) {
+      throw new HttpError(422, 'This backup predates full-VM restore - its manifest has no domain definition to rebuild from');
+    }
+    if (manifest.disks.length === 0) throw new HttpError(422, 'Backup contains no disks');
 
-  if (!manifest.libvirtXml) {
-    throw new Error('This backup predates full-VM restore - its manifest has no domain definition to rebuild from');
-  }
-  if (manifest.disks.length === 0) throw new Error('Backup contains no disks');
-
-  const sourceMeta = backupService.decodeMetaFromManifest(manifest.vmMeta);
-
-  const result = await provisionDerivedVm({
-    sourceXml: manifest.libvirtXml,
-    disks: manifest.disks.map((d) => ({
-      target: d.target,
-      filename: backupService.assertSafeBackupDiskFilename(d.filename),
-    })),
-    copyDisks: async (placements) => {
-      for (const p of placements) {
+    const nvram = backupService.nvramIn(manifest, bdir);
+    const has = new Set(manifest.disks.map((disk) => disk.target));
+    const without = [...parseDomainDisks(manifest.libvirtXml).filter((disk) => disk.device === 'disk').map((disk) => disk.target), ...otherTargets(manifest.libvirtXml)].filter((target) => !has.has(target));
+    const sourceMeta = backupService.decodeMetaFromManifest(manifest.vmMeta);
+    const made = await provisionDerivedVm({
+      sourceXml: manifest.libvirtXml,
+      disks: manifest.disks.map((d) => ({ target: d.target, filename: backupService.assertSafeBackupDiskFilename(d.filename) })),
+      copyDisks: async (placements, trace) => {
         // Flattens the incremental chain — the new VM gets one standalone image.
-        await backupService.materialiseBackupDisk(path.join(bdir, p.filename), p.destPath);
-      }
-    },
-    sourceMeta,
-    newName: opts.newName,
-    storageDirId: opts.storageDirId,
-    regenerateCloudInit: opts.regenerateCloudInit ?? true,
-    passwordOverride: opts.password,
-    sourceTemplateFilename: sourceMeta?.sourceTemplateFilename,
+        await backupService.materialiseBackupDisks(placements.map(({ filename, destPath }) => ({ src: path.join(bdir, filename), dest: destPath })), trace);
+      },
+      nvram,
+      sourceMeta,
+      newName: opts.newName,
+      storageDirId: opts.storageDirId,
+      regenerateCloudInit: opts.regenerateCloudInit ?? true,
+      passwordOverride: opts.password,
+      sourceTemplateFilename: sourceMeta?.sourceTemplateFilename,
+    });
+    return {
+      ...made,
+      sourceVmName: manifest.vmName,
+      warnings: [
+        ...(without.length > 0 ? [`The new VM goes without ${without.join(', ')}, which ${without.length === 1 ? 'is' : 'are'} not in the backup.`] : []),
+        ...(!nvram && usesUefi(manifest.libvirtXml) ? ["This backup has no copy of the VM's UEFI boot entries, as those made before 2.18.0 don't. If the guest doesn't start by itself, pick its boot loader in the firmware's Boot Manager."] : []),
+        ...made.warnings,
+      ],
+    };
   });
-
-  return { ...result, sourceVmName: manifest.vmName };
 }

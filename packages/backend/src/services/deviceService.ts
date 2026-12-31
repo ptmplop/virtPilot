@@ -15,7 +15,8 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import type { TraceEntry } from './traceService.js';
-import { virsh as safeVirsh, sudo } from './safeExec.js';
+import { virsh as safeVirsh, sudo, virshBatch } from './safeExec.js';
+import { findVm, isLive, listDomains, needVm, type VmBasics } from './domain.js';
 import { getHostFacts, invalidateHostFacts } from './hostScan.js';
 import { validateVmName } from '../lib/validate.js';
 import type { HostFacts } from '../lib/hostFacts.js';
@@ -71,42 +72,30 @@ export interface VmHostdevs {
   configXml: string;
 }
 
-function lines(out: string): string[] {
-  return out.split('\n').map((l) => l.trim()).filter(Boolean);
-}
-
-async function readVm(uuid: string, running: boolean): Promise<VmHostdevs | null> {
-  try {
-    const configXml = await virsh(['dumpxml', '--inactive', uuid]);
-    const liveXml = running ? await virsh(['dumpxml', uuid]).catch(() => '') : '';
-    return {
-      uuid,
-      name: configXml.match(/<name>([^<]+)<\/name>/)?.[1] ?? uuid,
-      running,
-      config: parseHostdevs(configXml),
-      live: liveXml ? parseHostdevs(liveXml) : [],
-      configXml,
-    };
-  } catch {
-    return null; // undefined between the list and the read
+/**
+ * What VMs have been given, in what they start with next and in what they run with now. Throws if
+ * libvirt can't say: a device read as free is taken from under the VM that runs with it.
+ */
+async function readHostdevs(domains: ReadonlyArray<Pick<VmBasics, 'id' | 'name' | 'status'>>): Promise<VmHostdevs[]> {
+  const answers = await virshBatch(domains.flatMap(({ id }) => [['dumpxml', id, '--inactive'], ['dumpxml', id]]));
+  const vms: VmHostdevs[] = [];
+  for (const [i, { id, name, status }] of domains.entries()) {
+    const [configXml, liveXml] = answers.slice(i * 2, i * 2 + 2);
+    if (configXml === null || liveXml === null) {
+      // Deleted since it was listed, or libvirt not answering, which are not the same.
+      if (await findVm(id)) throw new Error(`libvirt could not say which devices ${name} has.`);
+      continue;
+    }
+    const running = isLive(status);
+    vms.push({ uuid: id, name, running, config: parseHostdevs(configXml), live: running ? parseHostdevs(liveXml) : [], configXml });
   }
+  return vms;
 }
 
-export async function listVmHostdevs(): Promise<VmHostdevs[]> {
-  const [all, running] = await Promise.all([
-    virsh(['list', '--all', '--uuid']).then(lines).catch(() => [] as string[]),
-    virsh(['list', '--uuid']).then(lines).catch(() => [] as string[]),
-  ]);
-  const up = new Set(running);
-  const vms = await Promise.all(all.map((uuid) => readVm(uuid, up.has(uuid))));
-  return vms.filter((v): v is VmHostdevs => v !== null);
-}
+export const listVmHostdevs = async (): Promise<VmHostdevs[]> => readHostdevs(await listDomains());
 
 async function getVm(uuid: string): Promise<VmHostdevs> {
-  const id = validateVmName(uuid);
-  const state = (await virsh(['domstate', id]).catch(() => '')).trim();
-  if (!state) throw new DeviceError('VM not found', 404);
-  const vm = await readVm(id, state === 'running' || state === 'paused' || state === 'in shutdown');
+  const [vm] = await readHostdevs([await needVm(uuid)]);
   if (!vm) throw new DeviceError('VM not found', 404);
   return vm;
 }
@@ -489,6 +478,11 @@ async function detachDeviceNow(uuid: string, key: string, trace?: TraceEntry[]):
           reason = `The running guest didn't let go of it (${friendly(err, facts)}). It leaves when the VM next stops.`;
         }
       }
+      // libvirt gives the guest five seconds, and says "done" to one that hasn't answered by then.
+      if (applied === 'now' && live.length && (await getVm(uuid)).live.some((h) => live.some((e) => e.liveXml === h.xml))) {
+        applied = 'next-stop';
+        reason = "The running guest hasn't let go of it yet. It leaves when the guest does, or when the VM next stops.";
+      }
     }
   }
   return { applied, reason };
@@ -618,14 +612,9 @@ export async function explainStartFailure(err: unknown): Promise<string | null> 
   return translatePassthroughError(raw, facts);
 }
 
-/** True when the VM's saved configuration passes a PCI device through. */
+/** Whether the VM's saved configuration passes a PCI device through. */
 export async function hasPciPassthrough(uuid: string): Promise<boolean> {
-  try {
-    const xml = await virsh(['dumpxml', '--inactive', validateVmName(uuid)]);
-    return parseHostdevs(xml).some((h) => h.type === 'pci');
-  } catch {
-    return false;
-  }
+  return parseHostdevs(await virsh(['dumpxml', '--inactive', validateVmName(uuid)])).some((h) => h.type === 'pci');
 }
 
 // ─── Host settings (root helper) ──────────────────────────────────────────────

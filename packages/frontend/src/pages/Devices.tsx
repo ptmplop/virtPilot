@@ -6,6 +6,7 @@ import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Menu, type MenuItem } from '@/components/ui/Menu';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -83,7 +84,7 @@ function UsedBy({ d }: { d: PassthroughDevice }) {
 }
 
 export function DevicesPage() {
-  const { data: inv, isLoading, isError, error } = useDeviceInventory();
+  const { data: inv, isLoading, isError, error, refetch } = useDeviceInventory();
   const keep = useKeepDevice();
   const vfs = useVirtualFunctions();
   const [showHidden, setShowHidden] = useState(false);
@@ -191,9 +192,7 @@ export function DevicesPage() {
             <Skeleton className="h-72 rounded-lg" />
           </>
         ) : isError || !inv ? (
-          <Panel className="px-5 py-10 text-center text-[13px] text-muted-foreground">
-            Couldn't read this host's devices: {apiErrorMessage(error, 'the server did not answer')}. The list tries again on its own.
-          </Panel>
+          <Panel><LoadFailed what="host's devices" error={error} onRetry={refetch} /></Panel>
         ) : (
           <>
             <HostChecksPanel host={inv.host} />

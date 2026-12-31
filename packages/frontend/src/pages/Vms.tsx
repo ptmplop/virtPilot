@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   CopyPlus,
+  Play,
   Plus,
   Power,
   PowerOff,
@@ -16,11 +17,12 @@ import { apiErrorMessage } from '@/lib/api';
 import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/Button';
 import { SearchInput } from '@/components/ui/SearchInput';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { CloneVmDialog } from '@/components/CloneVmDialog';
-import { useVms, useDeleteVm, useVmAction } from '@/hooks/useVms';
-import { formatMemory } from '@/lib/format';
+import { useVms, useVmAction } from '@/hooks/useVms';
+import { figure, formatMemory } from '@/lib/format';
 import { cn } from '@/lib/cn';
 import type { VmSummary } from '@/types';
 import { Panel, Stat, StatStrip } from '@/components/ui/Panel';
@@ -45,12 +47,13 @@ const WIDE_ONLY = 'hidden lg:block';
 
 export function VmsPage() {
   const [search, setSearch] = useState('');
-  const { data: vms, isLoading, error } = useVms();
+  const { data, isLoading, error, refetch } = useVms();
+  // Not the last list either, once it can't be read again: a VM may have started or stopped since.
+  const vms = error ? undefined : data;
 
-  const total      = vms?.length ?? 0;
-  const running    = vms?.filter((v) => v.status === 'running').length ?? 0;
-  const stopped    = vms?.filter((v) => v.status === 'stopped').length ?? 0;
-  const totalCpus  = vms?.reduce((s, v) => s + v.cpus, 0) ?? 0;
+  const total   = vms?.length ?? 0;
+  const running = vms?.filter((v) => v.status === 'running').length ?? 0;
+  const tile = (read: (all: VmSummary[]) => number) => figure({ data: vms, isLoading }, read);
 
   const filtered = (vms ?? []).filter((v) =>
     v.name.toLowerCase().includes(search.toLowerCase().trim())
@@ -73,10 +76,10 @@ export function VmsPage() {
     >
       {/* Stats */}
       <StatStrip className="mb-6">
-        <Stat label="Virtual machines" value={isLoading ? '…' : total} />
-        <Stat label="Running" value={isLoading ? '…' : running} tone={running > 0 ? 'ok' : undefined} />
-        <Stat label="Stopped" value={isLoading ? '…' : stopped} />
-        <Stat label="vCPUs allocated" value={isLoading ? '…' : totalCpus} />
+        <Stat label="Virtual machines" value={tile((all) => all.length)} />
+        <Stat label="Running" value={tile(() => running)} tone={running > 0 ? 'ok' : undefined} />
+        <Stat label="Stopped" value={tile((all) => all.filter((v) => v.status === 'stopped').length)} />
+        <Stat label="vCPUs allocated" value={tile((all) => all.reduce((sum, v) => sum + v.cpus, 0))} />
       </StatStrip>
 
       {/* Search + console-popup pref */}
@@ -110,13 +113,7 @@ export function VmsPage() {
         )}
 
         {/* Error */}
-        {!isLoading && error && (
-          <div className="px-6 py-14 text-center">
-            <Server className="mx-auto mb-3 h-5 w-5 text-destructive" />
-            <p className="text-[13.5px] font-semibold text-foreground">Backend unavailable</p>
-            <p className="mt-1 text-[13px] text-muted-foreground">Failed to load VMs. Is the backend running?</p>
-          </div>
-        )}
+        {!isLoading && error && <LoadFailed what="virtual machines" error={error} onRetry={refetch} />}
 
         {/* Empty — no VMs */}
         {!isLoading && !error && total === 0 && (
@@ -189,7 +186,6 @@ function VmRow({ vm }: { vm: VmSummary }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
   const [flash, setFlash] = useState<'success' | 'error' | null>(null);
-  const deleteVm = useDeleteVm();
   const action = useVmAction(vm.id);
   // The logo chosen for this VM, else the one its template implies (as on the dashboard).
   const logoSlug = useLogoStore((s) => s.vms[vm.name]) ?? osSlugFromImage(vm.sourceTemplateFilename);
@@ -205,7 +201,7 @@ function VmRow({ vm }: { vm: VmSummary }) {
     const label =
       a === 'stop'   ? (force ? 'Force off'   : 'Power off') :
       a === 'reboot' ? (force ? 'Hard reset'  : 'Reboot')    :
-      'Power on';
+      vm.status === 'paused' ? 'Resume' : 'Power on';
     try {
       await action.mutateAsync({ action: a, params: force ? { force: 'true' } : undefined });
       toast.success(`${label} command sent`);
@@ -213,17 +209,6 @@ function VmRow({ vm }: { vm: VmSummary }) {
     } catch (err) {
       // A start held up by a passed-through device says which and why.
       toast.error(apiErrorMessage(err, `Failed: ${label.toLowerCase()}`), { duration: 10_000 });
-      triggerFlash('error');
-    }
-  };
-
-  const handleDelete = async (deleteStorage: boolean) => {
-    try {
-      await deleteVm.mutateAsync({ uuid: vm.id, deleteStorage });
-      toast.success(`${vm.name} deleted`);
-      setDeleteOpen(false);
-    } catch {
-      toast.error('Failed to delete VM');
       triggerFlash('error');
     }
   };
@@ -305,7 +290,8 @@ function VmRow({ vm }: { vm: VmSummary }) {
                 { label: 'Force off', hint: 'immediate', icon: <PowerOff className="h-3.5 w-3.5" />, onSelect: () => handleAction('stop', true), danger: true },
               ] : [
                 // Paused or crashed: nothing graceful can answer, but it can be forced off.
-                { label: 'Force off', hint: 'immediate', icon: <PowerOff className="h-3.5 w-3.5" />, onSelect: () => handleAction('stop', true), danger: true },
+                ...(vm.status === 'paused' ? [{ label: 'Resume', icon: <Play className="h-3.5 w-3.5" />, onSelect: () => handleAction('start') }] : []),
+                { label: 'Force off', hint: 'immediate', icon: <PowerOff className="h-3.5 w-3.5" />, onSelect: () => handleAction('stop', true), danger: true, separated: vm.status === 'paused' },
               ]}
             />
           )}
@@ -349,13 +335,7 @@ function VmRow({ vm }: { vm: VmSummary }) {
         </div>
       </div>
 
-      <DeleteVmDialog
-        open={deleteOpen}
-        vmName={vm.name}
-        isPending={deleteVm.isPending}
-        onClose={() => setDeleteOpen(false)}
-        onConfirm={handleDelete}
-      />
+      <DeleteVmDialog open={deleteOpen} vmUuid={vm.id} vmName={vm.name} onClose={() => setDeleteOpen(false)} />
 
       {cloneOpen && (
         <CloneVmDialog

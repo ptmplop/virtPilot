@@ -160,6 +160,12 @@ describe('vxlanNetworkXml', () => {
     expect(xml).toContain("<range start='10.0.2.2' end='10.0.2.254'/>");
   });
 
+  it('goes by MAC address where the host\'s dnsmasq can, as copies of a VM share a client ID', () => {
+    const dhcp = { address: '10.0.2.1', prefix: 24, start: '10.0.2.2', end: '10.0.2.254' };
+    expect(vxlanNetworkXml({ ...base, dhcp: { ...dhcp, ignoreClientIds: true } })).toContain('dhcp-ignore-clid');
+    expect(vxlanNetworkXml({ ...base, dhcp: { ...dhcp, ignoreClientIds: false } })).not.toContain('dhcp-ignore-clid');
+  });
+
   it('escapes what it is given', () => {
     expect(vxlanNetworkXml({ ...base, bridge: "x'/><evil" })).not.toContain('<evil');
   });

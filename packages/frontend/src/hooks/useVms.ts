@@ -1,5 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
 import type { DhcpReservation, FirewallConfig, Vm, VmCredentials, VmMeta, VmMetricsRange, VmMetricsResponse, VmSnapshot, VmStatsResponse, VmSummary } from '@/types';
 
 // Exported so hooks in other files invalidate the same keys these queries
@@ -103,26 +104,36 @@ export interface CloneVmResult {
   warnings: string[];
 }
 
-// Cloning a large disk takes as long as a backup does, so the request opts out
-// of the client's default 30s timeout.
 export function useCloneVm(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (input: CloneVmInput) => {
-      const { data } = await api.post<CloneVmResult>(`/api/vms/${uuid}/clone`, input, { timeout: 0 });
+      const { data } = await api.post<CloneVmResult>(`/api/vms/${uuid}/clone`, input);
       return data;
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: KEYS.vms }),
   });
 }
 
+/** `forget` deletes one whose storage can't be reached, and the record of what is there. */
+export interface DeleteVmInput {
+  uuid: string;
+  deleteStorage: boolean;
+  forget?: boolean;
+}
+
 export function useDeleteVm() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ uuid, deleteStorage }: { uuid: string; deleteStorage?: boolean }) => {
-      await api.delete(`/api/vms/${uuid}`, { params: { deleteStorage } });
+    mutationFn: async ({ uuid, deleteStorage, forget }: DeleteVmInput) => {
+      const { data } = await api.delete<{ warning?: string }>(`/api/vms/${uuid}`, { params: { deleteStorage, forget } });
+      return data;
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: KEYS.vms }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.vms });
+      qc.invalidateQueries({ queryKey: ['vm-disks'] });
+      qc.invalidateQueries({ queryKey: ['storage-dirs'] });
+    },
   });
 }
 
@@ -143,10 +154,12 @@ export function useAddDisk(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (payload: { sizeGb: number; target?: string; storageDirId?: string }) => {
-      await api.post(`/api/vms/${uuid}/disks`, payload);
+      const { data } = await api.post<{ target: string }>(`/api/vms/${uuid}/disks`, payload);
+      return data;
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: KEYS.vm(uuid) });
+      qc.invalidateQueries({ queryKey: ['vm-disks'] });
       qc.invalidateQueries({ queryKey: ['storage-dirs'] });
     },
   });
@@ -156,16 +169,20 @@ export function useDetachDisk(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (target: string) => {
-      await api.delete(`/api/vms/${uuid}/disks/${target}`);
+      const { data } = await api.delete<{ pending: boolean; file: string }>(`/api/vms/${uuid}/disks/${target}`);
+      return data;
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: KEYS.vm(uuid) }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: KEYS.vm(uuid) });
+      qc.invalidateQueries({ queryKey: ['vm-disks'] });
+    },
   });
 }
 
 export function useAttachCdrom(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (payload: { isoFilename: string; target?: string }) => {
+    mutationFn: async (payload: { isoFilename: string; storageDirId: string; target?: string }) => {
       await api.post(`/api/vms/${uuid}/cdrom`, payload);
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: KEYS.vm(uuid) }),
@@ -264,7 +281,8 @@ export function useCreateSnapshot(uuid: string) {
   const invalidate = () => qc.invalidateQueries({ queryKey: [...KEYS.vm(uuid), 'snapshots'] });
   return useMutation({
     mutationFn: async (payload: { name: string; description?: string }) => {
-      await api.post(`/api/vms/${uuid}/snapshots`, payload, { timeout: 3 * 60_000 });
+      const { data } = await api.post<{ warning?: string }>(`/api/vms/${uuid}/snapshots`, payload);
+      return data;
     },
     onSuccess: invalidate,
     onError: invalidate,
@@ -275,9 +293,10 @@ export function useDeleteSnapshot(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (snapshotName: string) => {
-      await api.delete(`/api/vms/${uuid}/snapshots/${snapshotName}`, { timeout: 3 * 60_000 });
+      const { data } = await api.delete<{ warning?: string; note?: string }>(`/api/vms/${uuid}/snapshots/${encodeURIComponent(snapshotName)}`);
+      return data;
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: [...KEYS.vm(uuid), 'snapshots'] }),
+    onSettled: () => qc.invalidateQueries({ queryKey: [...KEYS.vm(uuid), 'snapshots'] }),
   });
 }
 
@@ -285,7 +304,7 @@ export function useRevertSnapshot(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (snapshotName: string) => {
-      const { data } = await api.post<{ warning?: string }>(`/api/vms/${uuid}/snapshots/${snapshotName}/revert`, undefined, { timeout: 3 * 60_000 });
+      const { data } = await api.post<{ warning?: string }>(`/api/vms/${uuid}/snapshots/${encodeURIComponent(snapshotName)}/revert`);
       return data;
     },
     onSuccess: () => {
@@ -297,16 +316,18 @@ export function useRevertSnapshot(uuid: string) {
 }
 
 export function useSnapshotToTemplate(uuid: string) {
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ snapshotName, templateName }: { snapshotName: string; templateName: string }) => {
-      // Converting a snapshot to a template copies the whole backing chain, so
-      // it easily outruns the 30s axios default — match the backend's budget.
-      const { data } = await api.post<{ ok: boolean; filename: string; sourceTemplateFilename?: string }>(
-        `/api/vms/${uuid}/snapshots/${snapshotName}/to-template`,
+      const { data } = await api.post<{ filename: string; sourceTemplateFilename?: string }>(
+        `/api/vms/${uuid}/snapshots/${encodeURIComponent(snapshotName)}/to-template`,
         { templateName },
-        { timeout: 5 * 60_000 },
       );
       return data;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['templates'] });
+      qc.invalidateQueries({ queryKey: ['storage-dirs'] });
     },
   });
 }
@@ -356,7 +377,7 @@ export function useResizeDisk(uuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ target, addGb }: { target: string; addGb: number }) => {
-      await api.post(`/api/vms/${uuid}/disks/${target}/resize`, { addGb }, { timeout: 120_000 });
+      await api.post(`/api/vms/${uuid}/disks/${target}/resize`, { addGb });
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: KEYS.vm(uuid) }),
   });

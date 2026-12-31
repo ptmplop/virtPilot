@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { Callout } from '@/components/ui/Callout';
 import { Dialog } from '@/components/ui/Dialog';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
 import { RowAction } from '@/components/ui/RowAction';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -16,9 +17,10 @@ import { DeviceSummary, shortAddress } from './DeviceBits';
 
 // A row says nothing about its state when all is settled; a change waiting for the
 // next start or stop, or a device that has left the host, is a note under its name.
-export function VmDevicesTab({ vmUuid, vmName }: { vmUuid: string; vmName: string }) {
-  const { data: view, isLoading, isError, error, refetch } = useVmDevices(vmUuid);
-  const { data: inv } = useDeviceInventory();
+// Reading a server's devices is real work for the host, so not while another tab is in front.
+export function VmDevicesTab({ vmUuid, vmName, shown }: { vmUuid: string; vmName: string; shown: boolean }) {
+  const { data: view, isLoading, isError, error, refetch } = useVmDevices(vmUuid, { enabled: shown });
+  const { data: inv } = useDeviceInventory({ enabled: shown });
   const detach = useDetachDevice(vmUuid);
   const keep = useKeepAttached(vmUuid);
   const [adding, setAdding] = useState(false);
@@ -69,10 +71,7 @@ export function VmDevicesTab({ vmUuid, vmName }: { vmUuid: string; vmName: strin
           }
         />
         {isError && !view ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-[13px] text-muted-foreground">
-            <span>Couldn't read this VM's devices: {apiErrorMessage(error, 'the server did not answer')}.</span>
-            <Button size="sm" variant="secondary" onClick={() => void refetch()}>Try again</Button>
-          </div>
+          <LoadFailed compact what="VM's devices" error={error} onRetry={refetch} />
         ) : isLoading || !view ? (
           <div className="p-3"><Skeleton className="h-14 rounded-lg" /></div>
         ) : view.devices.length === 0 ? (

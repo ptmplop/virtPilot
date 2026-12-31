@@ -8,11 +8,15 @@ export interface SseEvent { type: string; text: string }
 
 export interface StreamHandle { close: () => void }
 
+/**
+ * `onError` is given the server's words if it refused, in which case nothing was
+ * started, and nothing if the connection was lost.
+ */
 export function streamSse(
   url: string,
   token: string,
   onEvent: (e: SseEvent) => void,
-  onError: () => void,
+  onError: (refused?: string) => void,
 ): StreamHandle {
   const ctrl = new AbortController();
   let closed = false;
@@ -29,7 +33,11 @@ export function streamSse(
         headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
         signal: ctrl.signal,
       });
-      if (!res.ok || !res.body) { onError(); return; }
+      if (!res.ok || !res.body) {
+        const answer = await res.json().catch(() => null) as { error?: string } | null;
+        if (!closed) onError(answer?.error ?? `The server answered ${res.status}.`);
+        return;
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -55,6 +63,8 @@ export function streamSse(
           }
         }
       }
+      // Whoever is told that it is done closes this. Over without that, it was cut off.
+      if (!closed) onError();
     } catch {
       if (!closed) onError();
     }

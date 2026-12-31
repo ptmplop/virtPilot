@@ -2,8 +2,19 @@ import fs from 'fs/promises';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
-import { run, runSafe, virsh } from './safeExec.js';
-import { validateBridgeName, validateNicName, validateNetworkName, validateIpv4, escapeXml } from '../lib/validate.js';
+import { failureOf } from '../lib/httpError.js';
+import { libvirtHasAnswered, run, runSafe, virsh, virshBatch } from './safeExec.js';
+import { validateBridgeName, validateNicName, validateNetworkName, validateIpv4 } from '../lib/validate.js';
+import { readJsonList, writeJsonList } from '../lib/jsonFile.js';
+import {
+  IGNORE_CLIENT_ID_FLAG,
+  natNetworkXml,
+  parseDnsServers,
+  parseHostRoutes,
+  parseNetworkTitle,
+  routeInTheWay,
+  withClientIdsIgnored,
+} from '../lib/natNetwork.js';
 import { parseArpingReply, parseNeighbours } from '../lib/vmAddresses.js';
 import { managedBridgeXml, planUplink } from '../lib/managedBridge.js';
 import {
@@ -20,7 +31,8 @@ import {
   vxlanNetworkXml,
 } from '../lib/vxlan.js';
 import * as bridgeService from './bridgeService.js';
-import { bridgeExists, defineLibvirtNetwork, removeLibvirtNetwork } from './libvirtBridge.js';
+import { findVm } from './domain.js';
+import { bridgeExists, defineLibvirtNetwork, redefineLibvirtNetwork, removeLibvirtNetwork } from './libvirtBridge.js';
 import * as vxlanService from './vxlanService.js';
 
 export type NetworkType = 'nat' | 'bridge' | 'existing-bridge' | 'vxlan';
@@ -38,6 +50,7 @@ export interface Network {
   cidr: string;
   /** vxlan: with DHCP this host's own address on the network; with a static pool optional; never routes off it */
   gateway: string;
+  /** bridge: what VMs with an address from the pool are told to ask. nat: what this host asks for its VMs, and empty for whatever it uses itself */
   dns: string[];
   bridge: string;
   /** bridge only — physical NIC enslaved to the bridge */
@@ -93,30 +106,21 @@ const networksPath = () => path.join(config.storageRoot, 'networks.json');
 const allocationsPath = () => path.join(config.storageRoot, 'ip-allocations.json');
 
 async function readNetworks(): Promise<Network[]> {
-  try {
-    const raw: unknown[] = JSON.parse(await fs.readFile(networksPath(), 'utf8'));
-    // Migrate legacy type names
-    return raw.map((n: unknown) => {
-      const net = n as Record<string, unknown>;
-      if (net['type'] === 'local') {
-        return { ...net, type: 'nat' } as unknown as Network;
-      }
-      if (net['type'] === 'public') {
-        return { ...net, type: 'bridge', ipMode: 'static' } as unknown as Network;
-      }
-      return net as unknown as Network;
-    });
-  } catch {
-    return [];
-  }
+  // Migrate legacy type names
+  return (await readJsonList(networksPath())).map((n: unknown) => {
+    const net = n as Record<string, unknown>;
+    if (net['type'] === 'local') {
+      return { ...net, type: 'nat' } as unknown as Network;
+    }
+    if (net['type'] === 'public') {
+      return { ...net, type: 'bridge', ipMode: 'static' } as unknown as Network;
+    }
+    return net as unknown as Network;
+  });
 }
 
-async function writeNetworks(networks: Network[]): Promise<void> {
-  // Write-then-rename: every boot rebuilds VXLANs from this file, so a crash
-  // mid-write must leave the previous one intact, not a truncated one.
-  const tmp = `${networksPath()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(networks, null, 2), { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmp, networksPath());
+function writeNetworks(networks: Network[]): Promise<void> {
+  return writeJsonList(networksPath(), networks, 0o600);
 }
 
 // One change at a time: two creates racing would both see the same ID and bridge
@@ -161,27 +165,11 @@ export function vmsArriving(network: Pick<Network, 'id' | 'bridge' | 'libvirtNam
 }
 
 async function readAllocations(): Promise<IpAllocation[]> {
-  let raw: string;
-  try {
-    raw = await fs.readFile(allocationsPath(), 'utf8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw err;
-  }
-  try {
-    return JSON.parse(raw);
-  } catch {
-    // Not from here, as writes are atomic. Kept, as the next write would replace it.
-    console.warn(`[network] ${allocationsPath()} can't be read as JSON: copying it to .corrupt and starting empty`);
-    await fs.copyFile(allocationsPath(), `${allocationsPath()}.corrupt`).catch(() => {});
-    return [];
-  }
+  return (await readJsonList(allocationsPath())) as IpAllocation[];
 }
 
-async function writeAllocations(allocations: IpAllocation[]): Promise<void> {
-  const tmp = `${allocationsPath()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(allocations, null, 2), 'utf8');
-  await fs.rename(tmp, allocationsPath());
+function writeAllocations(allocations: IpAllocation[]): Promise<void> {
+  return writeJsonList(allocationsPath(), allocations);
 }
 
 // One change at a time, read to write. Measured with VMs made at the same moment: one address
@@ -244,6 +232,41 @@ function assertGatewayInCidr(gateway: string, cidr: string): void {
   }
 }
 
+interface AddressRange {
+  /** From its first address, whatever address in it was typed. */
+  cidr: string;
+  prefix: number;
+  first: string;
+  last: string;
+}
+
+function addressRange(raw: unknown): AddressRange {
+  if (typeof raw !== 'string' || !isValidCidr(raw.trim())) throw new NetworkError('Give the network an address range, like 10.0.2.0/24.');
+  const { prefix, networkAddr, first, last } = parseCidr(raw.trim());
+  const [a] = networkAddr.split('.').map(Number);
+  if (prefix === 0 || a === 0 || a === 127 || a >= 224) throw new NetworkError(`${raw.trim()} is not a range machines can have addresses in. Use one like 10.0.2.0/24.`);
+  return { cidr: `${networkAddr}/${prefix}`, prefix, first, last };
+}
+
+/** A range VirtPilot hands addresses out of. libvirt runs DHCP on nothing larger than a /16, and every address of a static pool is listed in the VM wizard. */
+function poolRange(raw: unknown): AddressRange {
+  const range = addressRange(raw);
+  if (range.prefix > 30) throw new NetworkError(`${range.cidr} is too small: it leaves no room for VMs. Use /30 or larger.`);
+  if (range.prefix < 16) throw new NetworkError(`${range.cidr} is too large to hand out addresses from. Use /16 or smaller.`);
+  return range;
+}
+
+/** Only for a network this host gets an address on. With its own subnet taken over, it can lose the way to its gateway, and be out of reach. */
+async function refuseHostOverlap(cidr: string): Promise<void> {
+  const route = routeInTheWay(cidr, parseHostRoutes(await run('ip', ['-j', '-4', 'route', 'show'])));
+  if (!route) return;
+  throw new NetworkError(`${cidr} overlaps ${route.cidr.replace(/\/32$/, '')}, which this host already reaches${route.dev ? ` through ${route.dev}` : ''}. Choose another range.`, 409);
+}
+
+function refuseTakenName(name: string, networks: Network[]): void {
+  if (networks.some((n) => n.name === name)) throw new NetworkError(`A network named "${name}" already exists.`, 409);
+}
+
 function checkCidrConflict(cidr: string, networks: Network[]): void {
   for (const n of networks) {
     if (n.cidr && cidrsOverlap(cidr, n.cidr)) {
@@ -290,6 +313,31 @@ function nextBridgeIndex(networks: Network[]): number {
   return indices.length === 0 ? 0 : Math.max(...indices) + 1;
 }
 
+/**
+ * The next vpN that nothing on this host has, whoever made it. Never one that exists already: it
+ * may belong to something else, and undoing a failed create deletes the bridge. libvirt is asked
+ * too, as a definition that isn't running still holds its bridge's name.
+ */
+async function freeBridgeName(networks: Network[]): Promise<string> {
+  const defined = (await virsh(['net-list', '--all', '--name'])).split('\n').map((name) => name.trim()).filter(Boolean);
+  const infos = await virshBatch(defined.map((name) => ['net-info', name]));
+  const taken = new Set([
+    ...await fs.readdir('/sys/class/net'),
+    ...infos.flatMap((info) => info?.match(/^Bridge:\s+(\S+)/m)?.[1] ?? []),
+  ]);
+  let index = nextBridgeIndex(networks);
+  while (taken.has(`vp${index}`)) index++;
+  return `vp${index}`;
+}
+
+let clientIdsIgnorable = false;
+
+/** Whether this host's dnsmasq can be told to know VMs by their NICs alone, as 2.81 and later can. */
+async function canIgnoreClientIds(): Promise<boolean> {
+  clientIdsIgnorable ||= (await runSafe('dnsmasq', ['--test', '--conf-file=/dev/null', IGNORE_CLIENT_ID_FLAG], { timeout: 5_000 })) !== null;
+  return clientIdsIgnorable;
+}
+
 export async function listNetworks(): Promise<Network[]> {
   return readNetworks();
 }
@@ -309,50 +357,40 @@ export function createNatNetwork(opts: Parameters<typeof createNatNetworkNow>[0]
 }
 
 async function createNatNetworkNow(opts: {
-  name: string;
-  cidr: string;
+  name: unknown;
+  cidr: unknown;
   gateway?: string;
-  dns?: string[];
+  /** Absent or empty: whatever this host itself uses. */
+  dns?: unknown;
 }): Promise<Network> {
-  if (!isValidCidr(opts.cidr)) throw new Error(`Invalid CIDR notation: ${opts.cidr}`);
+  const name = parseNetworkTitle(opts.name);
+  const { cidr, prefix, first, last } = poolRange(opts.cidr);
+  const gateway = validateIpv4(opts.gateway || first);
+  assertGatewayInCidr(gateway, cidr);
+  const dns = parseDnsServers(opts.dns);
   const networks = await readNetworks();
-  checkCidrConflict(opts.cidr, networks);
+  refuseTakenName(name, networks);
+  checkCidrConflict(cidr, networks);
+  await refuseHostOverlap(cidr);
+
   const id = randomUUID();
-  const bridge = `vp${nextBridgeIndex(networks)}`;
   const libvirtName = `virtpilot-${id.slice(0, 8)}`;
-  const { prefix, first, last } = parseCidr(opts.cidr);
-  const gateway = validateIpv4(opts.gateway ?? first);
-  assertGatewayInCidr(gateway, opts.cidr);
-  const dns = opts.dns ?? ['8.8.8.8', '8.8.4.4'];
-  const dhcpStart = gateway === first ? numToIp(ipToNum(first) + 1) : first;
-
-  const xml = `<network>
-  <name>${escapeXml(libvirtName)}</name>
-  <forward mode='nat'/>
-  <bridge name='${escapeXml(bridge)}' stp='on' delay='0'/>
-  <ip address='${escapeXml(gateway)}' prefix='${prefix}'>
-    <dhcp>
-      <range start='${escapeXml(dhcpStart)}' end='${escapeXml(last)}'/>
-    </dhcp>
-  </ip>
-</network>`;
-
-  const xmlPath = path.join(config.storageRoot, `net-${id}.xml`);
-  await fs.writeFile(xmlPath, xml, 'utf8');
-  try {
-    await virsh(['net-define', xmlPath]);
-    await virsh(['net-start', libvirtName]);
-    await virsh(['net-autostart', libvirtName]);
-  } finally {
-    await fs.unlink(xmlPath).catch(() => {});
-  }
+  const bridge = await freeBridgeName(networks);
+  await defineLibvirtNetwork(libvirtName, natNetworkXml({
+    libvirtName, bridge, gateway, prefix, dns, ...dhcpRange(first, last, gateway), ignoreClientIds: await canIgnoreClientIds(),
+  }));
 
   const network: Network = {
-    id, name: opts.name, type: 'nat',
-    cidr: opts.cidr, gateway, dns, bridge, libvirtName,
+    id, name, type: 'nat',
+    cidr, gateway, dns, bridge, libvirtName,
     createdAt: new Date().toISOString(),
   };
-  await writeNetworks([...networks, network]);
+  try {
+    await writeNetworks([...networks, network]);
+  } catch (err) {
+    await removeLibvirtNetwork(libvirtName);
+    throw err;
+  }
   return network;
 }
 
@@ -361,20 +399,20 @@ export function createBridgeNetwork(opts: Parameters<typeof createBridgeNetworkN
 }
 
 async function createBridgeNetworkNow(opts: {
-  name: string;
-  cidr: string;
+  name: unknown;
+  cidr: unknown;
   gateway: string;
   ipMode: BridgeIpMode;
-  dns?: string[];
+  dns?: unknown;
   physicalNic?: string;
 }): Promise<Network> {
-  if (!isValidCidr(opts.cidr)) throw new Error(`Invalid CIDR notation: ${opts.cidr}`);
-  const gateway = validateIpv4(opts.gateway);
-  const networks = await readNetworks();
-  checkCidrConflict(opts.cidr, networks);
-  const bridge = `vp${nextBridgeIndex(networks)}`;
-  const safeBridge = validateBridgeName(bridge);
+  const { name, cidr, gateway, dns } = lanSettings(opts);
   const nic = opts.physicalNic ? validateNicName(opts.physicalNic) : undefined;
+  const networks = await readNetworks();
+  refuseTakenName(name, networks);
+  checkCidrConflict(cidr, networks);
+  const bridge = await freeBridgeName(networks);
+  const safeBridge = validateBridgeName(bridge);
 
   let plan: ReturnType<typeof planUplink> = { refusal: null, steps: [] };
   let nicWasUp = false;
@@ -387,7 +425,7 @@ async function createBridgeNetworkNow(opts: {
     try {
       facts = await bridgeService.readUplinkFacts(nic);
     } catch {
-      throw new Error(`Could not inspect ${nic} - refusing to enslave a NIC whose IP configuration is unknown.`);
+      throw new NetworkError(`Could not tell whether this host uses ${nic} itself, so it was left alone. Try again.`, 500);
     }
     plan = planUplink(nic, safeBridge, facts);
     nicWasUp = facts.up;
@@ -402,27 +440,18 @@ async function createBridgeNetworkNow(opts: {
     }
   }
 
-  // Never adopt a pre-existing vpN device — it may belong to something else,
-  // and the rollback below must only ever delete a bridge we created here.
-  if ((await runSafe('ip', ['link', 'show', 'dev', safeBridge])) !== null) {
-    throw new Error(
-      `Interface "${safeBridge}" already exists on this host. ` +
-      `Remove it (ip link delete ${safeBridge}) or attach it here using "Existing OS bridge".`
-    );
-  }
-
   const id = randomUUID();
   const libvirtName = bridgeService.libvirtNameFor(id);
   await defineLibvirtNetwork(libvirtName, managedBridgeXml({ libvirtName, bridge: safeBridge }));
 
   const network: Network = {
     id,
-    name: opts.name,
+    name,
     type: 'bridge',
     ipMode: opts.ipMode,
-    cidr: opts.cidr,
+    cidr,
     gateway,
-    dns: opts.dns ?? ['8.8.8.8', '8.8.4.4'],
+    dns,
     bridge,
     physicalNic: nic,
     libvirtName,
@@ -432,9 +461,8 @@ async function createBridgeNetworkNow(opts: {
     for (const args of plan.steps) await run('ip', args);
     await writeNetworks([...networks, network]);
   } catch (err) {
-    // A half-built bridge is never written to networks.json, so nextBridgeIndex
-    // would keep handing out the same vpN and every later create — NAT ones
-    // included — would collide with the orphan. Tear it down before rethrowing.
+    // A half-built bridge is never written to networks.json, so nothing in the dashboard
+    // could remove it. Tear it down before rethrowing.
     await removeLibvirtNetwork(libvirtName);
     if (nic && !nicWasUp) await runSafe('ip', ['link', 'set', nic, 'down']);
     throw err;
@@ -442,40 +470,49 @@ async function createBridgeNetworkNow(opts: {
   return network;
 }
 
+/** What both kinds of bridge to a LAN are given. In DHCP mode the range only describes the LAN, which can be any size. */
+function lanSettings(opts: { name: unknown; cidr: unknown; gateway: string; ipMode: BridgeIpMode; dns?: unknown }) {
+  return {
+    name: parseNetworkTitle(opts.name),
+    cidr: (opts.ipMode === 'static' ? poolRange(opts.cidr) : addressRange(opts.cidr)).cidr,
+    gateway: validateIpv4(opts.gateway),
+    dns: opts.dns === undefined || opts.dns === null ? ['8.8.8.8', '8.8.4.4'] : parseDnsServers(opts.dns),
+  };
+}
+
 export function createExistingBridgeNetwork(opts: Parameters<typeof createExistingBridgeNetworkNow>[0]): Promise<Network> {
   return serialized(() => createExistingBridgeNetworkNow(opts));
 }
 
 async function createExistingBridgeNetworkNow(opts: {
-  name: string;
+  name: unknown;
   bridge: string;
-  cidr: string;
+  cidr: unknown;
   gateway: string;
   ipMode: BridgeIpMode;
-  dns?: string[];
+  dns?: unknown;
 }): Promise<Network> {
-  const safeBridge = validateBridgeName(opts.bridge);
-  const stdout = await runSafe('ip', ['link', 'show', 'dev', safeBridge, 'type', 'bridge']) ?? '';
+  const { name, cidr, gateway, dns } = lanSettings(opts);
+  const bridge = validateBridgeName(opts.bridge);
+  const stdout = await runSafe('ip', ['link', 'show', 'dev', bridge, 'type', 'bridge']) ?? '';
   if (!stdout.trim()) {
-    throw new Error(
-      `Bridge "${opts.bridge}" does not exist on this host. ` +
-      `Create it at the OS level first (netplan / /etc/network/interfaces / brctl).`
-    );
+    throw new NetworkError(`Bridge "${bridge}" does not exist on this host. Create it at the OS level first (netplan or /etc/network/interfaces).`, 409);
   }
-  if (!isValidCidr(opts.cidr)) throw new Error(`Invalid CIDR notation: ${opts.cidr}`);
-  const gateway = validateIpv4(opts.gateway);
   const networks = await readNetworks();
-  checkCidrConflict(opts.cidr, networks);
+  const owner = networks.find((n) => n.bridge === bridge && n.type !== 'existing-bridge');
+  if (owner) throw new NetworkError(`${bridge} is the bridge of network "${owner.name}" already. Connect VMs to that one.`, 409);
+  refuseTakenName(name, networks);
+  checkCidrConflict(cidr, networks);
 
   const network: Network = {
     id: randomUUID(),
-    name: opts.name,
+    name,
     type: 'existing-bridge',
     ipMode: opts.ipMode,
-    cidr: opts.cidr,
+    cidr,
     gateway,
-    dns: opts.dns ?? ['8.8.8.8', '8.8.4.4'],
-    bridge: opts.bridge,
+    dns,
+    bridge,
     createdAt: new Date().toISOString(),
   };
   await writeNetworks([...networks, network]);
@@ -506,21 +543,18 @@ export async function listVxlanIds(): Promise<{ next: number | null; used: Vxlan
   return { next: nextFreeVni(used.map((u) => u.vni)), used };
 }
 
-function vxlanAddressing(
+async function vxlanAddressing(
   opts: { ipMode: NetworkIpMode; cidr?: string; gateway?: string },
   networks: Network[],
-): { cidr: string; gateway: string; prefix: number; first: string; last: string } | null {
+): Promise<(AddressRange & { gateway: string }) | null> {
   if (opts.ipMode === 'none') return null;
-  if (typeof opts.cidr !== 'string' || !isValidCidr(opts.cidr)) throw new NetworkError('Give the network an address range, like 10.0.2.0/24.');
-  const { prefix, networkAddr, first, last } = parseCidr(opts.cidr);
-  if (prefix > 30) throw new NetworkError(`${opts.cidr} is too small: it leaves no room for VMs. Use /30 or larger.`);
-  // Every address of a static pool is listed in the VM wizard's picker.
-  if (opts.ipMode === 'static' && prefix < 16) throw new NetworkError(`${opts.cidr} is too large for a static pool. Use /16 or smaller.`);
-  const cidr = `${networkAddr}/${prefix}`;
-  checkCidrConflict(cidr, networks);
-  const gateway = opts.gateway ? validateIpv4(opts.gateway) : opts.ipMode === 'dhcp' ? first : '';
-  if (gateway) assertGatewayInCidr(gateway, cidr);
-  return { cidr, gateway, prefix, first, last };
+  const range = poolRange(opts.cidr);
+  checkCidrConflict(range.cidr, networks);
+  // With DHCP this host has an address on it. With a static pool it has none.
+  if (opts.ipMode === 'dhcp') await refuseHostOverlap(range.cidr);
+  const gateway = opts.gateway ? validateIpv4(opts.gateway) : opts.ipMode === 'dhcp' ? range.first : '';
+  if (gateway) assertGatewayInCidr(gateway, range.cidr);
+  return { ...range, gateway };
 }
 
 export function createVxlanNetwork(opts: Parameters<typeof createVxlanNetworkNow>[0]): Promise<Network> {
@@ -547,7 +581,7 @@ async function createVxlanNetworkNow(opts: {
   if (!['dhcp', 'static', 'none'].includes(opts.ipMode)) throw new VxlanInputError('ipMode must be "dhcp", "static" or "none".');
 
   const networks = await readNetworks();
-  if (networks.some((n) => n.name === name)) throw new NetworkError(`A network named "${name}" already exists.`, 409);
+  refuseTakenName(name, networks);
 
   // Everything that can be refused is refused before the host is touched.
   const uses = await readVxlanIdUses(networks);
@@ -559,7 +593,7 @@ async function createVxlanNetworkNow(opts: {
 
   const port = parseVxlanPort(opts.port);
   const mtu = parseVxlanMtu(opts.mtu) ?? defaultVxlanMtu(await vxlanService.underlayMtu());
-  const addressing = vxlanAddressing(opts, networks);
+  const addressing = await vxlanAddressing(opts, networks);
   const peers = parsePeers(opts.peers, await vxlanService.hostAddresses(), (ip) => ipInCidr(ip, addressing?.cidr ?? ''));
 
   const bridge = vxlanBridgeName(vni);
@@ -577,6 +611,7 @@ async function createVxlanNetworkNow(opts: {
         address: addressing.gateway,
         prefix: addressing.prefix,
         ...dhcpRange(addressing.first, addressing.last, addressing.gateway),
+        ignoreClientIds: await canIgnoreClientIds(),
       }
     : undefined;
   await defineLibvirtNetwork(libvirtName, vxlanNetworkXml({ libvirtName, bridge, mtu, dhcp }));
@@ -658,19 +693,48 @@ export function applyBridgeNetworks(): Promise<void> {
   });
 }
 
-export function startNetworkWatch(intervalMs = 30_000): void {
-  // One pass at a time: against a stalled libvirt a pass can outlast the interval, and
-  // queueing another each time would only make everything behind them wait longer.
-  let busy = false;
-  setInterval(() => {
-    if (busy) return;
-    busy = true;
-    void (async () => {
-      const networks = await readNetworks();
-      await applyBridgeNetworks().catch((err) => console.warn('[bridge] Check failed:', err));
-      if ((await vxlanService.anyVxlanDevice()) || networks.some((n) => n.type === 'vxlan')) await applyVxlanNetworks();
-    })().catch((err) => console.warn('[vxlan] Check failed:', err)).finally(() => { busy = false; });
-  }, intervalMs).unref();
+/**
+ * Networks from before 2.18.0 tell VMs apart by the name each gives itself, which every copy of a
+ * VM shares, so a clone was given its original's address. Put right in the saved definition, for
+ * the next time each network starts, as at the next boot: libvirt can't change it on a running
+ * one, and restarting that takes every VM off it.
+ */
+export function updateNetworkDefinitions(): Promise<void> {
+  return serialized(async () => {
+    const names = (await readNetworks())
+      .filter((n) => n.type === 'nat' || (n.type === 'vxlan' && n.ipMode === 'dhcp'))
+      .flatMap((n) => (n.libvirtName && /^[A-Za-z0-9._-]{1,64}$/.test(n.libvirtName) ? [n.libvirtName] : []));
+    if (names.length === 0 || !(await canIgnoreClientIds())) return;
+    for (const name of names) {
+      try {
+        const xml = withClientIdsIgnored(await virsh(['net-dumpxml', '--inactive', name]));
+        if (!xml) continue;
+        await redefineLibvirtNetwork(xml);
+        console.log(`[network] ${name}: copies of a VM get addresses of their own from the next time it starts`);
+      } catch (err) {
+        console.warn(`[network] Could not update the definition of ${name}: ${failureOf(err).error}`);
+      }
+    }
+  });
+}
+
+/**
+ * Often while libvirt is still starting this host's VMs: its bridges can come up a moment after the
+ * first pass, and the VMs on them are booting. One pass at a time: against a stalled libvirt a pass
+ * can take longer than the time between two.
+ */
+export function startNetworkWatch(): void {
+  const pass = async () => {
+    const networks = await readNetworks();
+    await applyBridgeNetworks().catch((err) => console.warn(`[bridge] Check failed: ${failureOf(err).error}`));
+    if ((await vxlanService.anyVxlanDevice()) || networks.some((n) => n.type === 'vxlan')) await applyVxlanNetworks();
+  };
+  const next = () => {
+    setTimeout(() => {
+      void pass().catch((err) => console.warn(`[vxlan] Check failed: ${failureOf(err).error}`)).finally(next);
+    }, libvirtHasAnswered() ? 30_000 : 3_000).unref();
+  };
+  next();
 }
 
 /**
@@ -698,7 +762,7 @@ export function deleteNetwork(id: string): Promise<void> {
 async function deleteNetworkHolding(id: string): Promise<void> {
   const networks = await readNetworks();
   const network = networks.find((n) => n.id === id);
-  if (!network) throw new NetworkError(`Network ${id} not found`, 404);
+  if (!network) throw new NetworkError('Network not found', 404);
   let finished = () => {};
   const mark = { names: namesOf(network), done: new Promise<void>((resolve) => { finished = resolve; }) };
   leaving.add(mark);
@@ -738,7 +802,7 @@ async function deleteNetworkNow(network: Network, networks: Network[]): Promise<
   }
 
   if (allocations.some((a) => a.networkId === id)) {
-    throw new Error('Network has active IP allocations - delete the associated VMs first');
+    throw new NetworkError('VMs still have addresses from this network. Delete them, or remove their NICs on it, first.', 409);
   }
 
   // Only a NAT network has port forwards. Lazy import: portForwardService imports this module.
@@ -812,11 +876,7 @@ interface SeenAddress {
 const seenPath = () => path.join(config.storageRoot, 'seen-addresses.json');
 
 async function readSeen(): Promise<SeenAddress[]> {
-  try {
-    return JSON.parse(await fs.readFile(seenPath(), 'utf8')) as SeenAddress[];
-  } catch {
-    return [];
-  }
+  return (await readJsonList(seenPath())) as SeenAddress[];
 }
 
 // A guest's latest address replaces its last, and one with none to report keeps what it had: that
@@ -848,9 +908,7 @@ async function noteGuestAddresses(networks: readonly Network[]): Promise<void> {
       }
     }
   }
-  const tmp = `${seenPath()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(after, null, 2), 'utf8');
-  await fs.rename(tmp, seenPath());
+  await writeJsonList(seenPath(), after);
 }
 
 /** Costs nothing with no static pool. On a timer of its own, as an agent or a stalled libvirt can hold a pass up. */
@@ -859,7 +917,7 @@ export function startPoolWatch(intervalMs = 30_000): void {
   const pass = () => {
     if (busy) return;
     busy = true;
-    void readNetworks().then(noteGuestAddresses).catch((err) => console.warn('[network] Could not note guest addresses:', err)).finally(() => { busy = false; });
+    void readNetworks().then(noteGuestAddresses).catch((err) => console.warn(`[network] Could not note guest addresses: ${failureOf(err).error}`)).finally(() => { busy = false; });
   };
   pass();
   setInterval(pass, intervalMs).unref();
@@ -917,7 +975,7 @@ async function refuseIfInUse(network: Network, ip: string, forVm: string): Promi
   // Ahead of asking: a stopped guest won't answer. If libvirt can't say it is still there, it counts.
   const seen = (await readSeen()).find((row) => row.networkId === network.id && row.ip === ip && row.vmUuid !== forVm);
   if (seen) {
-    const vm = await (await import('./vmService.js')).findVm(seen.vmUuid).catch(() => undefined);
+    const vm = await findVm(seen.vmUuid).catch(() => undefined);
     if (vm !== null) throw new NetworkError(`${ip} is in use on ${network.name}: ${vm?.name ?? 'another VM'} had it when last seen. Choose another.`, 409);
   }
   const holder = await arpHolder(network.bridge, ip);
@@ -948,7 +1006,7 @@ export async function allocateSpecificIp(networkId: string, vmUuid: string, mac:
   }
   await changeAllocations((allocations) => {
     const conflict = allocations.find((a) => a.networkId === networkId && a.ip === ip);
-    if (conflict) throw new NetworkError(`IP ${ip} is already allocated to VM "${conflict.vmUuid}"`, 409);
+    if (conflict) throw new NetworkError(`${ip} is already given to another VM. Choose another.`, 409);
     return [...allocations, { networkId, ip, vmUuid, mac, allocatedAt: new Date().toISOString() }];
   });
 }
@@ -962,11 +1020,10 @@ const started = Date.now();
  * be a VM on its way, and only for what libvirt says it has no record of.
  */
 export async function dropAllocationsOfMissingVms(): Promise<void> {
-  const vmService = await import('./vmService.js');
   const older = (await readAllocations()).filter((a) => Date.parse(a.allocatedAt) < started);
   const missing = new Set<string>();
   for (const vmUuid of new Set(older.map((a) => a.vmUuid))) {
-    if ((await vmService.findVm(vmUuid).catch(() => undefined)) === null) missing.add(vmUuid);
+    if ((await findVm(vmUuid).catch(() => undefined)) === null) missing.add(vmUuid);
   }
   if (missing.size === 0) return;
   await changeAllocations((current) => current.filter((a) => !(missing.has(a.vmUuid) && Date.parse(a.allocatedAt) < started)));

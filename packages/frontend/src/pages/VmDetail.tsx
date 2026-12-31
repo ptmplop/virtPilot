@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react';
+import { Fragment, useRef, useState } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity, ArrowLeft, ArrowLeftRight, ArrowUp, Camera, Check, ChevronDown, ChevronUp,
-  Copy, CopyPlus, Disc, Download, Eye, EyeOff, FolderInput, Gauge, HardDrive, Info, Pencil, Plus,
-  Power, PowerOff, RotateCcw, Server, Shield, Terminal, Trash2, Zap,
+  Copy, CopyPlus, Disc, Download, Eye, EyeOff, FolderInput, Gauge, HardDrive, Info, Pencil, Play, Plug, Plus,
+  Power, PowerOff, RotateCcw, Server, Shield, Terminal, Trash2, Unplug, Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
@@ -15,15 +15,20 @@ import { MetricChart } from '@/components/ui/MetricChart';
 import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
+import { UnavailableNote } from '@/components/UnavailableNote';
 import { MoveDialog } from '@/components/MoveDialog';
 import { CloneVmDialog } from '@/components/CloneVmDialog';
-import { useMoveVmDisk } from '@/hooks/useVmDisks';
+import { DeleteDiskFilesDialog, type DiskFilesToDelete } from '@/components/DeleteDiskFilesDialog';
+import { Eject } from '@/components/ui/EjectIcon';
+import { ProblemRow } from '@/components/ui/ProblemRow';
+import { useVmDevices } from '@/hooks/useDevices';
+import { notesOnDiskFile, useAttachDiskFile, useDownloadVmDisk, useMoveVmDisk, useVmDisks } from '@/hooks/useVmDisks';
 import { Select } from '@/components/ui/Select';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Spinner } from '@/components/ui/Spinner';
 import { Tooltip } from '@/components/ui/Tooltip';
 import {
-  useVm, useVmMeta, useVmCredentials, useVmAction, useDeleteVm, useAddDisk, useDetachDisk,
+  useVm, useVmMeta, useVmCredentials, useVmAction, useAddDisk, useDetachDisk,
   useAttachCdrom, useDetachCdrom, useAddNic, useDetachNic, useSetNicBandwidth,
   useSetBootOrder, useBootOnce,
   useSnapshots, useCreateSnapshot, useDeleteSnapshot, useRevertSnapshot, useSnapshotToTemplate,
@@ -36,13 +41,14 @@ import type { VmMetricsRange } from '@/types';
 import { VmDevicesTab } from '@/components/devices/VmDevicesTab';
 import { RowAction } from '@/components/ui/RowAction';
 import { apiErrorMessage } from '@/lib/api';
-import { useDownloadVmDisk } from '@/hooks/useVmDisks';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { useVmPortForwards, useCreatePortForward, useDeletePortForward, useSetForwardSourceNat, useReserveIp } from '@/hooks/usePortForwards';
-import { useIsos } from '@/hooks/useIsos';
+import { useIsos, useIsosUnavailable } from '@/hooks/useIsos';
 import { useNetworks, useNetwork } from '@/hooks/useNetworks';
 import { NicConfigHelp } from '@/components/networks/NicConfigHelp';
 import { formatMemory, formatDisk, formatBytes, formatDateTime, formatChartTime, formatChartMoment, formatRate, networkTypeLabel } from '@/lib/format';
 import { cn } from '@/lib/cn';
+import { hasNamesake, sourceKey } from '@/lib/sourceFile';
 import { CHART } from '@/lib/chartColors';
 import { useSettings } from '@/hooks/useSettings';
 import type { DhcpReservation, FirewallConfig, FirewallRule, Network as NetworkConfig, PortForward, VmDisk, VmMeta, VmNic, VmSnapshot, VmStatsSample, VmStatus } from '@/types';
@@ -172,17 +178,6 @@ export function VmDetailPage() {
   const rename = useRenameVm(uuid!);
   // Deleting is on the VM's own page too: a phone's list shows no row actions.
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const deleteVm = useDeleteVm();
-  const handleDeleteVm = async (deleteStorage: boolean) => {
-    try {
-      await deleteVm.mutateAsync({ uuid: uuid!, deleteStorage });
-      toast.success(`${vm?.name ?? 'VM'} deleted`);
-      setDeleteOpen(false);
-      navigate('/vms');
-    } catch {
-      toast.error('Failed to delete VM');
-    }
-  };
 
   const handleRenameStart = () => {
     setRenameValue(vm?.name ?? '');
@@ -197,17 +192,19 @@ export function VmDetailPage() {
       setRenaming(false);
       // URL is keyed on UUID — stays valid across renames, no navigation needed.
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to rename VM');
+      toast.error(apiErrorMessage(err, 'Failed to rename VM'), { duration: 10_000 });
     }
   };
 
   const handleAction = async (a: 'start' | 'stop' | 'reboot', force?: boolean) => {
+    // A start is what sets a paused VM going again, too.
+    const what = a === 'start' && vm?.status === 'paused' ? 'resume' : a;
     try {
       await action.mutateAsync({ action: a, params: force ? { force: 'true' } : undefined });
-      toast.success(`${a.charAt(0).toUpperCase() + a.slice(1)} command sent`);
+      toast.success(`${what.charAt(0).toUpperCase() + what.slice(1)} command sent`);
     } catch (err) {
       // A start held up by a passed-through device says which and why.
-      toast.error(apiErrorMessage(err, `Failed to ${a}`), { duration: 10_000 });
+      toast.error(apiErrorMessage(err, `Failed to ${what}`), { duration: 10_000 });
     }
   };
 
@@ -241,7 +238,9 @@ export function VmDetailPage() {
           {(vmError as { response?: { status?: number } } | null)?.response?.status !== 404 ? (
             <>
               <p className="mt-3 text-[15px] font-semibold text-foreground">Can't read this VM right now</p>
-              <p className="mt-1 text-[13px] text-muted-foreground">libvirt or the server didn't answer. This page keeps trying.</p>
+              <p className="mt-1 max-w-[60ch] text-[13px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                {apiErrorMessage(vmError, 'The server did not answer.')} This page keeps trying.
+              </p>
             </>
           ) : (
             <>
@@ -309,6 +308,18 @@ export function VmDetailPage() {
                     {hostSettings && (hostSettings.kvmAvailable ? ' · KVM' : ' · TCG')}
                   </span>
                 </p>
+                {vm.status === 'paused' && vm.pausedBecause && (
+                  <p className="mt-2 flex max-w-[80ch] items-start gap-1.5 text-[12px] leading-[1.45] text-amber-800 dark:text-amber-200">
+                    <WarnGlyph className="mt-[3px] shrink-0" />
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{vm.pausedBecause}</span>
+                  </p>
+                )}
+                {vm.status === 'stopped' && vm.memorySaved && (
+                  <p className="mt-2 max-w-[80ch] text-[12px] leading-[1.45] text-muted-foreground">
+                    Stopped with its memory saved, by Save in virt-manager or virsh managedsave. It goes on from there when it
+                    is powered on, and its disks have to stay as they are until then.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -316,6 +327,11 @@ export function VmDetailPage() {
               {vm.status === 'stopped' && (
                 <Button size="sm" onClick={() => handleAction('start')} disabled={action.isPending}>
                   <Power size={14} /> Power on
+                </Button>
+              )}
+              {vm.status === 'paused' && (
+                <Button size="sm" onClick={() => handleAction('start')} disabled={action.isPending}>
+                  <Play size={14} /> Resume
                 </Button>
               )}
               {vm.status === 'running' && (
@@ -405,10 +421,10 @@ export function VmDetailPage() {
 
           <DeleteVmDialog
             open={deleteOpen}
+            vmUuid={uuid!}
             vmName={vm.name}
-            isPending={deleteVm.isPending}
             onClose={() => setDeleteOpen(false)}
-            onConfirm={handleDeleteVm}
+            onDeleted={() => navigate('/vms')}
           />
 
           {cloneOpen && (
@@ -457,11 +473,11 @@ export function VmDetailPage() {
 
           {/* Always mount tab panels so in-flight operations (e.g. snapshot progress) survive tab switches */}
           <div role="tabpanel" id="vm-panel-overview" aria-labelledby="vm-tab-overview" className={tab !== 'overview' ? 'hidden' : undefined}><OverviewTab vm={vm} vmUuid={uuid!} /></div>
-          <div role="tabpanel" id="vm-panel-disks" aria-labelledby="vm-tab-disks" className={tab !== 'disks' ? 'hidden' : undefined}><DisksTab vmUuid={uuid!} disks={vm.disks} vmStatus={vm.status} /></div>
+          <div role="tabpanel" id="vm-panel-disks" aria-labelledby="vm-tab-disks" className={tab !== 'disks' ? 'hidden' : undefined}><DisksTab vmUuid={uuid!} disks={vm.disks} vmStatus={vm.status} shown={tab === 'disks'} /></div>
           <div role="tabpanel" id="vm-panel-network" aria-labelledby="vm-tab-network" className={tab !== 'network' ? 'hidden' : undefined}><NetworkTab vmUuid={uuid!} nics={vm.nics} meta={vmMeta} /></div>
           <div role="tabpanel" id="vm-panel-snapshots" aria-labelledby="vm-tab-snapshots" className={tab !== 'snapshots' ? 'hidden' : undefined}><SnapshotsTab vmUuid={uuid!} vmStatus={vm.status} /></div>
           <div role="tabpanel" id="vm-panel-firewall" aria-labelledby="vm-tab-firewall" className={tab !== 'firewall' ? 'hidden' : undefined}><FirewallTab vmUuid={uuid!} nics={vm.nics} /></div>
-          <div role="tabpanel" id="vm-panel-devices" aria-labelledby="vm-tab-devices" className={tab !== 'devices' ? 'hidden' : undefined}><VmDevicesTab vmUuid={uuid!} vmName={vm.name} /></div>
+          <div role="tabpanel" id="vm-panel-devices" aria-labelledby="vm-tab-devices" className={tab !== 'devices' ? 'hidden' : undefined}><VmDevicesTab vmUuid={uuid!} vmName={vm.name} shown={tab === 'devices'} /></div>
           <div role="tabpanel" id="vm-panel-metrics" aria-labelledby="vm-tab-metrics" className={tab !== 'metrics' ? 'hidden' : undefined}><MetricsTab vmUuid={uuid!} vmStatus={vm.status} /></div>
         </>
       )}
@@ -478,7 +494,7 @@ function OverviewTab({
   vm: NonNullable<ReturnType<typeof useVm>['data']>;
   vmUuid: string;
 }) {
-  const { data: metaData } = useVmMeta(vmUuid);
+  const { data: metaData, error: metaError, refetch: refetchMeta } = useVmMeta(vmUuid);
   const meta = metaData?.meta ?? null;
   const ip = metaData?.ip ?? null;
   const credentials = useVmCredentials(vmUuid);
@@ -494,7 +510,7 @@ function OverviewTab({
         const { password } = await credentials.mutateAsync();
         setRevealedPassword(password);
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : 'Failed to fetch password');
+        toast.error(apiErrorMessage(err, 'Failed to fetch password'));
         return;
       }
     }
@@ -507,7 +523,7 @@ function OverviewTab({
       await navigator.clipboard.writeText(password);
       toast.success('Password copied');
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to copy password');
+      toast.error(apiErrorMessage(err, 'Failed to copy password'));
     }
   };
   const [editResourcesOpen, setEditResourcesOpen] = useState(false);
@@ -532,7 +548,7 @@ function OverviewTab({
       toast.success('Resources updated - changes take effect on next boot');
       setEditResourcesOpen(false);
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : 'Failed to update resources');
+      toast.error(apiErrorMessage(err, 'Failed to update resources'), { duration: 10_000 });
     }
   };
 
@@ -541,8 +557,8 @@ function OverviewTab({
     try {
       await setAutostart.mutateAsync(newVal);
       toast.success(newVal ? 'Autostart enabled' : 'Autostart disabled');
-    } catch {
-      toast.error('Failed to update autostart');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to update autostart'), { duration: 10_000 });
     }
   };
 
@@ -650,6 +666,12 @@ function OverviewTab({
       </Dialog>
 
       {/* Access credentials */}
+      {!metaData && metaError && (
+        <section className="space-y-3.5">
+          <SectionHeading label="Access" />
+          <Panel><LoadFailed compact what="sign-in details" error={metaError} onRetry={refetchMeta} /></Panel>
+        </section>
+      )}
       {meta && (
         <section className="space-y-3.5">
           <SectionHeading label="Access" />
@@ -851,16 +873,19 @@ function DisksTab({
   vmUuid,
   disks,
   vmStatus,
+  shown,
 }: {
   vmUuid: string;
   disks: VmDisk[];
-  vmStatus: import('@/types').VmStatus;
+  vmStatus: VmStatus;
+  /** The tab on screen: every tab stays mounted, and the files a VM let go of take asking about all VMs. */
+  shown: boolean;
 }) {
   const [addOpen, setAddOpen] = useState(false);
   const [addStorageDirId, setAddStorageDirId] = useState('');
   const [cdromOpen, setCdromOpen] = useState(false);
   const [sizeGb, setSizeGb] = useState('20');
-  const [isoFilename, setIsoFilename] = useState('');
+  const [isoKey, setIsoKey] = useState('');
   const [resizingDisk, setResizingDisk] = useState<VmDisk | null>(null);
   const [resizeAddGb, setResizeAddGb] = useState('10');
   const [movingDisk, setMovingDisk] = useState<VmDisk | null>(null);
@@ -873,25 +898,25 @@ function DisksTab({
   const setBootOrder = useSetBootOrder(vmUuid);
   const bootOnce = useBootOnce(vmUuid);
   const downloadDisk = useDownloadVmDisk();
-  const { data: isos = [] } = useIsos();
+  const { data: isos, isLoading: isosLoading, error: isosError, refetch: refetchIsos } = useIsos();
+  const isosUnavailable = useIsosUnavailable();
+  const iso = isos?.find((i) => sourceKey(i) === isoKey);
 
   // Exclude the cloud-init seed ISO — it's a system detail, not user-managed
-  const bootableDisks = disks.filter(isListedDisk);
-  const initialOrder = (): string[] => {
-    const withOrder = bootableDisks
-      .filter((d) => d.bootOrder != null)
-      .sort((a, b) => (a.bootOrder ?? 0) - (b.bootOrder ?? 0))
-      .map((d) => d.target);
-    if (withOrder.length > 0) return withOrder;
-    // Default: main disk first
-    return bootableDisks.map((d) => d.target);
-  };
+  const listedDisks = disks.filter(isListedDisk);
+  // What its next start can boot from, which a disk that is on its way out is not.
+  const bootableDisks = listedDisks.filter((d) => d.onlyIn !== 'live');
+  // A disk added since the order was saved has no place in it, and the VM never boots from it: last
+  // here, and marked, so it can be given one.
+  const ordered = bootableDisks.filter((d) => d.bootOrder != null).sort((a, b) => a.bootOrder! - b.bootOrder!);
+  const notOrdered = bootableDisks.filter((d) => d.bootOrder == null);
+  const initialOrder = (): string[] => [...ordered, ...notOrdered].map((d) => d.target);
 
   const [localOrder, setLocalOrder] = useState<string[]>(initialOrder);
   const [orderDirty, setOrderDirty] = useState(false);
 
   // Re-sync when disks change (e.g. after ISO attach/detach or VM refresh)
-  const disksKey = disks.map((d) => `${d.target}:${d.bootOrder}:${d.source ?? ''}`).join(',');
+  const disksKey = disks.map((d) => `${d.target}:${d.bootOrder}:${d.source ?? ''}:${d.onlyIn ?? ''}`).join(',');
   const [prevDisksKey, setPrevDisksKey] = useState(disksKey);
   if (disksKey !== prevDisksKey) {
     setPrevDisksKey(disksKey);
@@ -924,10 +949,10 @@ function DisksTab({
   const handleSaveBootOrder = async () => {
     try {
       await setBootOrder.mutateAsync(localOrder);
-      toast.success('Boot order saved - stop and start the VM to apply (reboot is not sufficient)');
+      toast.success(vmStatus === 'stopped' ? 'Boot order saved' : 'Boot order saved - stop and start the VM to apply (reboot is not sufficient)');
       setOrderDirty(false);
-    } catch {
-      toast.error('Failed to save boot order');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to save boot order'), { duration: 10_000 });
     }
   };
 
@@ -940,21 +965,44 @@ function DisksTab({
   const handleAddDisk = async () => {
     if (!sizeGbValid) return;
     try {
-      await addDisk.mutateAsync({ sizeGb: parsedSizeGb, storageDirId: addStorageDirId || undefined });
-      toast.success('Disk added');
+      const { target } = await addDisk.mutateAsync({ sizeGb: parsedSizeGb, storageDirId: addStorageDirId || undefined });
+      toast.success(`Disk ${target} added`);
       setAddOpen(false);
-    } catch {
-      toast.error('Failed to add disk');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to add disk'), { duration: 10_000 });
+    }
+  };
+
+  const handleDetach = async (d: VmDisk) => {
+    try {
+      const { pending } = await detachDisk.mutateAsync(d.target);
+      if (pending) {
+        toast.warning(`The guest has not let go of ${d.target} yet. It goes when it does, or when the VM next stops.`, { duration: 12_000 });
+      } else {
+        toast.success(`${d.target} detached. Its file is kept, under "Not attached" below.`, { duration: 8_000 });
+      }
+    } catch (err) {
+      toast.error(apiErrorMessage(err, `Failed to detach ${d.target}`), { duration: 10_000 });
+    }
+  };
+
+  const handleEject = async (d: VmDisk) => {
+    try {
+      await detachCdrom.mutateAsync(d.target);
+      toast.success('Disc ejected');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to eject the disc'), { duration: 10_000 });
     }
   };
 
   const handleAttachCdrom = async () => {
+    if (!iso) return;
     try {
-      await attachCdrom.mutateAsync({ isoFilename });
+      await attachCdrom.mutateAsync({ isoFilename: iso.filename, storageDirId: iso.storageDirId });
       toast.success('ISO attached');
       setCdromOpen(false);
-    } catch {
-      toast.error('Failed to attach ISO');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to attach ISO'), { duration: 10_000 });
     }
   };
 
@@ -981,109 +1029,100 @@ function DisksTab({
 
         {/* Same filter as the rows: a VM whose only drives are the seed ISO or an empty
             CD-ROM used to get a bare header instead of this line. */}
-        {bootableDisks.length === 0 ? (
+        {listedDisks.length === 0 ? (
           <EmptyState>No disks attached.</EmptyState>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full">
               <TableHead columns={['Device', 'Type', 'Bus', 'Size', 'Source', '']} />
               <tbody className="divide-y divide-border">
-                {bootableDisks.map((d) => (
-                  <tr key={d.target} className="table-row">
-                    <td className="px-5 py-2.5">
-                      <div className="flex items-center gap-2.5">
+                {listedDisks.map((d) => (
+                  <Fragment key={`${d.target}-${d.onlyIn ?? 'both'}`}>
+                    <tr className="table-row">
+                      <td className="px-5 py-2.5">
                         <span className="font-mono text-[12.5px] font-medium text-foreground">{d.target}</span>
-                        {d.fileMissing && (
-                          <Tooltip label={`File missing on disk: ${d.source}. The VM will fail to start until the file is restored or the path is corrected.`}>
-                            <span className="inline-flex cursor-help items-center gap-1 text-[12px] font-medium text-amber-700 dark:text-amber-300">
-                              <WarnGlyph /> missing
-                            </span>
-                          </Tooltip>
+                        {/* The words a NIC in only one of the two definitions gets, under the name: the source column is the one that gives. */}
+                        {d.onlyIn && (
+                          <span className="block whitespace-nowrap text-[12px] text-muted-foreground">
+                            {d.onlyIn === 'saved' ? 'from its next start' : 'until its next start'}
+                          </span>
                         )}
-                      </div>
-                    </td>
-                    <td className="px-5 py-2.5 text-muted-foreground">
-                      <Tooltip label={d.type === 'cdrom' ? 'CD-ROM' : 'Disk'}>
-                        {d.type === 'cdrom'
-                          ? <Disc size={15} className="text-muted-foreground" aria-hidden />
-                          : <HardDrive size={15} className="text-muted-foreground" aria-hidden />}
-                        <span className="sr-only">{d.type === 'cdrom' ? 'CD-ROM' : 'Disk'}</span>
-                      </Tooltip>
-                    </td>
-                    <td className="px-5 py-2.5 font-mono text-[12px] text-muted-foreground">{d.bus || <span className="font-sans">Unknown</span>}</td>
-                    <td className="whitespace-nowrap px-5 py-2.5 text-[12.5px] tabular-nums text-foreground">
-                      {d.sizeGb != null && d.sizeGb > 0 ? formatDisk(d.sizeGb) : d.type === 'cdrom' ? null : <span className="text-muted-foreground">Unknown</span>}
-                    </td>
-                    {/* Elastic column: w-full takes the slack, max-w-0 lets it give way first,
-                        so a long path truncates instead of pushing the row actions out. */}
-                    <td className="w-full max-w-0 px-5 py-2.5" title={d.source}>
-                      <div className={cn('truncate font-mono text-[12px]', d.fileMissing ? 'text-amber-700 dark:text-amber-300' : 'text-muted-foreground')}>
-                        {d.source || <span className="font-sans">None</span>}
-                        {d.storageDirName && (
-                          <span className="ml-2 font-sans text-[12px] text-muted-foreground">· {d.storageDirName}</span>
+                      </td>
+                      <td className="px-5 py-2.5 text-muted-foreground">
+                        <Tooltip label={d.type === 'cdrom' ? 'CD-ROM' : 'Disk'}>
+                          {d.type === 'cdrom'
+                            ? <Disc size={15} className="text-muted-foreground" aria-hidden />
+                            : <HardDrive size={15} className="text-muted-foreground" aria-hidden />}
+                          <span className="sr-only">{d.type === 'cdrom' ? 'CD-ROM' : 'Disk'}</span>
+                        </Tooltip>
+                      </td>
+                      <td className="px-5 py-2.5 font-mono text-[12px] text-muted-foreground">{d.bus || <span className="font-sans">Unknown</span>}</td>
+                      <td className="whitespace-nowrap px-5 py-2.5 text-[12.5px] tabular-nums text-foreground">
+                        {d.sizeGb != null && d.sizeGb > 0 ? formatDisk(d.sizeGb) : d.type === 'cdrom' ? null : <span className="text-muted-foreground">Unknown</span>}
+                      </td>
+                      {/* Elastic column: w-full takes the slack, max-w-0 lets it give way first,
+                          so a long path truncates instead of pushing the row actions out. */}
+                      <td className="w-full max-w-0 px-5 py-2.5" title={d.source}>
+                        <div className="truncate font-mono text-[12px] text-muted-foreground">
+                          {d.source || <span className="font-sans">None</span>}
+                          {d.storageDirName && (
+                            <span className="ml-2 font-sans text-[12px] text-muted-foreground">· {d.storageDirName}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-1.5 text-right">
+                        {/* Nothing for one that is on its way out: it goes by itself. */}
+                        {d.onlyIn !== 'live' && (
+                        <div className="inline-flex items-center justify-end gap-0.5">
+                          {d.file && (
+                            <RowAction
+                              label="Move to another storage directory"
+                              tooltip={vmStatus === 'stopped' ? 'Move to another storage directory' : 'Stop the VM before moving its disk'}
+                              disabled={vmStatus !== 'stopped'}
+                              onClick={() => setMovingDisk(d)}
+                            >
+                              <FolderInput size={14} />
+                            </RowAction>
+                          )}
+                          {d.file && (
+                            <RowAction
+                              label="Download disk image"
+                              tooltip={vmStatus === 'stopped' ? 'Download disk image' : 'Stop the VM before downloading its disk'}
+                              disabled={vmStatus !== 'stopped' || downloadDisk.isPending}
+                              onClick={() => downloadDisk.download({ vmUuid, filename: d.file! })}
+                            >
+                              <Download size={14} />
+                            </RowAction>
+                          )}
+                          {d.type === 'disk' && d.source && (
+                            <RowAction label="Grow disk" onClick={() => { setResizeAddGb('10'); setResizingDisk(d); }}>
+                              <ArrowUp size={14} />
+                            </RowAction>
+                          )}
+                          {d.type === 'cdrom' && (
+                            <RowAction label="Eject disc" onClick={() => handleEject(d)} disabled={detachCdrom.isPending}>
+                              <Eject size={14} />
+                            </RowAction>
+                          )}
+                          {d.type === 'disk' && d.target !== 'vda' && d.target !== 'sda' && (
+                            <RowAction label="Detach" tooltip="Detach (its file is kept)" danger onClick={() => handleDetach(d)} disabled={detachDisk.isPending}>
+                              <Unplug size={14} />
+                            </RowAction>
+                          )}
+                        </div>
                         )}
-                      </div>
-                    </td>
-                    <td className="whitespace-nowrap px-5 py-1.5 text-right">
-                      <div className="inline-flex items-center justify-end gap-0.5">
-                        {d.type === 'disk' && d.source && /\.qcow2$/i.test(d.source) && d.storageDirId && (
-                          <RowAction
-                            label="Move to another storage directory"
-                            tooltip={vmStatus === 'stopped' ? 'Move to another storage directory' : 'Stop the VM before moving its disk'}
-                            disabled={vmStatus !== 'stopped'}
-                            onClick={() => setMovingDisk(d)}
-                          >
-                            <FolderInput size={14} />
-                          </RowAction>
-                        )}
-                        {d.type === 'disk' && d.source && /\.qcow2$/i.test(d.source) && (
-                          <RowAction
-                            label="Download disk image"
-                            tooltip={vmStatus === 'stopped' ? 'Download disk image' : 'Stop the VM before downloading its disk'}
-                            disabled={vmStatus !== 'stopped' || downloadDisk.isPending}
-                            onClick={async () => {
-                              const filename = d.source!.split('/').pop()!;
-                              try {
-                                await downloadDisk.mutateAsync({ vmUuid, filename });
-                              } catch (err: unknown) {
-                                toast.error(err instanceof Error ? err.message : 'Failed to start download');
-                              }
-                            }}
-                          >
-                            <Download size={14} />
-                          </RowAction>
-                        )}
-                        {d.type === 'disk' && d.source && (
-                          <RowAction label="Grow disk" onClick={() => { setResizeAddGb('10'); setResizingDisk(d); }}>
-                            <ArrowUp size={14} />
-                          </RowAction>
-                        )}
-                        {d.target !== 'vda' && d.target !== 'sda' && (
-                          <RowAction
-                            label="Detach"
-                            danger
-                            onClick={async () => {
-                              try {
-                                if (d.type === 'cdrom') await detachCdrom.mutateAsync(d.target);
-                                else await detachDisk.mutateAsync(d.target);
-                                toast.success('Detached');
-                              } catch {
-                                toast.error('Failed to detach');
-                              }
-                            }}
-                          >
-                            <Trash2 size={14} />
-                          </RowAction>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
+                      </td>
+                    </tr>
+                    <ProblemRow columns={6} problems={d.problem ? [d.problem] : []} />
+                  </Fragment>
                 ))}
               </tbody>
             </table>
           </div>
         )}
       </Panel>
+
+      <DetachedDisks vmUuid={vmUuid} shown={shown} />
 
       {/* Resize disk dialog */}
       <Dialog
@@ -1108,7 +1147,7 @@ function DisksTab({
                   toast.success(`${resizingDisk.target} grown by ${gb} GB`);
                   setResizingDisk(null);
                 } catch (err: unknown) {
-                  toast.error(err instanceof Error ? err.message : 'Failed to resize disk');
+                  toast.error(apiErrorMessage(err, 'Failed to resize disk'), { duration: 10_000 });
                 }
               }}
               disabled={resizeDisk.isPending}
@@ -1173,7 +1212,8 @@ function DisksTab({
                     )}
                   </span>
                   <span className="text-[12.5px] text-muted-foreground">
-                    {disk.type}
+                    {disk.type === 'cdrom' ? 'CD-ROM' : 'Disk'}
+                    {!orderDirty && ordered.length > 0 && disk.bootOrder == null && ', not in the order yet'}
                   </span>
                   <div className="flex gap-0.5">
                     <RowAction label="Move up" onClick={() => moveUp(target)} disabled={idx === 0}>
@@ -1209,8 +1249,8 @@ function DisksTab({
                     try {
                       await bootOnce.mutateAsync('cdrom');
                       toast.success('Starting from ISO…');
-                    } catch {
-                      toast.error('Failed to start');
+                    } catch (err) {
+                      toast.error(apiErrorMessage(err, 'Failed to start'), { duration: 10_000 });
                     }
                   }}
                 >
@@ -1239,20 +1279,13 @@ function DisksTab({
       <MoveDialog
         open={movingDisk !== null}
         onClose={() => setMovingDisk(null)}
-        itemLabel={movingDisk?.source ? movingDisk.source.split('/').pop()! : ''}
+        itemLabel={movingDisk?.file ?? ''}
         purpose="vmDisks"
         currentStorageDirId={movingDisk?.storageDirId ?? ''}
-        notes={
-          <>
-            VM must be stopped - moving a live qcow2 underneath QEMU corrupts it.
-            The domain XML is rewritten to point at the new path on success.
-          </>
-        }
+        notes="The VM can't be started until the move is done, and uses the disk from its new place after that."
         busy={moveVmDisk.isPending}
         onMove={async (storageDirId) => {
-          if (!movingDisk?.source) return;
-          const filename = movingDisk.source.split('/').pop()!;
-          await moveVmDisk.mutateAsync({ vmUuid, filename, storageDirId });
+          if (movingDisk?.file) await moveVmDisk.mutateAsync({ vmUuid, filename: movingDisk.file, storageDirId });
         }}
       />
 
@@ -1296,33 +1329,104 @@ function DisksTab({
             <Button
               size="sm"
               onClick={handleAttachCdrom}
-              disabled={attachCdrom.isPending || !isoFilename}
+              disabled={attachCdrom.isPending || !iso}
             >
               {attachCdrom.isPending ? 'Attaching…' : 'Attach'}
             </Button>
           </>
         }
       >
-        <Select
-          label="ISO"
-          value={isoFilename}
-          onChange={(e) => setIsoFilename(e.target.value)}
-          required
-        >
-          <option value="">Select an ISO…</option>
-          {isos.map((iso) => (
-            <option key={iso.filename} value={iso.filename}>
-              {iso.name}
-            </option>
-          ))}
-        </Select>
-        {isos.length === 0 && (
+        <UnavailableNote reasons={isosUnavailable} />
+        {isos || isosLoading ? (
+          <Select
+            label="ISO"
+            value={iso ? isoKey : ''}
+            onChange={(e) => setIsoKey(e.target.value)}
+            disabled={!isos}
+            required
+          >
+            <option value="">{isos ? 'Select an ISO…' : 'Loading…'}</option>
+            {isos?.map((i) => (
+              <option key={sourceKey(i)} value={sourceKey(i)}>
+                {hasNamesake(i, isos) ? `${i.name}, in ${i.storageDirName}` : i.name}
+              </option>
+            ))}
+          </Select>
+        ) : (
+          <div className="rounded-md border border-border">
+            <LoadFailed compact what="ISOs" error={isosError} onRetry={refetchIsos} />
+          </div>
+        )}
+        {isos?.length === 0 && isosUnavailable.length === 0 && (
           <p className="mt-2 text-[12.5px] text-muted-foreground">
             No ISOs found. Upload one on the ISOs page.
           </p>
         )}
       </Dialog>
     </div>
+  );
+}
+
+// The files of disks this VM has let go of. They are kept until someone deletes them, and can go back to it.
+function DetachedDisks({ vmUuid, shown }: { vmUuid: string; shown: boolean }) {
+  const { data: files, error, refetch } = useVmDisks({ enabled: shown });
+  const attach = useAttachDiskFile();
+  const [deleting, setDeleting] = useState<DiskFilesToDelete | null>(null);
+  const detached = files?.filter((f) => f.vmUuid === vmUuid && !f.attached) ?? [];
+
+  const handleAttach = async (filename: string) => {
+    try {
+      const { target } = await attach.mutateAsync({ vmUuid, filename });
+      toast.success(`${filename} attached as ${target}`);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, `Failed to attach ${filename}`), { duration: 10_000 });
+    }
+  };
+
+  return (
+    <>
+      {!files && error && (
+        <Panel className="overflow-hidden">
+          <PanelHeader title="Not attached" meta="Kept from disks this VM no longer uses" />
+          <LoadFailed compact what="files of such disks" error={error} onRetry={refetch} />
+        </Panel>
+      )}
+      {detached.length > 0 && (
+        <Panel className="overflow-hidden">
+          <PanelHeader title="Not attached" meta="Kept from disks this VM no longer uses" />
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <TableHead columns={['File', 'Location', 'Size on disk', '']} right={['Size on disk']} />
+              <tbody className="divide-y divide-border">
+                {detached.map((f) => (
+                  <Fragment key={f.filename}>
+                    <tr className="table-row">
+                      <td className="w-full max-w-0 truncate px-5 py-2.5 font-mono text-[12.5px] text-foreground" title={f.filename}>{f.filename}</td>
+                      <td className="whitespace-nowrap px-5 py-2.5 text-[12.5px] text-muted-foreground">{f.storageDirName}</td>
+                      <td className="whitespace-nowrap px-5 py-2.5 text-right text-[12.5px] tabular-nums text-foreground">
+                        {f.sizeGb === null ? <span className="text-muted-foreground">Unknown</span> : formatDisk(f.sizeGb)}
+                      </td>
+                      <td className="whitespace-nowrap px-5 py-1.5 text-right">
+                        <div className="inline-flex items-center justify-end gap-0.5">
+                          <RowAction label="Attach" onClick={() => handleAttach(f.filename)} disabled={attach.isPending || !!f.problem || !!f.usedBy}>
+                            <Plug size={14} />
+                          </RowAction>
+                          <RowAction label="Delete" tooltip="Delete the file" danger disabled={!!f.usedBy} onClick={() => setDeleting({ vmUuid, vmName: f.vmName, filename: f.filename })}>
+                            <Trash2 size={14} />
+                          </RowAction>
+                        </div>
+                      </td>
+                    </tr>
+                    <ProblemRow columns={4} problems={notesOnDiskFile(f)} />
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+      <DeleteDiskFilesDialog files={deleting} onClose={() => setDeleting(null)} />
+    </>
   );
 }
 
@@ -1360,29 +1464,30 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
   const setPendingRevert = (name: string | null) => storePendingRevert(vmUuid, name);
   const setPendingConvert = (name: string | null) => storePendingConvert(vmUuid, name);
 
-  const { data: snapshots = [], isLoading } = useSnapshots(vmUuid);
+  const { data: snapshots, isLoading, error, refetch } = useSnapshots(vmUuid);
+  // libvirt can only save a running VM's memory with BIOS firmware, and not with a PCI device passed through.
+  const { data: devices } = useVmDevices(vmUuid, { poll: false });
+  const withMemory = devices?.firmware === 'bios' && !devices.devices.some((d) => d.type === 'pci');
   const { templates: templateLogos, setTemplateLogo } = useLogoStore();
   const createSnapshot = useCreateSnapshot(vmUuid);
   const deleteSnapshot = useDeleteSnapshot(vmUuid);
   const revertSnapshot = useRevertSnapshot(vmUuid);
   const snapshotToTemplate = useSnapshotToTemplate(vmUuid);
 
+  // As the server has it. A full stop would do too, and only makes a layer's file name harder to read.
+  const snapshotNameValid = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(snapshotName.trim());
+
   const handleCreate = async () => {
     const name = snapshotName.trim();
-    if (!name) return;
+    if (!snapshotNameValid) return;
     setCreateOpen(false);
     setSnapshotName('');
     setPendingSnapshot(name);
     try {
-      await createSnapshot.mutateAsync({ name });
-      toast.success('Snapshot created');
+      const { warning } = await createSnapshot.mutateAsync({ name });
+      toast.success('Snapshot created', warning ? { description: warning, duration: 12_000 } : undefined);
     } catch (err: unknown) {
-      const isTimeout = (err as { code?: string })?.code === 'ECONNABORTED';
-      if (isTimeout) {
-        toast.warning('Snapshot is taking longer than expected - check the list in a moment');
-      } else {
-        toast.error(apiErrorMessage(err, 'Failed to create snapshot'), { duration: 10_000 });
-      }
+      toast.error(apiErrorMessage(err, 'Failed to create snapshot'), { duration: 10_000 });
     } finally {
       setPendingSnapshot(null);
     }
@@ -1391,8 +1496,9 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
   const handleDelete = async () => {
     if (!deleteTarget) return;
     try {
-      await deleteSnapshot.mutateAsync(deleteTarget);
-      toast.success('Snapshot deleted');
+      const { warning, note } = await deleteSnapshot.mutateAsync(deleteTarget);
+      if (warning) toast.warning(warning, { duration: 15_000 });
+      else toast.success('Snapshot deleted', note ? { description: note, duration: 10_000 } : undefined);
       setDeleteTarget(null);
     } catch (err) {
       toast.error(apiErrorMessage(err, 'Failed to delete snapshot'), { duration: 10_000 });
@@ -1433,10 +1539,7 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
       // The 409 names the *resolved* filename ("Ubuntu 22.04" becomes
       // "Ubuntu-22-04.qcow2"), which the operator cannot work out from what
       // they typed — so show the server's message rather than a generic one.
-      toast.error(
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to convert snapshot to template'
-      );
+      toast.error(apiErrorMessage(err, 'Failed to convert snapshot to template'), { duration: 10_000 });
     } finally {
       setPendingConvert(null);
     }
@@ -1455,6 +1558,8 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
         />
         {isLoading ? (
           <EmptyState>Loading…</EmptyState>
+        ) : !snapshots ? (
+          <LoadFailed what="snapshots" error={error} onRetry={refetch} />
         ) : snapshots.length === 0 && !pendingSnapshot ? (
           <EmptyState>No snapshots yet. Take a snapshot to save the current VM state.</EmptyState>
         ) : (
@@ -1547,7 +1652,7 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
             <Button
               size="sm"
               onClick={handleCreate}
-              disabled={!snapshotName.trim()}
+              disabled={!snapshotNameValid}
             >
               Take snapshot
             </Button>
@@ -1561,12 +1666,14 @@ function SnapshotsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus
           value={snapshotName}
           onChange={(e) => setSnapshotName(e.target.value)}
         />
-        <p className="mt-1.5 text-[12px] text-muted-foreground">
-          Letters, numbers, hyphens, and underscores only.
+        <p className={cn('mt-1.5 text-[12px]', snapshotName.trim() && !snapshotNameValid ? 'text-destructive' : 'text-muted-foreground')}>
+          Letters, numbers, dots, hyphens and underscores, at most 63, starting with a letter or number.
         </p>
-        {vmStatus === 'running' && (
-          <Callout tone="warn" className="mt-3">
-            The VM is running - the snapshot will include both disk and memory state.
+        {vmStatus === 'running' && devices && (
+          <Callout className="mt-3">
+            {withMemory
+              ? 'The VM is running, so its memory is saved with its disks, and it stands still while that is written. Restoring the snapshot carries on from that moment.'
+              : 'The VM is running and keeps running. The snapshot holds its disks and not its memory, so restoring it starts the VM afresh.'}
           </Callout>
         )}
       </Dialog>
@@ -1681,8 +1788,8 @@ function PortForwardsSection({
   /** The NIC a guest's default route is likely on. Any other can't answer a forward unless the guest sees the gateway as the client. */
   firstNic: boolean;
 }) {
-  const { data: allForwards = [] } = useVmPortForwards(vmUuid);
-  const forwards = allForwards.filter((f) => f.networkId === networkId && f.mac === mac);
+  const { data: allForwards, isLoading, error, refetch } = useVmPortForwards(vmUuid);
+  const forwards = allForwards?.filter((f) => f.networkId === networkId && f.mac === mac) ?? [];
   const createForward = useCreatePortForward(networkId);
   const deleteForward = useDeletePortForward(networkId, vmUuid);
   const setSourceNat = useSetForwardSourceNat(networkId, vmUuid);
@@ -1710,8 +1817,7 @@ function PortForwardsSection({
       setAddOpen(false);
       setForm(defaultPfForm);
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Failed to create port forward';
-      toast.error(msg);
+      toast.error(apiErrorMessage(err, 'Failed to create port forward'), { duration: 10_000 });
     }
   };
 
@@ -1741,7 +1847,11 @@ function PortForwardsSection({
         )}
       />
 
-      {forwards.length === 0 ? (
+      {isLoading ? (
+        <div className="px-5 py-3"><Skeleton className="h-5 w-64" /></div>
+      ) : !allForwards ? (
+        <LoadFailed compact what="port forwards" error={error} onRetry={refetch} />
+      ) : forwards.length === 0 ? (
         <EmptyState compact>No port forwards. Add a rule to expose a service to the internet.</EmptyState>
       ) : (
         <div className="overflow-x-auto">
@@ -1779,8 +1889,8 @@ function PortForwardsSection({
                         try {
                           await deleteForward.mutateAsync(fwd.id);
                           toast.success('Port forward removed');
-                        } catch {
-                          toast.error('Failed to remove port forward');
+                        } catch (err) {
+                          toast.error(apiErrorMessage(err, 'Failed to remove port forward'), { duration: 10_000 });
                         }
                       }}
                     >
@@ -1907,7 +2017,7 @@ function IpCell({
       await reserveIp.mutateAsync(nic.mac);
       toast.success('IP reserved - this address will persist across reboots');
     } catch (err: unknown) {
-      toast.error((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Failed to reserve IP');
+      toast.error(apiErrorMessage(err, 'Failed to reserve IP'), { duration: 10_000 });
     }
   };
 
@@ -1972,7 +2082,7 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
   const [bandwidthNic, setBandwidthNic] = useState<VmNic | null>(null);
   const [bwInbound, setBwInbound] = useState('');
   const [bwOutbound, setBwOutbound] = useState('');
-  const { data: networks } = useNetworks();
+  const { data: networks, isLoading: networksLoading, error: networksError, refetch: refetchNetworks } = useNetworks();
   const { data: ifAddrs = {} } = useVmIfAddrs(vmUuid);
   const { data: reservations = [] } = useVmReservations(vmUuid);
   const addNic = useAddNic(vmUuid);
@@ -1986,8 +2096,8 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
       const { pending } = await detachNic.mutateAsync(removeNic.mac);
       toast.success(pending ? 'Removal sent. The NIC stays until the guest lets it go or the VM stops.' : 'NIC removed');
       setRemoveNic(null);
-    } catch {
-      toast.error('Failed to remove NIC');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to remove NIC'), { duration: 10_000 });
     }
   };
 
@@ -2052,8 +2162,8 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
       });
       toast.success('Rate limit updated');
       closeBandwidth();
-    } catch {
-      toast.error('Failed to update rate limit');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to update rate limit'), { duration: 10_000 });
     }
   };
 
@@ -2075,7 +2185,7 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
       });
       setAddedNic({ mac: result.mac, network: selectedNetwork, staticIp: isStaticNetwork ? selectedStaticIp : undefined });
     } catch (err: unknown) {
-      toast.error((err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Failed to add NIC');
+      toast.error(apiErrorMessage(err, 'Failed to add NIC'), { duration: 10_000 });
     }
   };
 
@@ -2205,7 +2315,13 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
           </p>
         </Dialog>
 
-        {/* Port forward sections — one per NAT NIC */}
+        {/* Port forward sections — one per NAT NIC, and which those are is the networks' to say */}
+        {!networks && networksError && (
+          <Panel className="overflow-hidden">
+            <PanelHeader title="Port forwards" />
+            <LoadFailed compact what="networks" error={networksError} onRetry={refetchNetworks} />
+          </Panel>
+        )}
         {nics.map((nic) => {
           const network = networks?.find((n) => n.bridge === nic.source);
           if (!network || network.type !== 'nat') return null;
@@ -2247,8 +2363,16 @@ function NetworkTab({ vmUuid, nics, meta }: { vmUuid: string; nics: VmNic[]; met
         {addedNic ? (
           // ── Success: show config snippet ───────────────────────────────────
           <NicConfigHelp mac={addedNic.mac} network={addedNic.network} staticIp={addedNic.staticIp} />
+        ) : networksLoading ? (
+          <p className="text-[13.5px] text-muted-foreground">Loading networks…</p>
+        ) : !networks ? (
+          <div className="rounded-md border border-border">
+            <LoadFailed compact what="networks" error={networksError} onRetry={refetchNetworks} />
+          </div>
         ) : availableNetworks.length === 0 ? (
-          <p className="text-[13.5px] text-muted-foreground">All configured networks are already attached to this VM.</p>
+          <p className="text-[13.5px] text-muted-foreground">
+            {networks.length === 0 ? 'There are no networks on this host yet. Add one on the Networks page.' : 'All configured networks are already attached to this VM.'}
+          </p>
         ) : (
           // ── Idle: network + IP picker ──────────────────────────────────────
           <div className="space-y-4">
@@ -2489,7 +2613,7 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
   const [addDirection, setAddDirection] = useState<'inbound' | 'outbound' | null>(null);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [form, setForm] = useState<RuleForm>(defaultRuleForm);
-  const { data: cfg, isLoading } = useVmFirewall(vmUuid);
+  const { data: cfg, isLoading, error, refetch } = useVmFirewall(vmUuid);
   const saveFirewall = useSaveFirewall(vmUuid);
   const applyFirewall = useApplyFirewall(vmUuid);
 
@@ -2526,8 +2650,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
     try {
       await saveFirewall.mutateAsync(updated);
       toast.success(`${direction === 'inbound' ? 'Inbound' : 'Outbound'} default policy updated`);
-    } catch {
-      toast.error('Failed to update default policy');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to update default policy'), { duration: 10_000 });
     }
   };
 
@@ -2570,8 +2694,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
     [rules[idx], rules[swapIdx]] = [rules[swapIdx], rules[idx]];
     try {
       await saveFirewall.mutateAsync({ ...current, rules });
-    } catch {
-      toast.error('Failed to reorder rules');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to reorder rules'), { duration: 10_000 });
     }
   };
 
@@ -2583,8 +2707,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
     try {
       await saveFirewall.mutateAsync(updated);
       toast.success(`${direction === 'inbound' ? 'Inbound' : 'Outbound'} established connections ${value ? 'allowed' : 'blocked'}`);
-    } catch {
-      toast.error('Failed to update policy');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to update policy'), { duration: 10_000 });
     }
   };
 
@@ -2606,11 +2730,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
       await saveFirewall.mutateAsync({ ...current, rules: [...current.rules, newRule] });
       toast.success(`${addDirection === 'inbound' ? 'Inbound' : 'Outbound'} rule added`);
       closeDialog();
-    } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to save rule';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to save rule'), { duration: 10_000 });
     }
   };
 
@@ -2635,11 +2756,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
       });
       toast.success('Rule updated');
       closeDialog();
-    } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to save rule';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to save rule'), { duration: 10_000 });
     }
   };
 
@@ -2647,8 +2765,8 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
     try {
       await saveFirewall.mutateAsync({ ...current, rules: current.rules.filter((r) => r.id !== id) });
       toast.success('Rule removed');
-    } catch {
-      toast.error('Failed to remove rule');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to remove rule'), { duration: 10_000 });
     }
   };
 
@@ -2657,16 +2775,25 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
       const applied = await applyFirewall.mutateAsync();
       if (applied?.warning) toast.warning(applied.warning);
       else toast.success('Firewall rules applied');
-    } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to apply rules';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to apply rules'), { duration: 10_000 });
     }
   };
 
   const inboundRules = current.rules.filter((r) => r.direction === 'inbound');
   const outboundRules = current.rules.filter((r) => r.direction === 'outbound');
+
+  // Never an empty set in their place: a change saves the whole set, and would replace the VM's own rules.
+  if (!cfg) {
+    return (
+      <div className="space-y-6">
+        <SectionHeading label="Firewall" />
+        {isLoading
+          ? <Skeleton className="h-56 rounded-lg" />
+          : <Panel><LoadFailed what="firewall rules" error={error} onRetry={refetch} /></Panel>}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -2687,7 +2814,7 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
 
       {/* What is saved isn't always what is in force, and nothing else says which. No rules at all
           has no chains to find, and nothing to be out of force. */}
-      {!isLoading && cfg?.applied ? (
+      {cfg.applied ? (
         <>
           <p className="text-[13px] text-muted-foreground">
             {(cfg.inForceOn?.length ?? 0) > 0 || (cfg.ports?.length ?? 0) > 0 ? (
@@ -2709,7 +2836,7 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
             </Callout>
           )}
         </>
-      ) : !isLoading && cfg && (current.rules.length > 0 || current.defaultInbound === 'drop' || current.defaultOutbound === 'drop') && (
+      ) : (current.rules.length > 0 || current.defaultInbound === 'drop' || current.defaultOutbound === 'drop') && (
         <Callout>
           These rules are saved but not in force. Press Apply rules to put them in force.
         </Callout>
@@ -2736,68 +2863,58 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
             block unmatched traffic, then add <span className="font-medium text-foreground">Allow</span> rules for
             permitted ports.
           </p>
-          {isLoading ? (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-4">
-                <Skeleton className="h-[60px]" />
-                <Skeleton className="h-[60px]" />
-              </div>
-              <Skeleton className="h-9" />
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-4">
+              <Select
+                label="Inbound default"
+                id="fw-default-inbound"
+                value={current.defaultInbound}
+                onChange={(e) => handleSetDefault('inbound', e.target.value as 'allow' | 'drop')}
+                disabled={saveFirewall.isPending}
+              >
+                <option value="allow">Allow all</option>
+                <option value="drop">Drop all</option>
+              </Select>
+              <Select
+                label="Outbound default"
+                id="fw-default-outbound"
+                value={current.defaultOutbound}
+                onChange={(e) => handleSetDefault('outbound', e.target.value as 'allow' | 'drop')}
+                disabled={saveFirewall.isPending}
+              >
+                <option value="allow">Allow all</option>
+                <option value="drop">Drop all</option>
+              </Select>
             </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-4">
-                <Select
-                  label="Inbound default"
-                  id="fw-default-inbound"
-                  value={current.defaultInbound}
-                  onChange={(e) => handleSetDefault('inbound', e.target.value as 'allow' | 'drop')}
-                  disabled={saveFirewall.isPending}
-                >
-                  <option value="allow">Allow all</option>
-                  <option value="drop">Drop all</option>
-                </Select>
-                <Select
-                  label="Outbound default"
-                  id="fw-default-outbound"
-                  value={current.defaultOutbound}
-                  onChange={(e) => handleSetDefault('outbound', e.target.value as 'allow' | 'drop')}
-                  disabled={saveFirewall.isPending}
-                >
-                  <option value="allow">Allow all</option>
-                  <option value="drop">Drop all</option>
-                </Select>
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                {(['inbound', 'outbound'] as const).map((dir) => {
-                  const defaultIsAllow = dir === 'inbound' ? current.defaultInbound === 'allow' : current.defaultOutbound === 'allow';
-                  const isDisabled = saveFirewall.isPending || defaultIsAllow;
-                  return (
-                    // Unavailable reads as muted text on the recess, not as faded text:
-                    // it has to stay legible to explain why it's off.
-                    <label
-                      key={dir}
-                      className={cn(
-                        'flex h-9 items-center gap-2.5 rounded-md border px-3 text-[12.5px] transition-colors',
-                        isDisabled
-                          ? 'cursor-not-allowed border-border bg-surface text-muted-foreground'
-                          : 'cursor-pointer border-input bg-card text-foreground hover:border-muted-foreground/40'
-                      )}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={dir === 'inbound' ? (current.allowEstablishedInbound ?? false) : (current.allowEstablishedOutbound ?? false)}
-                        onChange={(e) => handleSetEstablished(dir, e.target.checked)}
-                        disabled={isDisabled}
-                        className="shrink-0"
-                      />
-                      Allow established & related ({dir})
-                    </label>
-                  );
-                })}
-              </div>
+            <div className="grid grid-cols-2 gap-4">
+              {(['inbound', 'outbound'] as const).map((dir) => {
+                const defaultIsAllow = dir === 'inbound' ? current.defaultInbound === 'allow' : current.defaultOutbound === 'allow';
+                const isDisabled = saveFirewall.isPending || defaultIsAllow;
+                return (
+                  // Unavailable reads as muted text on the recess, not as faded text:
+                  // it has to stay legible to explain why it's off.
+                  <label
+                    key={dir}
+                    className={cn(
+                      'flex h-9 items-center gap-2.5 rounded-md border px-3 text-[12.5px] transition-colors',
+                      isDisabled
+                        ? 'cursor-not-allowed border-border bg-surface text-muted-foreground'
+                        : 'cursor-pointer border-input bg-card text-foreground hover:border-muted-foreground/40'
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={dir === 'inbound' ? (current.allowEstablishedInbound ?? false) : (current.allowEstablishedOutbound ?? false)}
+                      onChange={(e) => handleSetEstablished(dir, e.target.checked)}
+                      disabled={isDisabled}
+                      className="shrink-0"
+                    />
+                    Allow established & related ({dir})
+                  </label>
+                );
+              })}
             </div>
-          )}
+          </div>
         </div>
       </Panel>
 
@@ -2812,19 +2929,15 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
             </Button>
           }
         />
-        {isLoading ? (
-          <div className="p-5"><Skeleton className="h-12" /></div>
-        ) : (
-          <FirewallRulesTable
-            rules={inboundRules}
-            onEdit={handleEditOpen}
-            onDelete={handleDelete}
-            onMoveUp={(id) => handleMoveRule(id, 'up')}
-            onMoveDown={(id) => handleMoveRule(id, 'down')}
-            isPending={saveFirewall.isPending}
-            emptyLabel="No inbound rules - traffic follows the default inbound policy."
-          />
-        )}
+        <FirewallRulesTable
+          rules={inboundRules}
+          onEdit={handleEditOpen}
+          onDelete={handleDelete}
+          onMoveUp={(id) => handleMoveRule(id, 'up')}
+          onMoveDown={(id) => handleMoveRule(id, 'down')}
+          isPending={saveFirewall.isPending}
+          emptyLabel="No inbound rules - traffic follows the default inbound policy."
+        />
       </Panel>
 
       {/* Outbound Rules */}
@@ -2838,19 +2951,15 @@ function FirewallTab({ vmUuid, nics }: { vmUuid: string; nics: VmNic[] }) {
             </Button>
           }
         />
-        {isLoading ? (
-          <div className="p-5"><Skeleton className="h-12" /></div>
-        ) : (
-          <FirewallRulesTable
-            rules={outboundRules}
-            onEdit={handleEditOpen}
-            onDelete={handleDelete}
-            onMoveUp={(id) => handleMoveRule(id, 'up')}
-            onMoveDown={(id) => handleMoveRule(id, 'down')}
-            isPending={saveFirewall.isPending}
-            emptyLabel="No outbound rules - traffic follows the default outbound policy."
-          />
-        )}
+        <FirewallRulesTable
+          rules={outboundRules}
+          onEdit={handleEditOpen}
+          onDelete={handleDelete}
+          onMoveUp={(id) => handleMoveRule(id, 'up')}
+          onMoveDown={(id) => handleMoveRule(id, 'down')}
+          isPending={saveFirewall.isPending}
+          emptyLabel="No outbound rules - traffic follows the default outbound policy."
+        />
       </Panel>
 
       {/* Add / Edit Rule Dialog */}
@@ -2949,11 +3058,11 @@ interface ChartPoint {
 
 function MetricsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus }) {
   const isRunning = vmStatus === 'running';
-  const { data: stats, isError } = useVmStats(vmUuid, isRunning);
+  const { data: stats, error: statsError, refetch: refetchStats } = useVmStats(vmUuid, isRunning);
 
   const [range, setRange] = useState<ChartRange>('1h');
   const historyEnabled = range !== 'live';
-  const { data: metrics } = useVmMetricsHistory(
+  const { data: metrics, isLoading: historyLoading, error: historyError, refetch: refetchHistory } = useVmMetricsHistory(
     vmUuid,
     range === 'live' ? '1h' : range,
     historyEnabled,
@@ -2985,8 +3094,12 @@ function MetricsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus }
     return <MetricsNotice title="VM is not running" detail="Start the VM to view per-VM metrics." />;
   }
 
-  if (isError || (!current && !liveHistory.length)) {
-    return <MetricsNotice title="Metrics unavailable" detail="Waiting for first sample…" />;
+  if (!stats && statsError) {
+    return <Panel><LoadFailed what="metrics" error={statsError} onRetry={refetchStats} /></Panel>;
+  }
+
+  if (!current && !liveHistory.length) {
+    return <MetricsNotice title="No samples yet" detail="Waiting for the first one…" />;
   }
 
   return (
@@ -3010,7 +3123,9 @@ function MetricsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus }
         </SectionHeading>
 
         {/* Charts */}
-        {points.length > 1 ? (
+        {historyEnabled && !metrics && historyError ? (
+          <Panel><LoadFailed what="metrics of that time" error={historyError} onRetry={refetchHistory} /></Panel>
+        ) : points.length > 1 ? (
           <div className="flex flex-col gap-4">
             <ChartCard
               formatTime={formatTime}
@@ -3061,7 +3176,7 @@ function MetricsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus }
           </div>
         ) : (
           <Panel className="flex flex-col items-center justify-center px-6 py-12 text-center">
-            <p className="text-[13.5px] font-medium text-foreground">No samples yet</p>
+            <p className="text-[13.5px] font-medium text-foreground">{historyEnabled && historyLoading ? 'Loading…' : 'No samples yet'}</p>
             <p className="mt-1 text-[12.5px] text-muted-foreground">
               {range === 'live'
                 ? 'Waiting for live samples…'

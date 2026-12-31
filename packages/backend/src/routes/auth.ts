@@ -5,10 +5,11 @@ import fs from 'fs/promises';
 import { timingSafeEqual } from 'crypto';
 import { config } from '../config.js';
 import { getUserSettings, type UserSettings } from '../services/userSettingsService.js';
-import { isIpAllowed } from '../middleware/auth.js';
+import { isIpAllowed, plainIp } from '../lib/ipAllowlist.js';
 import { verifyTotp } from '../lib/totp.js';
 import { hashPassword, verifyPassword, looksHashed } from '../lib/password.js';
 import { createRateLimiter } from '../lib/rateLimit.js';
+import { sessionToken } from '../lib/session.js';
 import { revokeToken } from '../lib/tokenStore.js';
 import { isReplay, markUsed } from '../lib/totpReplay.js';
 
@@ -107,7 +108,7 @@ authRouter.post('/login', loginLimiter, async (req, res) => {
   if (!preAuthSettings) return;
   const { ipWhitelist } = preAuthSettings;
   if (!isIpAllowed(req.ip, ipWhitelist)) {
-    res.status(403).json({ error: 'IP not allowed', clientIp: normaliseIp(req.ip) });
+    res.status(403).json({ error: 'IP not allowed', clientIp: plainIp(req.ip) });
     return;
   }
   const { password } = req.body as { password?: string };
@@ -140,11 +141,7 @@ authRouter.post('/login', loginLimiter, async (req, res) => {
 
   // Reset the bucket so a successful login frees up the IP immediately.
   loginLimiter.reset(loginLimiter.keyFor(req));
-  // typ:'session' marks a full-API token. Narrower JWTs we mint (disk-download
-  // tickets, pending-2FA tokens) deliberately lack it, so requireAuth can tell
-  // a leaked ticket from a real session.
-  const token = jwt.sign({ typ: 'session' }, config.jwtSecret, { expiresIn: '24h' });
-  res.json({ token });
+  res.json({ token: sessionToken() });
 });
 
 authRouter.post('/verify-totp', totpLimiter, async (req, res) => {
@@ -158,12 +155,13 @@ authRouter.post('/verify-totp', totpLimiter, async (req, res) => {
   try {
     payload = jwt.verify(tempToken, config.jwtSecret) as jwt.JwtPayload;
   } catch {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    // The sign-in page goes back to asking for the password, as no code can be right any more.
+    res.status(401).json({ error: 'Signing in took too long. Enter your password again.', startAgain: true });
     return;
   }
 
   if (!payload.pending2fa) {
-    res.status(401).json({ error: 'Invalid token' });
+    res.status(401).json({ error: 'Enter your password first.', startAgain: true });
     return;
   }
 
@@ -196,13 +194,14 @@ authRouter.post('/verify-totp', totpLimiter, async (req, res) => {
 
   const { ipWhitelist } = settings;
   if (!isIpAllowed(req.ip, ipWhitelist)) {
-    res.status(403).json({ error: 'IP not allowed', clientIp: normaliseIp(req.ip) });
+    res.status(403).json({ error: 'IP not allowed', clientIp: plainIp(req.ip) });
     return;
   }
 
+  // The password's count too, or the fifth good sign-in in a quarter of an hour would be locked out.
+  loginLimiter.reset(loginLimiter.keyFor(req));
   totpLimiter.reset(totpLimiter.keyFor(req));
-  const token = jwt.sign({ typ: 'session' }, config.jwtSecret, { expiresIn: '24h' });
-  res.json({ token });
+  res.json({ token: sessionToken() });
 });
 
 // Logout — revoke the bearer token so its remaining TTL is unusable.
@@ -220,7 +219,3 @@ authRouter.post('/logout', (req, res) => {
   }
   res.json({ ok: true });
 });
-
-function normaliseIp(ip: string | undefined): string | undefined {
-  return ip?.replace(/^::ffff:/, '');
-}

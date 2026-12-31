@@ -8,6 +8,7 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
 import { useCloneVm } from '@/hooks/useVms';
+import { failureToast } from '@/lib/api';
 import type { VmStatus } from '@/types';
 
 interface Props {
@@ -16,11 +17,6 @@ interface Props {
   vmName: string;
   vmStatus: VmStatus;
   onClose: () => void;
-}
-
-function apiError(e: unknown): string {
-  const err = e as { response?: { data?: { error?: string } }; message?: string };
-  return String(err.response?.data?.error ?? err.message ?? e);
 }
 
 export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props) {
@@ -46,14 +42,14 @@ export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props
         })
         .then((created) => {
           onClose();
-          created.warnings.forEach((w) => toast.warning(w));
+          created.warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
           navigate(`/vms/${created.uuid}`);
           return created;
         }),
       {
         loading: 'Cloning - this copies the full disk, so it can take a while…',
         success: (created) => `Created "${created.name}"`,
-        error: (e) => `Clone failed: ${apiError(e)}`,
+        error: failureToast('Clone failed'),
       },
     );
   }

@@ -1,4 +1,3 @@
-import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs/promises';
 import os from 'os';
@@ -7,12 +6,11 @@ import { config, VERSION } from '../config.js';
 import { listPhysicalNics } from '../services/networkService.js';
 import { getHistory, takeSample } from '../services/statsService.js';
 import { type SystemMetricsRange, getSystemMetricsHistory } from '../services/systemMetricsService.js';
-import { run, runSafe, sudo, sudoSafe } from '../services/safeExec.js';
-import * as logService from '../services/logService.js';
+import { run, runSafe } from '../services/safeExec.js';
+import { followUpgrade, hostUpdates, startUpgrade, upgradeUnfinished, type Upgrade } from '../services/hostUpgrades.js';
 import { createRateLimiter } from '../lib/rateLimit.js';
-import { verifyTotp } from '../lib/totp.js';
-import { getUserSettings } from '../services/userSettingsService.js';
-import { plainDashes } from '../lib/plainDashes.js';
+import { requireCode } from '../middleware/stepUp.js';
+import { HttpError, failureOf, sendFailure } from '../lib/httpError.js';
 
 export const systemRouter = Router();
 
@@ -21,31 +19,6 @@ const EXPECTED_REMOTE_PATTERNS = [
   'github.com/ptmplop/virtPilot',
   'github.com:ptmplop/virtPilot',
 ];
-const UPDATE_UNIT = 'virtpilot-update';
-
-/**
- * systemd states that mean the unit has not finished.
- *
- * `systemctl is-active` cannot be used for this: it exits **3** for anything
- * that isn't exactly `active`, and a `Type=oneshot` unit spends its entire run
- * in `activating`. Treating a non-zero exit as "finished" made the upgrade
- * endpoint declare victory about two seconds in, on the poller's first tick —
- * killing the log stream mid-`npm ci` and reporting whatever `ExecMainStatus`
- * happened to be (0, because nothing had exited yet).
- */
-const RUNNING_STATES = new Set(['activating', 'active', 'deactivating', 'reloading']);
-
-/** Exported for tests — the classification is the whole bug. */
-export function isUnitRunningState(activeState: string): boolean {
-  return RUNNING_STATES.has(activeState.trim());
-}
-
-// `systemctl show` always exits 0 and prints the state, so the answer comes
-// from the output rather than the exit code.
-async function isUnitRunning(unit: string): Promise<boolean> {
-  const state = await runSafe('systemctl', ['show', '-p', 'ActiveState', '--value', `${unit}.service`]);
-  return state !== null && isUnitRunningState(state);
-}
 
 systemRouter.get('/info', async (_req, res) => {
   try {
@@ -87,7 +60,7 @@ systemRouter.get('/info', async (_req, res) => {
 
     res.json({ hostname: os.hostname(), cpuModel, cpuCores, load, kernelVersion, qemuVersion, uptimeSeconds: Math.round(os.uptime()) });
   } catch (err) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -96,7 +69,7 @@ systemRouter.get('/nics', async (_req, res) => {
     const nics = await listPhysicalNics();
     res.json({ nics });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -106,7 +79,7 @@ systemRouter.get('/stats', async (_req, res) => {
     const history = getHistory();
     res.json({ current, history });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -122,108 +95,67 @@ systemRouter.get('/metrics', (req, res) => {
     const history = getSystemMetricsHistory(range);
     res.json({ range, history });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
+
+// ─── Upgrades ────────────────────────────────────────────────────────────────
+
+// The host's packages, or VirtPilot itself: see services/hostUpgrades. What one prints is sent as it
+// comes. It restarts nginx or this service on its way, and with them ends the request that shows
+// it, so the page is told since when it runs, and takes it up again from there.
+
+async function stream(req: Request, res: Response, which: Upgrade, begin: () => Promise<{ since: number; note?: string }>): Promise<void> {
+  res.setHeader('Content-Type', 'text/event-stream');
+  // no-transform keeps it from being compressed. Compressed, nothing left here until 64 KB had been
+  // printed or it had ended, and the page took the restart on the way for a refusal (measured).
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  const write = (type: string, text: string) => res.write(`data: ${JSON.stringify({ type, text })}\n\n`);
+  let stop: (() => void) | undefined;
+  let closed = false;
+  req.on('close', () => {
+    closed = true;
+    stop?.();
+  });
+  try {
+    const { since, note } = await begin();
+    if (closed) return;
+    write('since', String(since));
+    if (note) write('meta', note);
+    stop = followUpgrade(which, since, (text) => write('out', text), (exitCode) => {
+      write('done', String(exitCode));
+      res.end();
+    });
+  } catch (err) {
+    write('err', `${failureOf(err).error}\n`);
+    write('done', '1');
+    res.end();
+  }
+}
+
+/** Shows one that was started, running or not, and starts none. */
+const follow = (which: Upgrade) => async (req: Request, res: Response): Promise<void> => {
+  const since = Number(req.query.since);
+  if (!Number.isInteger(since) || since <= 0) return sendFailure(res, new HttpError(400, 'Say since when it has been running.'));
+  await stream(req, res, which, async () => ({ since }));
+};
 
 systemRouter.get('/apt', async (_req, res) => {
   try {
-    const stdout = (await runSafe('apt', ['list', '--upgradable'], { timeout: 15_000 })) ?? '';
-    const packages = stdout
-      .split('\n')
-      .filter((l) => l.includes('/'))
-      .map((l) => {
-        const m = l.match(/^([^/]+)\/\S+\s+(\S+)\s+(\S+)\s+\[upgradable from: ([^\]]+)\]/);
-        if (!m) return null;
-        return { name: m[1], version: m[2], arch: m[3], currentVersion: m[4] };
-      })
-      .filter(Boolean);
-    res.json({ packages });
-  } catch {
-    // apt not available or timed out
-    res.json({ packages: [] });
+    res.json(await hostUpdates());
+  } catch (err: unknown) {
+    sendFailure(res, err);
   }
 });
 
-interface UpgradeEvent { type: string; text: string }
-interface UpgradeJob {
-  buffer: UpgradeEvent[];
-  done: boolean;
-  exitCode: number | null;
-  listeners: Set<(e: UpgradeEvent) => void>;
-}
+systemRouter.get('/apt/upgrade', (req, res) => stream(req, res, 'packages', async () => {
+  const { since, joined } = await startUpgrade('packages');
+  return { since, note: joined ? 'An upgrade is running already. This is what it has printed so far.\n' : undefined };
+}));
 
-let currentUpgrade: UpgradeJob | null = null;
-
-systemRouter.get('/apt/upgrade', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const write = (type: string, text: string) =>
-    res.write(`data: ${JSON.stringify({ type, text })}\n\n`);
-
-  // Start a new job only if none is active
-  if (!currentUpgrade || currentUpgrade.done) {
-    const job: UpgradeJob = { buffer: [], done: false, exitCode: null, listeners: new Set() };
-    currentUpgrade = job;
-
-    const start = Date.now();
-    const emit = (type: string, text: string) => {
-      job.buffer.push({ type, text });
-      for (const l of job.listeners) l({ type, text });
-    };
-
-    // apt-get upgrade requires root — go through the sudoers allow-list.
-    const proc = spawn('sudo', ['-n', 'apt-get', '-y', 'upgrade'], {
-      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
-    });
-
-    proc.stdout.on('data', (chunk: Buffer) => emit('out', chunk.toString()));
-    proc.stderr.on('data', (chunk: Buffer) => emit('err', chunk.toString()));
-    proc.on('close', (code) => {
-      job.done = true;
-      job.exitCode = code ?? 1;
-      emit('done', String(job.exitCode));
-      void logService.appendLog({
-        type: 'system.apt.upgrade',
-        subject: 'host',
-        status: code === 0 ? 'success' : 'error',
-        output: job.buffer.filter((e) => e.type !== 'done').map((e) => e.text).join('').slice(0, 50_000),
-        durationMs: Date.now() - start,
-      });
-    });
-    proc.on('error', (err) => {
-      job.done = true;
-      job.exitCode = 1;
-      emit('err', `Failed to start upgrade: ${err.message}\n`);
-      emit('done', '1');
-      void logService.appendLog({
-        type: 'system.apt.upgrade',
-        subject: 'host',
-        status: 'error',
-        output: job.buffer.filter((e) => e.type !== 'done').map((e) => e.text).join(''),
-        durationMs: Date.now() - start,
-      });
-    });
-  }
-
-  const job = currentUpgrade;
-
-  // Replay buffered output to this client
-  for (const event of job.buffer) write(event.type, event.text);
-
-  if (job.done) { res.end(); return; }
-
-  // Subscribe to live events
-  const listener = (event: UpgradeEvent) => {
-    write(event.type, event.text);
-    if (event.type === 'done') res.end();
-  };
-  job.listeners.add(listener);
-  req.on('close', () => job.listeners.delete(listener));
-});
+systemRouter.get('/apt/upgrade/follow', follow('packages'));
 
 // ─── VirtPilot self-upgrade ──────────────────────────────────────────────────
 
@@ -239,20 +171,23 @@ interface CachedRelease {
 let releaseCache: CachedRelease | null = null;
 const RELEASE_CACHE_TTL_MS = 10 * 60 * 1000;
 
-async function getLatestRelease(force = false): Promise<CachedRelease | null> {
+/** The latest release. With `problem`, GitHub didn't say this time, and `release` is what it said last, if anything. */
+async function getLatestRelease(force = false): Promise<{ release: CachedRelease | null; problem: string | null }> {
   if (!force && releaseCache && Date.now() - releaseCache.fetchedAt < RELEASE_CACHE_TTL_MS) {
-    return releaseCache;
+    return { release: releaseCache, problem: null };
   }
+  const unanswered = (problem: string) => ({ release: releaseCache, problem });
   try {
     const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'virtpilot' },
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) return releaseCache;
+    if (res.status === 403 || res.status === 429) return unanswered('GitHub takes no more requests from this address for now.');
+    if (!res.ok) return unanswered(`GitHub answered with status ${res.status}.`);
     const data = (await res.json()) as {
       tag_name?: string; body?: string; html_url?: string; published_at?: string;
     };
-    if (!data.tag_name) return releaseCache;
+    if (!data.tag_name) return unanswered('GitHub named no release.');
     releaseCache = {
       tag: data.tag_name,
       version: data.tag_name.replace(/^v/, ''),
@@ -261,9 +196,9 @@ async function getLatestRelease(force = false): Promise<CachedRelease | null> {
       publishedAt: data.published_at ?? '',
       fetchedAt: Date.now(),
     };
-    return releaseCache;
+    return { release: releaseCache, problem: null };
   } catch {
-    return releaseCache;
+    return unanswered('GitHub could not be reached from this host.');
   }
 }
 
@@ -297,7 +232,7 @@ async function inspectRepo(): Promise<{ ok: boolean; reason?: string; remoteUrl?
 
 systemRouter.get('/version', async (req, res) => {
   const force = req.query.force === '1' || req.query.force === 'true';
-  const [latest, repo] = await Promise.all([getLatestRelease(force), inspectRepo()]);
+  const [{ release: latest, problem: checkProblem }, repo, unfinished] = await Promise.all([getLatestRelease(force), inspectRepo(), upgradeUnfinished()]);
   const updateAvailable = !!latest && compareVersions(latest.version, VERSION) > 0;
   res.json({
     current: VERSION,
@@ -307,6 +242,8 @@ systemRouter.get('/version', async (req, res) => {
     releaseNotes: latest?.body ?? null,
     publishedAt: latest?.publishedAt ?? null,
     updateAvailable,
+    unfinished,
+    checkProblem,
     repoOk: repo.ok,
     repoReason: repo.reason ?? null,
     repoPath: config.repoDir,
@@ -319,129 +256,19 @@ const upgradeLimiter = createRateLimiter('upgrade', {
   windowMs: 5 * 60_000,
   max: 1,
   blockMs: 60_000,
-  message: 'Upgrade already in flight or rate-limited.',
+  message: 'An upgrade was started less than five minutes ago. Give it time to finish before trying again.',
 });
 
-// When 2FA is enabled, require a fresh TOTP code as step-up before allowing
-// an upgrade. Bypassing this would let a stolen JWT push a malicious tag
-// through the self-upgrade path.
-async function requireUpgradeStepUp(req: Request, res: Response): Promise<boolean> {
-  const settings = await getUserSettings();
-  if (!settings.totpEnabled || !settings.totpSecret) return true;
-  const code = req.query.totp;
-  if (typeof code !== 'string' || !verifyTotp(settings.totpSecret, code)) {
-    res.status(401).json({ error: 'Two-factor code required (?totp=…) to authorise upgrade' });
-    return false;
-  }
-  return true;
-}
-
-// SSE upgrade endpoint. Spawns update.sh inside a transient systemd unit
-// (`virtpilot-update.service`) so it escapes virtpilot.service's cgroup and
-// survives the `systemctl restart virtpilot` that update.sh issues at the end.
-// We tail `journalctl -fu` to stream output. Multiple clients can attach and
-// will see the same live output.
-systemRouter.get('/upgrade', upgradeLimiter, async (req, res) => {
-  if (!(await requireUpgradeStepUp(req, res))) return;
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  const write = (type: string, text: string) =>
-    res.write(`data: ${JSON.stringify({ type, text })}\n\n`);
-
-  let closed = false;
-  const safeEnd = () => { if (!closed) { closed = true; res.end(); } };
-
+// With two-factor authentication on it takes a code: a stolen session could
+// otherwise push a malicious tag through here. That comes first, or a mistyped
+// one would use up the only attempt the limiter allows.
+systemRouter.get('/upgrade', requireCode('upgrade VirtPilot', (req) => req.query.totp), upgradeLimiter, (req, res) => stream(req, res, 'virtpilot', async () => {
   const repo = await inspectRepo();
-  if (!repo.ok) {
-    write('err', `Cannot upgrade: ${repo.reason}\n`);
-    write('done', '1');
-    safeEnd();
-    return;
-  }
+  if (!repo.ok) throw new HttpError(409, `Cannot upgrade: ${repo.reason}`);
+  // Whatever npm did to it, update.sh's `git pull --ff-only` must not stop over it.
+  await runSafe('git', ['checkout', '--', 'package-lock.json'], { cwd: config.repoDir, timeout: 5_000 });
+  const { since, joined } = await startUpgrade('virtpilot');
+  return { since, note: joined ? 'An upgrade is running already. This is what it has printed so far.\n' : undefined };
+}));
 
-  await sudoSafe('systemctl', ['reset-failed', `${UPDATE_UNIT}.service`]);
-
-  // Defence-in-depth: discard any local drift to package-lock.json so
-  // update.sh's `git pull --ff-only` doesn't abort.
-  await runSafe('git', ['checkout', '--', 'package-lock.json'], {
-    cwd: config.repoDir,
-    timeout: 5_000,
-  });
-
-  const isActive = await isUnitRunning(UPDATE_UNIT);
-
-  const start = Date.now();
-  if (!isActive) {
-    write('meta', `Starting upgrade in transient unit ${UPDATE_UNIT}…\n`);
-    const updateScript = path.join(config.repoDir, 'update.sh');
-    try {
-      await sudo(
-        'systemd-run',
-        [
-          `--unit=${UPDATE_UNIT}`,
-          '--collect',
-          '--no-block',
-          '--property=Type=oneshot',
-          '--property=StandardOutput=journal',
-          '--property=StandardError=journal',
-          `--property=WorkingDirectory=${config.repoDir}`,
-          'bash', updateScript,
-        ],
-        { timeout: 10_000 },
-      );
-    } catch (err) {
-      write('err', `Failed to start upgrade: ${String(err)}\n`);
-      write('done', '1');
-      safeEnd();
-      return;
-    }
-  } else {
-    write('meta', `Upgrade already in progress - attaching to live output…\n`);
-  }
-
-  // Stream the unit's journal
-  const tail = spawn('journalctl', ['-fu', `${UPDATE_UNIT}.service`, '-n', 'all', '-o', 'cat'], {
-    env: { ...process.env, PATH: '/usr/sbin:/usr/bin:/sbin:/bin' },
-  });
-  // The journal replays earlier runs too, written by older update.sh versions with long dashes, and
-  // update.sh prints the pulled commits' subjects; both reach the upgrade window as plain hyphens.
-  tail.stdout.on('data', (chunk: Buffer) => write('out', plainDashes(chunk.toString())));
-  tail.stderr.on('data', (chunk: Buffer) => write('err', plainDashes(chunk.toString())));
-
-  // Poll the unit's state — when it goes inactive, emit `done` with exit code
-  const poll = setInterval(async () => {
-    if (closed) return;
-    const stillActive = await isUnitRunning(UPDATE_UNIT);
-    if (stillActive) return;
-    clearInterval(poll);
-    let exitCode = 0;
-    try {
-      const stdout = await run('systemctl', ['show', '-p', 'ExecMainStatus', '--value', `${UPDATE_UNIT}.service`]);
-      exitCode = parseInt(stdout.trim(), 10) || 0;
-    } catch { /* keep 0 */ }
-    setTimeout(() => {
-      if (!closed) {
-        write('done', String(exitCode));
-        tail.kill();
-        safeEnd();
-      }
-    }, 1000);
-    void logService.appendLog({
-      type: 'system.virtpilot.upgrade',
-      subject: 'host',
-      status: exitCode === 0 ? 'success' : 'error',
-      output: `Upgrade unit ${UPDATE_UNIT} exited ${exitCode}`,
-      durationMs: Date.now() - start,
-    });
-  }, 2_000);
-
-  req.on('close', () => {
-    closed = true;
-    clearInterval(poll);
-    tail.kill();
-  });
-});
+systemRouter.get('/upgrade/follow', follow('virtpilot'));

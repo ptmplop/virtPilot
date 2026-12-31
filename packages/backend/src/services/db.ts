@@ -13,11 +13,17 @@ export function getDb(): Db {
   const dbPath = path.join(config.storageRoot, 'virtpilot.db');
   const db = new Database(dbPath);
 
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('foreign_keys = ON');
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.pragma('foreign_keys = ON');
 
-  runMigrations(db);
+    runMigrations(db);
+  } catch (err) {
+    // It is tried again by whoever asks next, which is every few seconds.
+    db.close();
+    throw err;
+  }
 
   dbInstance = db;
   return db;
@@ -148,6 +154,34 @@ const migrations: Migration[] = [
           disk_write_bps REAL    NOT NULL,
           net_rx_bps     REAL    NOT NULL,
           net_tx_bps     REAL    NOT NULL
+        );
+      `);
+    },
+  },
+  {
+    // Which mount a folder was last seen on: a storage folder's, or the backup
+    // folder's. When that mount goes away the path still exists, as an empty
+    // folder on the disk underneath, and this is what tells the two apart. A
+    // folder on the root file system has no row.
+    version: 6,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE known_mounts (
+          path        TEXT PRIMARY KEY,
+          mount_point TEXT NOT NULL
+        );
+      `);
+    },
+  },
+  {
+    // An upgrade of the host's packages, or of VirtPilot, can restart this service on its way. What
+    // is here was running when it stopped, and its log entry is still to be written.
+    version: 7,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE running_upgrades (
+          which TEXT    PRIMARY KEY,
+          since INTEGER NOT NULL
         );
       `);
     },

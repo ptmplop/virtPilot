@@ -96,6 +96,15 @@ export function buildInterfaceXml(nic: NicDefinition): string {
     </interface>`;
 }
 
+/** A disk VirtPilot made. What the guest deletes is given back to the host, and nothing is kept twice in memory. */
+export function buildDiskXml({ file, target }: { file: string; target: string }): string {
+  return `    <disk type="file" device="disk">
+      <driver name="qemu" type="qcow2" discard="unmap" cache="none" io="native"/>
+      <source file="${escapeXml(file)}"/>
+      <target dev="${escapeXml(target)}" bus="virtio"/>
+    </disk>`;
+}
+
 interface DomainXmlOptions {
   uuid: string;
   name: string;
@@ -201,11 +210,7 @@ export function buildDomainXml(opts: DomainXmlOptions): string {
     <controller type="pci" index="12" model="pcie-root-port"/>
     <controller type="pci" index="13" model="pcie-root-port"/>
     <controller type="pci" index="14" model="pcie-root-port"/>
-    <disk type="file" device="disk">
-      <driver name="qemu" type="qcow2" discard="unmap" cache="none" io="native"/>
-      <source file="${escapeXml(opts.diskPath)}"/>
-      <target dev="vda" bus="virtio"/>
-    </disk>
+${buildDiskXml({ file: opts.diskPath, target: 'vda' })}
     <disk type="file" device="cdrom">
       <driver name="qemu" type="raw"/>
       <source file="${escapeXml(primaryCdromPath)}"/>

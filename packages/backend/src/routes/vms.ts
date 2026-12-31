@@ -1,1525 +1,573 @@
-import { Router, type Request, type Response, type NextFunction } from 'express';
-import fs from 'fs/promises';
-import os from 'os';
-import path from 'path';
-import { randomUUID } from 'crypto';
+// /api/vms: everything asked of one VM. The services check and do it, and refuse
+// what can't be done in words. Here it is timed, put in the activity log whether
+// it worked or not, and answered.
+
+import { Router, type Request, type RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
+import path from 'path';
 import { config } from '../config.js';
-import { virsh, qemuImg } from '../services/safeExec.js';
-import { validateVmName, validateVmUuid, validateFilename, validateNicModel, validatePositiveInt, ValidationError } from '../lib/validate.js';
-import * as vmService from '../services/vmService.js';
-import * as deviceService from '../services/deviceService.js';
-import { sendDeviceError } from './devices.js';
-import { DeviceError } from '../services/deviceService.js';
+import { isImage } from '../lib/domainDisks.js';
+import { badRequest, conflict, failureForLog, failureOf, notFound, sendFailure } from '../lib/httpError.js';
 import { HOSTDEV_KEY_RE } from '../lib/hostdevXml.js';
-import { translatePassthroughError, virshMessage } from '../lib/passthroughErrors.js';
-import * as storageService from '../services/storageService.js';
-import * as storageDirService from '../services/storageDirService.js';
-import * as networkService from '../services/networkService.js';
-import * as vmMetaService from '../services/vmMetaService.js';
-import * as vmMetricsService from '../services/vmMetricsService.js';
-import * as vmDeriveService from '../services/vmDeriveService.js';
-import * as portForwardService from '../services/portForwardService.js';
+import { validateMac, validateNicModel, validatePositiveInt, validateRate, validateVmName, validateVmUuid } from '../lib/validate.js';
+import * as backupService from '../services/backupService.js';
+import { deleteCloudInitArtifacts } from '../services/cloudInitService.js';
+import * as deviceService from '../services/deviceService.js';
+import { chainOf } from '../services/diskChain.js';
+import { findVm, isNoSuchVm, needVm, readVmDisks, virsh } from '../services/domain.js';
 import * as firewallService from '../services/firewallService.js';
 import * as firewallSync from '../services/firewallSync.js';
 import * as logService from '../services/logService.js';
+import * as networkService from '../services/networkService.js';
+import * as portForwardService from '../services/portForwardService.js';
+import * as snapshotService from '../services/snapshotService.js';
+import * as storageService from '../services/storageService.js';
 import { type TraceEntry, formatTrace } from '../services/traceService.js';
-import { buildCloudInitIso, deleteCloudInitArtifacts, getHostSshPublicKey, nicCloudInitFor, type NicCloudInit } from '../services/cloudInitService.js';
-import { buildDomainXml, generateMac, type NicDefinition, type CpuMode, type FirmwareMode } from '../services/xmlBuilder.js';
+import { createVm, type CreateVmRequest } from '../services/vmCreateService.js';
+import * as vmDeriveService from '../services/vmDeriveService.js';
+import * as vmDiskFiles from '../services/vmDiskFiles.js';
+import * as vmDisks from '../services/vmDisks.js';
+import { heldBecause, HOLD_EVERYTHING, mustWait, whileHolding } from '../services/vmHold.js';
+import * as vmMetaService from '../services/vmMetaService.js';
+import * as vmMetricsService from '../services/vmMetricsService.js';
+import * as vmService from '../services/vmService.js';
+import { generateMac } from '../services/xmlBuilder.js';
 
 export const vmsRouter = Router();
 
-// While a VM's disk is being moved, which can take hours, nothing that reads or writes its disks or
-// would start it can happen. Reverting a snapshot, say, would stop the VM and then fail to start it.
-vmsRouter.use((req, res, next) => {
-  if (req.method === 'GET') return next();
-  const on = req.path.match(/^\/(?:disks\/)?([0-9a-fA-F-]{36})(?:\/(start|boot-once|clone|rename|snapshots|disks|disk-files|resources|cdrom)(?:\/|$)|\/?$)/);
-  if (!on || (!on[2] && req.method !== 'DELETE')) return next();
-  const held = vmService.heldBecause(on[1]);
-  if (held) return res.status(409).json({ error: `That has to wait: ${held}.` });
-  next();
-});
+// ─── The shape of a route ────────────────────────────────────────────────────
 
-// Validates the `:uuid` path parameter as a strict RFC 4122 UUID before any
-// route handler runs. Rejects bad input with a 400 so handlers can assume
-// they're working with a well-formed identifier.
-function requireUuidParam(req: Request, res: Response, next: NextFunction): void {
+vmsRouter.param('uuid', (req, res, next, raw) => {
   try {
-    validateVmUuid(req.params.uuid);
+    req.params.uuid = validateVmUuid(raw);
     next();
   } catch {
     res.status(400).json({ error: 'Invalid VM UUID' });
   }
-}
-
-// Helper for log entries: pull the VM's friendly name to attach as `subject`,
-// while `subjectUuid` carries the immutable identity. Falls back to the UUID
-// if the lookup fails (deleted, libvirt offline, etc).
-/**
- * A failure in words for the toast: a passthrough refusal as written, a libvirt
- * failure as libvirt's own "error:" line (translated where known), never the
- * whole command line it came from.
- */
-function failureMessage(err: unknown): string {
-  if (err instanceof DeviceError) return err.message;
-  const raw = String((err as { stderr?: string })?.stderr || (err instanceof Error ? err.message : err));
-  return translatePassthroughError(raw) ?? virshMessage(raw).replace(/^(?:Error|Command failed):\s*/, '');
-}
-
-async function logSubject(uuid: string): Promise<{ subject: string; subjectUuid: string }> {
-  let subject = uuid;
-  try {
-    const meta = await vmMetaService.getVmMeta(uuid);
-    if (meta?.name) subject = meta.name;
-    else subject = (await vmService.findVm(uuid))?.name ?? uuid;
-  } catch { /* fall back to UUID */ }
-  return { subject, subjectUuid: uuid };
-}
-
-// Fail-closed existence probe for the orphan-storage routes: libvirtd being
-// unreachable must never read as "the VM is gone", or an outage would
-// green-light wiping the disks of every running VM.
-async function isVmDefined(uuid: string): Promise<boolean> {
-  return (await vmService.findVm(validateVmUuid(uuid))) !== null;
-}
-
-vmsRouter.get('/', async (_req, res) => {
-  try {
-    const vms = await vmService.listVmsRaw();
-    res.json({ vms });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
 });
 
-vmsRouter.get('/disks', async (_req, res) => {
-  try {
-    // Map UUID -> friendly name and live status. Live VMs are the source of
-    // truth for "still defined" and "running"; vmMeta gives us the display
-    // label even when libvirt has already forgotten the VM (e.g. operator did
-    // `virsh undefine` directly).
-    const definedUuids = new Set<string>();
-    const statusByUuid = new Map<string, string>();
-    // Fail closed: with libvirt unreachable we cannot tell an orphaned disk
-    // from a running VM's, and marking every disk orphaned would put a delete
-    // button next to live storage exactly when the operator is least able to
-    // check.
+/** A question about a VM: whatever comes back is the answer. */
+function tells(look: (uuid: string, req: Request) => object | Promise<object>): RequestHandler {
+  return async (req, res) => {
     try {
-      const vms = await vmService.listVmsRaw();
-      for (const v of vms) {
-        definedUuids.add(v.id);
-        statusByUuid.set(v.id, v.status);
-      }
+      res.json(await look(req.params.uuid, req));
     } catch (err: unknown) {
-      return res.status(503).json({ error: `libvirt is unavailable - cannot determine which disks are orphaned (${String(err)})` });
+      sendFailure(res, err);
     }
+  };
+}
 
-    const locations = await storageDirService.listAllDiskLocations();
-    const dirsById = new Map<string, Awaited<ReturnType<typeof storageDirService.getDir>>>();
-    for (const loc of locations) {
-      if (!dirsById.has(loc.storageDirId)) {
-        dirsById.set(loc.storageDirId, await storageDirService.getDir(loc.storageDirId));
-      }
+interface Done {
+  /** For the activity log, under the commands that ran. */
+  output?: string;
+  /** For whoever asked, beside `ok: true`. */
+  answer?: object;
+  status?: number;
+  /** It was done, but not all of it: the log shows it as a failure. */
+  incomplete?: boolean;
+}
+
+/** The body of a request, or an empty one: a client may send none at all. */
+const fields = (req: Request): Record<string, unknown> => (typeof req.body === 'object' && req.body !== null ? req.body as Record<string, unknown> : {});
+
+/** What a VM is called, for the log: its UUID if nothing knows any better. */
+async function nameOf(uuid: string): Promise<string> {
+  const meta = await vmMetaService.getVmMeta(uuid).catch(() => null);
+  return meta?.name || (await findVm(uuid).catch(() => null))?.name || uuid;
+}
+
+/** Something done to a VM. `type` is what the activity log files it under. */
+function does(type: string | ((req: Request) => string), work: (uuid: string, req: Request, trace: TraceEntry[]) => Promise<Done | void>): RequestHandler {
+  return async (req, res) => {
+    const start = Date.now();
+    const { uuid } = req.params;
+    const trace: TraceEntry[] = [];
+    // Ahead of the work: a VM that has just been deleted has no name to look up.
+    const subject = await nameOf(uuid);
+    const log = (status: 'success' | 'error', output: string) => void logService.appendLog({
+      type: typeof type === 'string' ? type : type(req),
+      subject,
+      subjectUuid: uuid,
+      status,
+      output: [formatTrace(trace), output].filter(Boolean).join('\n\n'),
+      durationMs: Date.now() - start,
+    });
+    try {
+      const { output = '', answer, status = 200, incomplete } = await work(uuid, req, trace) ?? {};
+      log(incomplete ? 'error' : 'success', output);
+      res.status(status).json({ ok: true, ...answer });
+    } catch (err: unknown) {
+      // A request that makes no sense was never an attempt at anything.
+      if (failureOf(err).status !== 400) log('error', failureForLog(err));
+      sendFailure(res, err);
     }
+  };
+}
 
-    // A uuid missing from the roster isn't proof the VM is gone. Ask libvirt
-    // directly about each apparent orphan before flagging it.
-    for (const vmUuid of new Set(locations.map((l) => l.vmUuid))) {
-      if (definedUuids.has(vmUuid)) continue;
-      try {
-        if (await isVmDefined(vmUuid)) definedUuids.add(vmUuid);
-      } catch (err: unknown) {
-        return res.status(503).json({ error: `libvirt is unavailable - cannot determine which disks are orphaned (${String(err)})` });
-      }
-    }
+/** For what changes a VM's definition: something long may be about to replace or delete it. */
+function assertNotHeld(uuid: string): void {
+  if (heldBecause(uuid, 'definition')) throw mustWait(uuid);
+}
 
-    // Cache friendly-name lookups across iterations of the same VM uuid.
-    const nameByUuid = new Map<string, string>();
-    const resolveDisplayName = async (vmUuid: string): Promise<string> => {
-      const cached = nameByUuid.get(vmUuid);
-      if (cached) return cached;
-      let displayName = vmUuid;
-      try {
-        const txt = await fs.readFile(path.join(storageService.getSystemVmDir(vmUuid), 'name.txt'), 'utf8');
-        const trimmed = txt.trim();
-        if (trimmed) displayName = trimmed;
-      } catch { /* no marker — try meta */ }
-      if (displayName === vmUuid) {
-        try {
-          const meta = await vmMetaService.getVmMeta(vmUuid);
-          if (meta?.name) displayName = meta.name;
-        } catch { /* fall through */ }
-      }
-      nameByUuid.set(vmUuid, displayName);
-      return displayName;
-    };
+// ─── All of them ─────────────────────────────────────────────────────────────
 
-    const disks: Array<{
-      vmUuid: string; vmName: string; filename: string; sizeGb: number;
-      vmExists: boolean; vmStatus: string | null;
-      storageDirId: string; storageDirName: string;
-    }> = [];
+vmsRouter.get('/', tells(async () => ({ vms: await vmService.listVmsRaw() })));
 
-    for (const loc of locations) {
-      const dir = dirsById.get(loc.storageDirId);
-      if (!dir) continue;
-      const filePath = path.join(storageDirService.getVmDisksSubdir(dir), loc.vmUuid, loc.diskFilename);
-      let fileStat;
-      try {
-        fileStat = await fs.stat(filePath);
-      } catch {
-        continue;
-      }
-      const displayName = await resolveDisplayName(loc.vmUuid);
-      disks.push({
-        vmUuid: loc.vmUuid,
-        vmName: displayName,
-        filename: loc.diskFilename,
-        sizeGb: Math.round((fileStat.size / 1_073_741_824) * 100) / 100,
-        vmExists: definedUuids.has(loc.vmUuid),
-        vmStatus: statusByUuid.get(loc.vmUuid) ?? null,
-        storageDirId: dir.id,
-        storageDirName: dir.name,
-      });
-    }
+vmsRouter.get('/disks', tells(async () => ({ disks: await vmDiskFiles.listDiskFiles() })));
 
-    res.json({ disks });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+// The disks a VM left when it was deleted without them, or taken away with virsh.
+vmsRouter.delete('/disks/:uuid', does('vm.disk.orphan.delete', async (uuid, req) => {
+  await vmDiskFiles.deleteLeftDisks(uuid, { forget: req.query.forget === 'true' });
+}));
 
-// Delete an orphaned VM directory (qcow2 disks left behind after a
-// `keep storage` VM delete, or after a manual `virsh undefine`). Refuses if
-// libvirt still knows the VM, so this can never wipe storage out from under a
-// running domain.
-vmsRouter.delete('/disks/:uuid', requireUuidParam, async (req, res) => {
+vmsRouter.post('/', async (req, res) => {
   const start = Date.now();
-  const { uuid } = req.params;
-
-  // Probe outside the try: the recursive delete below must be unreachable
-  // unless libvirt positively confirmed the domain is gone. A swallowed error
-  // here used to mean an unreachable libvirtd read as "not defined".
-  let stillDefined: boolean;
+  const body = fields(req) as unknown as CreateVmRequest;
+  const log = (entry: { status: 'success' | 'error'; subject: string; subjectUuid?: string; output: string }) =>
+    void logService.appendLog({ type: 'vm.create', durationMs: Date.now() - start, ...entry });
   try {
-    stillDefined = await isVmDefined(uuid);
+    const { uuid, name, output } = await createVm(body);
+    log({ status: 'success', subject: name, subjectUuid: uuid, output });
+    res.status(201).json({ uuid, name });
   } catch (err: unknown) {
-    return res.status(503).json({ error: `Cannot reach libvirt to confirm VM "${uuid}" is undefined; refusing to delete its storage (${String(err)})` });
-  }
-  if (stillDefined) {
-    return res.status(409).json({ error: `VM "${uuid}" is still defined; delete the VM first` });
-  }
-
-  try {
-    await storageService.deleteVmDir(uuid);
-    await deleteCloudInitArtifacts(uuid);
-
-    void logService.appendLog({ type: 'vm.disk.orphan.delete', subject: uuid, subjectUuid: uuid, status: 'success', output: '', durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.disk.orphan.delete', subject: uuid, subjectUuid: uuid, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
+    if (failureOf(err).status !== 400) log({ status: 'error', subject: String(body.name ?? 'unknown'), output: failureForLog(err) });
+    sendFailure(res, err);
   }
 });
 
-vmsRouter.get('/:uuid', requireUuidParam, async (req, res) => {
+// ─── One of them ─────────────────────────────────────────────────────────────
+
+vmsRouter.get('/:uuid', async (req, res) => {
   try {
     const [info, nics] = await Promise.all([vmService.getVmInfo(req.params.uuid), vmService.getVmNics(req.params.uuid)]);
     res.json({ vm: { ...info, nics } });
   } catch (err: unknown) {
     // The page says a 404 has been deleted, which libvirt not answering doesn't mean.
-    res.status(vmService.isNoSuchVm(err) ? 404 : 503).json({ error: failureMessage(err) });
+    res.status(isNoSuchVm(err) ? 404 : 503).json({ error: failureOf(err).error });
   }
 });
 
-vmsRouter.get('/:uuid/meta', requireUuidParam, async (req, res) => {
-  try {
-    const meta = await vmMetaService.getVmMeta(req.params.uuid);
-    const ip = await vmService.resolveVmIp(validateVmUuid(req.params.uuid)).catch(() => null);
+vmsRouter.get('/:uuid/meta', tells(async (uuid) => {
+  const meta = await vmMetaService.getVmMeta(uuid);
+  const ip = await vmService.resolveVmIp(uuid).catch(() => null);
+  if (!meta) return { meta: null, ip };
+  // The guest's password is only for whoever asks for it, at /credentials. This is polled, cached and logged.
+  const { password: _withheld, ...rest } = meta;
+  return { meta: rest, ip };
+}));
 
-    // Strip the guest password — it's fetched on demand via /credentials so it
-    // doesn't ride along in the routine meta poll, the React Query cache, or
-    // any incidental request log.
-    const safeMeta = meta ? (() => {
-      const { password: _omit, ...rest } = meta;
-      return rest;
-    })() : null;
-    res.json({ meta: safeMeta, ip });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
+vmsRouter.get('/:uuid/credentials', tells(async (uuid) => {
+  const meta = await vmMetaService.getVmMeta(uuid);
+  if (!meta) throw notFound('Nothing is on record about how to log in to this VM.');
+  return { username: meta.username, password: meta.password };
+}));
+
+vmsRouter.get('/:uuid/ifaddrs', tells(async (uuid) => ({ ips: await vmService.getVmInterfaceIps(uuid) })));
+vmsRouter.get('/:uuid/reservations', tells(async (uuid) => ({ reservations: await portForwardService.getReservationsForVm(uuid) })));
+vmsRouter.get('/:uuid/port-forwards', tells(async (uuid) => ({ forwards: await portForwardService.getPortForwardsForVm(uuid) })));
+
+vmsRouter.get('/:uuid/stats', async (req, res) => {
+  const stats = await vmService.getVmStats(req.params.uuid).catch(() => null);
+  if (!stats) return res.status(503).json({ error: 'VM is not running or stats unavailable' });
+  return res.json(stats);
 });
 
-vmsRouter.get('/:uuid/credentials', requireUuidParam, async (req, res) => {
-  try {
-    const meta = await vmMetaService.getVmMeta(req.params.uuid);
-    if (!meta) {
-      res.status(404).json({ error: 'VM metadata not found' });
-      return;
-    }
-    res.json({ username: meta.username, password: meta.password });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+vmsRouter.get('/:uuid/metrics', tells((uuid, req) => {
+  const asked = String(req.query.range ?? '');
+  const range = (['1h', '24h', '7d', '30d'].includes(asked) ? asked : '1h') as vmMetricsService.MetricsRange;
+  return { range, history: vmMetricsService.getVmMetricsHistory(uuid, range) };
+}));
+
+vmsRouter.post('/:uuid/clone', does('vm.clone', async (uuid, req) => {
+  const { name, storageDirId, regenerateCloudInit, password, start } = fields(req);
+  if (typeof name !== 'string' || !name.trim()) throw badRequest('name is required.');
+  if (storageDirId !== undefined && typeof storageDirId !== 'string') throw badRequest('storageDirId must be a string.');
+  if (password !== undefined && typeof password !== 'string') throw badRequest('password must be a string.');
+  const clone = await vmDeriveService.cloneVm({
+    sourceUuid: uuid,
+    newName: validateVmName(name.trim()),
+    storageDirId,
+    regenerateCloudInit: regenerateCloudInit !== false,
+    password,
+  });
+  if (start === true) {
+    await vmService.startVm(clone.uuid).catch((err: unknown) => clone.warnings.push(`The clone was created but did not start: ${failureOf(err).error}`));
   }
-});
-
-vmsRouter.get('/:uuid/ifaddrs', requireUuidParam, async (req, res) => {
-  try {
-    const ips = await vmService.getVmInterfaceIps(req.params.uuid);
-    res.json({ ips });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.get('/:uuid/reservations', requireUuidParam, async (req, res) => {
-  try {
-    const reservations = await portForwardService.getReservationsForVm(req.params.uuid);
-    res.json({ reservations });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.get('/:uuid/port-forwards', requireUuidParam, async (req, res) => {
-  try {
-    const forwards = await portForwardService.getPortForwardsForVm(req.params.uuid);
-    res.json({ forwards });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-interface NetworkRequest {
-  networkId: string;
-  staticIp?: string;
-  isPrimary: boolean;
-}
-
-vmsRouter.post('/', async (req, res) => {
-  const start = Date.now();
-  // Addresses taken from a pool under this ID are given back if the VM never appears.
-  let allocatedFor: string | undefined;
-  let releaseNetworks: (() => void) | undefined;
-  try {
-    const {
-      name, cpus, memoryMb, diskGb,
-      templateFilename, isoFilename, storageDirId,
-      networks, cloudInit, cpuMode, nicModel, firmware, secureBoot, vtpm,
-    } = req.body as {
-      name: string;
-      cpus: number;
-      memoryMb: number;
-      diskGb: number;
-      templateFilename?: string;
-      isoFilename?: string;
-      storageDirId?: string;
-      networks?: NetworkRequest[];
-      cloudInit?: { hostname: string; username: string; password: string; sshKeys?: string[] };
-      cpuMode?: CpuMode;
-      nicModel?: string;
-      firmware?: FirmwareMode;
-      secureBoot?: boolean;
-      vtpm?: boolean;
-    };
-
-    const isIsoInstall = !!isoFilename && !templateFilename;
-
-    if (!name || !cpus || !memoryMb || !diskGb) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-    // Everything below is validated before the uniqueness probe (whose catch
-    // would otherwise read a rejected name as "the name is free") and long
-    // before qemu-img runs — a NaN diskGb or a junk nicModel used to surface
-    // only at `virsh define`, by which point the qcow2 had been created and
-    // was left orphaned on disk.
-    try {
-      validateVmName(name);
-    } catch {
-      return res.status(400).json({ error: 'VM name must start with a letter or number, be at most 63 characters, and contain only letters, numbers, dots, hyphens and underscores' });
-    }
-    let safeCpus: number;
-    let safeMemoryMb: number;
-    let safeDiskGb: number;
-    let safeNicModel: string;
-    try {
-      safeCpus = validatePositiveInt(cpus, 512);
-    } catch {
-      return res.status(400).json({ error: 'cpus must be a whole number between 1 and 512' });
-    }
-    try {
-      safeMemoryMb = validatePositiveInt(memoryMb, 4_194_304);
-    } catch {
-      return res.status(400).json({ error: 'memoryMb must be a whole number between 1 and 4194304' });
-    }
-    try {
-      safeDiskGb = validatePositiveInt(diskGb, 65_536);
-    } catch {
-      return res.status(400).json({ error: 'diskGb must be a whole number between 1 and 65536' });
-    }
-    try {
-      safeNicModel = validateNicModel(nicModel ?? 'virtio');
-    } catch {
-      return res.status(400).json({ error: 'nicModel must be a libvirt model name (lowercase letters, numbers and hyphens)' });
-    }
-    if (!templateFilename && !isoFilename) {
-      return res.status(400).json({ error: 'Either templateFilename or isoFilename is required' });
-    }
-    if (!isIsoInstall && !cloudInit) {
-      return res.status(400).json({ error: 'cloudInit is required for template-based VMs' });
-    }
-
-    // Libvirt enforces uniqueness on the user-typed name. Catch the conflict
-    // here rather than waiting for `virsh define` to fail mid-way.
-    if (await vmService.findVm(name)) {
-      return res.status(409).json({ error: `A VM named "${name}" already exists` });
-    }
-
-    if (templateFilename) {
-      try {
-        await storageService.resolveTemplatePath(templateFilename);
-      } catch {
-        return res.status(400).json({ error: `Template "${templateFilename}" not found` });
-      }
-    }
-    if (isoFilename) {
-      try {
-        await storageService.resolveIsoPath(isoFilename);
-      } catch {
-        return res.status(400).json({ error: `ISO "${isoFilename}" not found` });
-      }
-    }
-
-    const networkList = networks ?? [];
-    if (networkList.length === 0) {
-      return res.status(400).json({ error: 'At least one network is required' });
-    }
-    if (networkList.length > 8) {
-      return res.status(400).json({ error: 'Maximum 8 NICs per VM' });
-    }
-    const primaryCount = networkList.filter((n) => n.isPrimary).length;
-    if (primaryCount !== 1) {
-      return res.status(400).json({ error: 'Exactly one network must be marked as primary' });
-    }
-
-    // Generate the VM's storage identity up front so every downstream
-    // artefact (disk dir, NVRAM, cloud-init seed, domain XML) is keyed on it
-    // before any qemu-img call writes a single byte. Recreating a VM with the
-    // same friendly name now never collides with leftover storage from a
-    // previous incarnation — each VM gets its own UUID directory.
-    const uuid = randomUUID();
-
-    const nicDefinitions: NicDefinition[] = [];
-    const nicCloudInit: NicCloudInit[] = [];
-    const metaNetworks: vmMetaService.VmNetworkAlloc[] = [];
-
-    // Until libvirt has heard of it, nothing else keeps its networks here.
-    releaseNetworks = await networkService.holdNetworks(networkList.map((n) => n.networkId), name);
-
-    // Everything the loop below can refuse, refused before any address is taken.
-    for (const req of networkList) {
-      const network = await networkService.getNetwork(req.networkId);
-      if (!network) {
-        return res.status(400).json({ error: `Network ${req.networkId} not found` });
-      }
-      if (networkService.usesStaticIps(network) && !req.staticIp) {
-        return res.status(400).json({ error: `staticIp required for static network "${network.name}"` });
-      }
-    }
-
-    allocatedFor = uuid;
-    for (const req of networkList) {
-      const network = (await networkService.getNetwork(req.networkId))!;
-
-      const mac = generateMac();
-
-      if (networkService.usesStaticIps(network)) {
-        await networkService.allocateSpecificIp(req.networkId, uuid, mac, req.staticIp!);
-        nicCloudInit.push(nicCloudInitFor(network, mac, req.isPrimary, req.staticIp));
-        metaNetworks.push({ networkId: req.networkId, mac, ip: req.staticIp, isPrimary: req.isPrimary });
-      } else {
-        nicCloudInit.push(nicCloudInitFor(network, mac, req.isPrimary));
-        metaNetworks.push({ networkId: req.networkId, mac, isPrimary: req.isPrimary });
-      }
-
-      nicDefinitions.push({ bridge: network.bridge, mac, model: safeNicModel, mtu: network.mtu });
-    }
-
-    await storageService.ensureDirs();
-    // NVRAM and name.txt live on the system root; ensure that per-VM folder
-    // exists before qemu-img writes into it.
-    await storageService.ensureSystemVmDir(uuid);
-
-    // Collect command traces across all creation steps
-    const trace: TraceEntry[] = [];
-
-    let diskPath: string;
-    let domainXml: string;
-
-    const nvramPath = path.join(storageService.getSystemVmDir(uuid), `${uuid}-nvram.fd`);
-    const firmwareOpts = { firmware, secureBoot, nvramPath, vtpm };
-
-    if (isIsoInstall) {
-      diskPath = await storageService.createBlankPrimaryDisk(uuid, safeDiskGb, storageDirId, trace);
-      const installIsoPath = await storageService.resolveIsoPath(isoFilename!);
-      domainXml = buildDomainXml({ uuid, name, cpus: safeCpus, memoryMb: safeMemoryMb, diskPath, installIsoPath, nics: nicDefinitions, cpuMode, ...firmwareOpts });
-    } else {
-      diskPath = await storageService.createVmDisk(uuid, templateFilename!, safeDiskGb, storageDirId, trace);
-      const hostPubKey = await getHostSshPublicKey();
-      const sshKeys = [...(cloudInit!.sshKeys ?? [])];
-      if (hostPubKey && !sshKeys.includes(hostPubKey)) sshKeys.push(hostPubKey);
-      const cloudInitIsoPath = await buildCloudInitIso(uuid, { ...cloudInit!, sshKeys, nics: nicCloudInit }, trace);
-      domainXml = buildDomainXml({ uuid, name, cpus: safeCpus, memoryMb: safeMemoryMb, diskPath, cloudInitIsoPath, nics: nicDefinitions, cpuMode, ...firmwareOpts });
-    }
-
-    // name.txt makes UUID-named directories operator-readable: someone sshing
-    // into the host and `ls`-ing $vmsDir gets a quick map back to friendly
-    // names without going through libvirt or the dashboard.
-    await storageService.writeVmNameMarker(uuid, name);
-
-    const xmlPath = path.join(config.cloudInitDir, `${uuid}-domain.xml`);
-    await fs.writeFile(xmlPath, domainXml, 'utf8');
-    await vmService.defineVm(xmlPath, trace);
-
-    await vmMetaService.saveVmMeta({
-      uuid,
-      name,
-      username: cloudInit?.username ?? '',
-      password: cloudInit?.password ?? '',
-      networks: metaNetworks,
-      createdAt: new Date().toISOString(),
-      ...(templateFilename ? { sourceTemplateFilename: templateFilename } : {}),
-    });
-
-    void logService.appendLog({
-      type: 'vm.create',
-      subject: name,
-      subjectUuid: uuid,
-      status: 'success',
-      output: formatTrace(trace),
-      durationMs: Date.now() - start,
-    });
-
-    allocatedFor = undefined;
-    res.status(201).json({ uuid, name });
-  } catch (err: unknown) {
-    if (allocatedFor) await networkService.deallocateVmIps(allocatedFor).catch(() => {});
-    void logService.appendLog({
-      type: 'vm.create',
-      subject: (req.body as { name?: string }).name ?? 'unknown',
-      status: 'error',
-      output: String(err),
-      durationMs: Date.now() - start,
-    });
-    if (err instanceof networkService.NetworkError) return res.status(err.status).json({ error: err.message });
-    res.status(500).json({ error: String(err) });
-  } finally {
-    releaseNetworks?.();
-  }
-});
-
-// Clone a VM into a brand-new machine.
-//
-// The copy is taken through the same consistency machinery as a backup, so a
-// running source VM does not have to be shut down first — and never has its
-// filesystems frozen for the duration of the copy.
-vmsRouter.post('/:uuid/clone', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const { name, storageDirId, regenerateCloudInit, password, start: startAfter } = req.body as {
-    name?: unknown;
-    storageDirId?: unknown;
-    regenerateCloudInit?: unknown;
-    password?: unknown;
-    start?: unknown;
+  const { uuid: newUuid, name: newName, consistency, warnings } = clone;
+  return {
+    status: 201,
+    output: [`Cloned to "${newName}" (${newUuid}, ${consistency})`, ...warnings, clone.output].filter(Boolean).join('\n'),
+    answer: { uuid: newUuid, name: newName, consistency, warnings },
   };
+}));
 
-  if (typeof name !== 'string' || !name.trim()) {
-    return res.status(400).json({ error: 'name is required' });
-  }
-  try {
-    validateVmName(name.trim());
-  } catch {
-    return res.status(400).json({ error: 'VM name must start with a letter or number, be at most 63 characters, and contain only letters, numbers, dots, hyphens and underscores' });
-  }
-  if (storageDirId !== undefined && typeof storageDirId !== 'string') {
-    return res.status(400).json({ error: 'storageDirId must be a string' });
-  }
-  if (password !== undefined && typeof password !== 'string') {
-    return res.status(400).json({ error: 'password must be a string' });
-  }
+// Everything a VM has is filed under its UUID, so a new name changes three places: libvirt's, the
+// record with its login, and the marker in its folder.
+vmsRouter.put('/:uuid/rename', does('vm.rename', async (uuid, req) => {
+  const newName = validateVmName(fields(req).newName);
+  assertNotHeld(uuid);
+  const vm = await needVm(uuid);
+  if (vm.status !== 'stopped') throw conflict('Shut the VM down first: a running VM can\'t be renamed.');
+  if (vm.memorySaved) throw conflict('This VM was stopped with its memory saved ("Save" in virt-manager, or virsh managedsave), and libvirt can\'t rename it until it has gone on from there. Start it and shut it down first.');
+  if (newName === vm.name) throw conflict('That is its name already.');
+  if (await findVm(newName)) throw conflict(`A VM named "${newName}" already exists.`);
+  // One step, on libvirt's side. Undefining and defining it again lost every record of its
+  // snapshots, as --snapshots-metadata deletes them and nothing can undefine a VM without it, and
+  // for a moment left no VM at all.
+  await virsh(['domrename', uuid, newName]);
+  await vmMetaService.setVmMetaName(uuid, newName);
+  await storageService.writeVmNameMarker(uuid, newName);
+  return { output: `Renamed from ${vm.name} to ${newName}`, answer: { newName } };
+}));
 
-  const log = await logSubject(uuid);
-  try {
-    const result = await vmDeriveService.cloneVm({
-      sourceUuid: uuid,
-      newName: name.trim(),
-      storageDirId: storageDirId as string | undefined,
-      regenerateCloudInit: regenerateCloudInit !== false,
-      password: password as string | undefined,
-    });
-
-    if (startAfter === true) {
-      try {
-        await vmService.startVm(result.uuid);
-      } catch (err: unknown) {
-        result.warnings.push(`The clone was created but would not start: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-
-    void logService.appendLog({
-      type: 'vm.clone',
-      ...log,
-      status: 'success',
-      output: [`Cloned to "${result.name}" (${result.uuid}, ${result.consistency})`, ...result.warnings, result.output]
-        .filter(Boolean)
-        .join('\n'),
-      durationMs: Date.now() - start,
-    });
-    res.status(201).json({
-      uuid: result.uuid,
-      name: result.name,
-      consistency: result.consistency,
-      warnings: result.warnings,
-    });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.clone', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    // A clone refused for a reason the operator can fix — the name is taken, a
-    // clone is already running, the network is full — is a 4xx, not a fault.
-    const message = String(err instanceof Error ? err.message : err);
-    const status = /already exists|already running|no free IP/.test(message) ? 409
-      : /no disks to clone|both named/.test(message) ? 422
-      : /not flagged for|not found/.test(message) ? 400
-      : 500;
-    res.status(status).json({ error: message });
-  }
-});
-
-// Rename VM. Storage paths, firewall chains, metrics rows, port-forwards,
-// and IP allocations are all keyed on UUID — none of them need rewriting.
-// Rename touches just the libvirt domain `<name>` element, the vmMeta record,
-// and the on-disk name.txt marker.
-vmsRouter.put('/:uuid/rename', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const { newName } = req.body as { newName?: string };
-
-  if (!newName || typeof newName !== 'string') return res.status(400).json({ error: 'newName is required' });
-  try {
-    validateVmName(newName);
-  } catch {
-    return res.status(400).json({ error: 'VM name must start with a letter or number, be at most 63 characters, and contain only letters, numbers, dots, hyphens and underscores' });
+// `deleteStorage=false` keeps its disks. `forget=true` deletes a VM whose storage can't be reached,
+// and with it the record of what is there: for a volume that is never coming back.
+vmsRouter.delete('/:uuid', does('vm.delete', (uuid, req) => whileHolding(uuid, 'it is being deleted', HOLD_EVERYTHING, async () => {
+  const deleteStorage = req.query.deleteStorage !== 'false';
+  const forget = req.query.forget === 'true';
+  await needVm(uuid);
+  if (deleteStorage) {
+    if (!forget) await storageService.assertVmDisksReachable(uuid);
+    await vmDiskFiles.assertDisksFree(uuid, (await readVmDisks(uuid, 'saved')).filter(isImage).map((disk) => disk.source));
   }
 
-  try {
-    const vm = await vmService.findVm(uuid);
-    if (!vm) return res.status(404).json({ error: 'VM not found' });
-    if (vm.status !== 'stopped') return res.status(400).json({ error: 'VM must be stopped before renaming' });
-    if (newName === vm.name) return res.status(400).json({ error: 'New name is the same as the current name' });
-
-    // Check new name is not already taken (libvirt enforces name uniqueness)
-    if (await vmService.findVm(newName)) {
-      return res.status(409).json({ error: `A VM named "${newName}" already exists` });
-    }
-
-    // One step, on libvirt's side. Undefining and defining it again lost every record of its
-    // snapshots, as --snapshots-metadata deletes them and nothing can undefine a VM without it, and
-    // for a moment left no VM at all.
-    await virsh(['domrename', validateVmName(vm.name), validateVmName(newName)]);
-
-    await vmMetaService.setVmMetaName(uuid, newName);
-    await storageService.writeVmNameMarker(uuid, newName);
-
-    void logService.appendLog({ type: 'vm.rename', subject: vm.name, subjectUuid: uuid, status: 'success', output: `Renamed to ${newName}`, durationMs: Date.now() - start });
-    res.json({ ok: true, newName });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.rename', subject: uuid, subjectUuid: uuid, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
+  const output = await vmService.deleteVm(uuid, deleteStorage);
+  // It is gone from here on. What was kept for it goes too, each on its own: one that fails must
+  // not leave the rest, such as firewall rules on an address the next VM is given.
+  const problems: string[] = [];
+  if (deleteStorage) {
+    const left = await storageService.deleteVmDir(uuid, { forget }).then((result) => result.left, (err: unknown) => [failureOf(err).error]);
+    if (left.length > 0) problems.push(`Some of its files could not be deleted. ${left.join(' ')}`);
   }
-});
-
-vmsRouter.delete('/:uuid', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    // Default `deleteStorage=true`: a VM the user just deleted shouldn't leave
-    // multi-GB qcow2 disks lying around. Pass `?deleteStorage=false` to keep them.
-    const deleteStorage = req.query.deleteStorage !== 'false';
-
-    // Capture the VM's primary IP BEFORE undefine so we can target the
-    // FORWARD jump rules precisely. Falls back to the meta record's static
-    // allocation if the live ARP entry has expired.
-    let primaryIp: string | null = null;
+  const cleanUp: Array<readonly [string, () => unknown]> = [
+    ['Its cloud-init files', () => deleteCloudInitArtifacts(uuid)],
+    ['Its port forwards', () => portForwardService.deletePortForwardsForVm(uuid)],
+    ['Its firewall rules', async () => {
+      await firewallService.removeVmFirewall(uuid);
+      await firewallService.deleteFirewallConfig(uuid);
+    }],
+    ['Its IP addresses', () => networkService.deallocateVmIps(uuid)],
+    ['Its record', () => vmMetaService.deleteVmMeta(uuid)],
+    ['Its history', () => vmMetricsService.deleteVmMetrics(uuid)],
+    ['Its backup schedule', () => backupService.deleteSchedule(uuid)],
+  ];
+  for (const [what, remove] of cleanUp) {
     try {
-      const meta = await vmMetaService.getVmMeta(uuid);
-      const primary = meta?.networks?.find((n) => n.isPrimary);
-      primaryIp = primary?.ip ?? null;
-      if (!primaryIp) {
-        const stdout = await virsh(['domifaddr', validateVmUuid(uuid), '--source', 'arp']);
-        const match = stdout.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\/\d+/);
-        if (match) primaryIp = match[1];
-      }
-    } catch { /* VM may already be unreachable */ }
-
-    const output = await vmService.deleteVm(uuid, deleteStorage);
-    if (deleteStorage) {
-      await storageService.deleteVmDir(uuid);
+      await remove();
+    } catch (err) {
+      problems.push(`${what} could not be removed: ${failureOf(err).error}`);
     }
-    // Cloud-init artefacts (seed.iso, domain.xml, per-VM cloud-init dir) are
-    // always cleaned — they're VirtPilot-internal scaffolding, never user data.
-    await deleteCloudInitArtifacts(uuid);
-    await networkService.deallocateVmIps(uuid);
-    await portForwardService.deletePortForwardsForVm(uuid);
-    await vmMetaService.deleteVmMeta(uuid);
-    // Drop iptables chains and (if we have the IP) the FORWARD jump rules.
-    // Without this, leftover rules would still match if the same IP later
-    // gets allocated to a different VM.
-    await firewallService.removeVmFirewall(uuid, primaryIp);
-    await firewallService.deleteFirewallConfig(uuid);
-    vmMetricsService.deleteVmMetrics(uuid);
-    void logService.appendLog({ type: 'vm.delete', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.delete', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
   }
+  return {
+    output: [output, ...problems].filter(Boolean).join('\n\n'),
+    incomplete: problems.length > 0,
+    answer: problems.length > 0 ? { warning: `The VM is deleted. ${problems.join(' ')}` } : {},
+  };
+})));
+
+// ─── Power ───────────────────────────────────────────────────────────────────
+
+/** In the body, or in the address as older clients send it. */
+const isForced = (req: Request): boolean => [req.query.force, fields(req).force].some((v) => v === true || v === 'true');
+
+vmsRouter.post('/:uuid/start', does('vm.start', async (uuid) => {
+  const output = await vmService.startVm(uuid);
+  firewallSync.syncFirewall(uuid);
+  return { output };
+}));
+
+vmsRouter.post('/:uuid/boot-once', does('vm.boot-once', async (uuid, req) => {
+  const { device } = fields(req);
+  if (device !== 'cdrom' && device !== 'hd') throw badRequest('device must be cdrom or hd.');
+  const output = await vmService.startVmBootOnce(uuid, device);
+  firewallSync.syncFirewall(uuid);
+  return { output };
+}));
+
+vmsRouter.post('/:uuid/stop', does((req) => (isForced(req) ? 'vm.stop.force' : 'vm.stop'), async (uuid, req) => ({
+  output: await vmService.stopVm(uuid, isForced(req)),
+})));
+
+vmsRouter.post('/:uuid/reboot', does((req) => (isForced(req) ? 'vm.reboot.force' : 'vm.reboot'), async (uuid, req) => ({
+  output: isForced(req) ? await vmService.hardRebootVm(uuid) : await vmService.rebootVm(uuid),
+})));
+
+vmsRouter.put('/:uuid/autostart', does('vm.autostart.set', async (uuid, req) => {
+  const { enabled } = fields(req);
+  if (typeof enabled !== 'boolean') throw badRequest('enabled must be true or false.');
+  return { output: await vmService.setAutostart(uuid, enabled) };
+}));
+
+vmsRouter.put('/:uuid/resources', does('vm.resources.update', async (uuid, req) => {
+  const { cpus, memoryMb } = fields(req);
+  assertNotHeld(uuid);
+  if ((await needVm(uuid)).status !== 'stopped') throw conflict('Shut the VM down first: its CPUs and memory can\'t be changed while it runs.');
+  return { output: await vmService.updateVmResources(uuid, cpus, memoryMb) };
+}));
+
+// ─── Disks ───────────────────────────────────────────────────────────────────
+
+vmsRouter.post('/:uuid/disks', does('vm.disk.attach', async (uuid, req) => {
+  const { target, storageDirId } = fields(req);
+  if (target !== undefined && typeof target !== 'string') throw badRequest('target must be a name such as vdb.');
+  if (storageDirId !== undefined && typeof storageDirId !== 'string') throw badRequest('storageDirId must be a string.');
+  // Never a size of our own choosing: a cleared field arrives as null, and a disk nobody asked
+  // for would only hide that.
+  const sizeGb = validatePositiveInt(fields(req).sizeGb, 65_536, 'disk size in GB');
+  const added = await vmDisks.addDisk(uuid, { sizeGb, target, storageDirId, takenNames: await backupService.diskNamesInBackups(uuid) });
+  return { output: added.output, answer: { diskPath: added.diskPath, target: added.target } };
+}));
+
+vmsRouter.delete('/:uuid/disks/:target', does('vm.disk.detach', async (uuid, req) => {
+  const { output, pending, file } = await vmDisks.detachDisk(uuid, req.params.target);
+  return { output, answer: { pending, file } };
+}));
+
+vmsRouter.post('/:uuid/disks/:target/resize', does('vm.disk.resize', async (uuid, req) => ({
+  output: await vmDisks.resizeDisk(uuid, req.params.target, fields(req).addGb),
+})));
+
+// A disk as the file it is, attached or not.
+
+vmsRouter.post('/:uuid/disk-files/:filename/move', does('vm.disk.move', async (uuid, req, trace) => {
+  const { filename, from, to } = await vmDiskFiles.moveDiskFile(uuid, req.params.filename, fields(req).storageDirId, trace);
+  return {
+    output: `${filename}: ${from.name} to ${to.name}`,
+    answer: { filename, from: { id: from.id, name: from.name }, to: { id: to.id, name: to.name } },
+  };
+}));
+
+vmsRouter.post('/:uuid/disk-files/:filename/attach', does('vm.disk.attach', async (uuid, req) => {
+  const { output, target } = await vmDisks.attachDiskFile(uuid, req.params.filename);
+  return { output, answer: { target } };
+}));
+
+vmsRouter.delete('/:uuid/disk-files/:filename', does('vm.disk.delete', async (uuid, req) => {
+  await vmDisks.deleteDiskFile(uuid, req.params.filename, { forget: req.query.forget === 'true' });
+  return { output: `Deleted ${req.params.filename}` };
+}));
+
+// The browser saves the file by going to an address, and an address can't carry the login. So it
+// carries this instead: good for one download, and only for a minute. Answered when the disk is
+// ready to send, which can take as long as a copy of it.
+vmsRouter.post('/:uuid/disk-files/:filename/download-ticket', tells(async (uuid, req) => {
+  const id = await vmDiskFiles.prepareDiskDownload(uuid, req.params.filename);
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const token = jwt.sign({ scope: 'disk-download', id, vmUuid: uuid, exp }, config.jwtSecret);
+  return { url: `/api/downloads/disk?t=${encodeURIComponent(token)}`, expiresAt: new Date(exp * 1000).toISOString() };
+}));
+
+// ─── CD drives and what it boots from ────────────────────────────────────────
+
+vmsRouter.post('/:uuid/cdrom', does('vm.cdrom.attach', async (uuid, req) => {
+  const { isoFilename, storageDirId, target = 'sdb' } = fields(req);
+  if (typeof isoFilename !== 'string' || !isoFilename) throw badRequest('isoFilename is required.');
+  assertNotHeld(uuid);
+  const iso = await storageService.resolveIsoPath(isoFilename, typeof storageDirId === 'string' ? storageDirId : undefined);
+  return { output: await vmDisks.insertDisc(uuid, iso, target as string) };
+}));
+
+vmsRouter.delete('/:uuid/cdrom/:target', does('vm.cdrom.detach', async (uuid, req) => {
+  assertNotHeld(uuid);
+  return { output: await vmDisks.ejectDisc(uuid, req.params.target) };
+}));
+
+vmsRouter.get('/:uuid/boot-order', tells(async (uuid) => ({ bootOrder: await vmDisks.getBootOrder(uuid) })));
+
+vmsRouter.put('/:uuid/boot-order', does('vm.boot-order.set', async (uuid, req) => {
+  assertNotHeld(uuid);
+  return { output: await vmDisks.setBootOrder(uuid, fields(req).bootOrder) };
+}));
+
+// ─── NICs ────────────────────────────────────────────────────────────────────
+
+const limitsIn = (body: Record<string, unknown>) => ({
+  inboundKbps: validateRate(body.inboundKbps, 'inbound limit'),
+  outboundKbps: validateRate(body.outboundKbps, 'outbound limit'),
 });
 
-vmsRouter.post('/:uuid/start', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
+vmsRouter.post('/:uuid/nics', does('vm.nic.attach', async (uuid, req) => {
+  const body = fields(req);
+  const { networkId } = body;
+  if (typeof networkId !== 'string' || !networkId) throw badRequest('networkId is required.');
+  const model = validateNicModel(body.model ?? 'virtio');
+  const limits = limitsIn(body);
+  assertNotHeld(uuid);
+  const vm = await needVm(uuid);
+
+  const release = await networkService.holdNetworks([networkId], vm.name);
   try {
-    const output = await vmService.startVm(uuid);
-    firewallSync.syncFirewall(uuid);
-    void logService.appendLog({ type: 'vm.start', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.start', ...log, status: 'error', output: err instanceof DeviceError ? err.message : String(err), durationMs: Date.now() - start });
-    // A passthrough problem found before the start (or translated after it) is said in words.
-    sendDeviceError(res, err);
-  }
-});
-
-// Accept `force` from either the query string (legacy) or the JSON body so
-// callers don't have to know the difference. Treat the boolean `true` and
-// the string `"true"` as equivalent.
-function readForceFlag(req: { query: { force?: unknown }; body?: { force?: unknown } }): boolean {
-  const q = req.query.force;
-  const b = req.body?.force;
-  return q === 'true' || q === true || b === true || b === 'true';
-}
-
-vmsRouter.post('/:uuid/stop', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const force = readForceFlag(req);
-  const log = await logSubject(uuid);
-  try {
-    const output = await vmService.stopVm(uuid, force);
-    void logService.appendLog({ type: force ? 'vm.stop.force' : 'vm.stop', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: force ? 'vm.stop.force' : 'vm.stop', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.post('/:uuid/reboot', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const force = readForceFlag(req);
-  const log = await logSubject(uuid);
-  try {
-    const output = force ? await vmService.hardRebootVm(uuid) : await vmService.rebootVm(uuid);
-    void logService.appendLog({ type: force ? 'vm.reboot.force' : 'vm.reboot', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: force ? 'vm.reboot.force' : 'vm.reboot', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Disks
-vmsRouter.post('/:uuid/disks', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { sizeGb, target, storageDirId } = req.body as { sizeGb?: number; target?: string; storageDirId?: string };
-    // No default: a cleared Size field sends null, and silently provisioning
-    // 20 GB behind a success toast hides the client bug from the operator.
-    let safeSizeGb: number;
-    try {
-      safeSizeGb = validatePositiveInt(sizeGb, 65_536);
-    } catch {
-      return res.status(400).json({ error: 'sizeGb must be a whole number between 1 and 65536' });
-    }
-    const vm = await vmService.getVmInfo(uuid);
-    const existingExtras = vm.disks.filter((d) => d.target.startsWith('vd') && d.target !== 'vda').length;
-    const storageTrace: TraceEntry[] = [];
-    const diskPath = await storageService.createBlankDisk(uuid, existingExtras + 1, safeSizeGb, storageDirId, storageTrace);
-    const assignedTarget = target ?? `vd${String.fromCharCode(98 + existingExtras)}`;
-    const virshOutput = await vmService.attachDisk(uuid, diskPath, assignedTarget);
-    const output = [formatTrace(storageTrace), virshOutput].filter(Boolean).join('\n\n');
-    void logService.appendLog({ type: 'vm.disk.attach', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true, diskPath });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.disk.attach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.delete('/:uuid/disks/:target', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, target } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const output = await vmService.detachDisk(uuid, target);
-    void logService.appendLog({ type: 'vm.disk.detach', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.disk.detach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// CDROMs
-vmsRouter.post('/:uuid/cdrom', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { isoFilename, target } = req.body;
-    const isoPath = await storageService.resolveIsoPath(isoFilename);
-    const output = await vmService.attachCdrom(uuid, isoPath, target ?? 'sdb');
-    void logService.appendLog({ type: 'vm.cdrom.attach', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.cdrom.attach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.delete('/:uuid/cdrom/:target', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, target } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const output = await vmService.detachCdrom(uuid, target);
-    void logService.appendLog({ type: 'vm.cdrom.detach', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.cdrom.detach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Boot Order
-vmsRouter.get('/:uuid/boot-order', requireUuidParam, async (req, res) => {
-  try {
-    const bootOrder = await vmService.getBootOrder(req.params.uuid);
-    res.json({ bootOrder });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.put('/:uuid/boot-order', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { bootOrder } = req.body as { bootOrder: string[] };
-    if (!Array.isArray(bootOrder)) return res.status(400).json({ error: 'bootOrder must be an array' });
-    if (bootOrder.length > 0) {
-      const vm = await vmService.getVmInfo(uuid);
-      const validTargets = new Set(vm.disks.map((d) => d.target));
-      const unknown = bootOrder.filter((t) => !validTargets.has(t));
-      if (unknown.length > 0) {
-        return res.status(400).json({
-          error: `Unknown disk targets in bootOrder: ${unknown.join(', ')}. Valid targets are: ${[...validTargets].join(', ')}`,
-        });
-      }
-    }
-    const output = await vmService.setBootOrder(uuid, bootOrder);
-    void logService.appendLog({ type: 'vm.boot-order.set', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.boot-order.set', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-vmsRouter.post('/:uuid/boot-once', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { device } = req.body as { device: 'cdrom' | 'hd' };
-    if (!device) return res.status(400).json({ error: 'device is required' });
-    const output = await vmService.startVmBootOnce(uuid, device);
-    firewallSync.syncFirewall(uuid);
-    void logService.appendLog({ type: 'vm.boot-once', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.boot-once', ...log, status: 'error', output: err instanceof DeviceError ? err.message : String(err), durationMs: Date.now() - start });
-    // A passthrough problem found before the start (or translated after it) is said in words.
-    sendDeviceError(res, err);
-  }
-});
-
-// NICs
-vmsRouter.post('/:uuid/nics', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  let releaseNetwork: (() => void) | undefined;
-  try {
-    const { networkId, model, staticIp, inboundKbps, outboundKbps } = req.body as {
-      networkId: string;
-      model?: string;
-      staticIp?: string;
-      inboundKbps?: number;
-      outboundKbps?: number;
-    };
-    if (!networkId) return res.status(400).json({ error: 'networkId is required' });
-
-    releaseNetwork = await networkService.holdNetworks([networkId], log.subject);
     const network = await networkService.getNetwork(networkId);
-    if (!network) return res.status(400).json({ error: `Network ${networkId} not found` });
-
+    if (!network) throw badRequest(`Network ${networkId} not found.`);
     const mac = generateMac();
-
-    let allocatedIp: string | undefined;
+    let ip: string | undefined;
     if (networkService.usesStaticIps(network)) {
-      if (!staticIp) return res.status(400).json({ error: `staticIp required for static network "${network.name}"` });
-      await networkService.allocateSpecificIp(networkId, uuid, mac, staticIp);
-      allocatedIp = staticIp;
+      if (typeof body.staticIp !== 'string' || !body.staticIp) throw badRequest(`An IP address is required on "${network.name}": staticIp is missing.`);
+      ip = body.staticIp;
+      await networkService.allocateSpecificIp(networkId, uuid, mac, ip);
     }
 
-    const bandwidth = (inboundKbps && inboundKbps > 0) || (outboundKbps && outboundKbps > 0)
-      ? { inboundKbps, outboundKbps }
-      : undefined;
     let output: string;
     try {
-      output = await vmService.attachNic(uuid, network.bridge, model ?? 'virtio', mac, bandwidth, network.mtu);
+      output = await vmService.attachNic(uuid, network.bridge, model, mac, limits, network.mtu);
     } catch (err) {
-      if (allocatedIp) await networkService.deallocateByMac(mac).catch(() => {});
+      if (ip) await networkService.deallocateByMac(mac).catch(() => {});
       throw err;
     }
-
     const meta = await vmMetaService.getVmMeta(uuid);
-    if (meta) {
-      await vmMetaService.saveVmMeta({
-        ...meta,
-        networks: [...(meta.networks ?? []), { networkId, mac, ip: allocatedIp, isPrimary: false }],
-      });
-    }
-
-    void logService.appendLog({ type: 'vm.nic.attach', ...log, status: 'success', output, durationMs: Date.now() - start });
+    if (meta) await vmMetaService.saveVmMeta({ ...meta, networks: [...(meta.networks ?? []), { networkId, mac, ip, isPrimary: false }] });
     firewallSync.syncFirewall(uuid);
-    res.json({ ok: true, mac });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.nic.attach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    if (err instanceof networkService.NetworkError) return res.status(err.status).json({ error: err.message });
-    res.status(500).json({ error: String(err) });
+    return { output, answer: { mac } };
   } finally {
-    releaseNetwork?.();
+    release();
   }
-});
+}));
 
-// With a NIC gone, what was made for it has no row left to remove it from.
+/** With a NIC gone, what was made for it has no row left to remove it from. */
 async function forgetNic(uuid: string, mac: string): Promise<void> {
   await portForwardService.deletePortForwardsForNic(uuid, mac);
+  await networkService.deallocateByMac(mac);
   const meta = await vmMetaService.getVmMeta(uuid);
-  if (meta?.networks) {
-    const alloc = meta.networks.find((n) => n.mac === mac);
-    if (alloc?.ip) await networkService.deallocateByMac(mac);
-    await vmMetaService.saveVmMeta({
-      ...meta,
-      networks: meta.networks.filter((n) => n.mac !== mac),
-    });
-  }
+  if (meta?.networks) await vmMetaService.saveVmMeta({ ...meta, networks: meta.networks.filter((n) => n.mac.toLowerCase() !== mac) });
 }
 
-vmsRouter.delete('/:uuid/nics/:mac', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, mac } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const output = await vmService.detachNic(uuid, mac);
-    await forgetNic(uuid, mac);
+vmsRouter.delete('/:uuid/nics/:mac', does('vm.nic.detach', async (uuid, req) => {
+  const mac = validateMac(req.params.mac);
+  assertNotHeld(uuid);
+  const output = await vmService.detachNic(uuid, mac);
+  await forgetNic(uuid, mac);
+  // virsh gives up waiting after about 5 seconds, whether or not the guest has let it go.
+  // If libvirt can't say, "sent" is still true and "gone" might not be.
+  const pending = await vmService.getVmNics(uuid).then((left) => left.some((n) => n.mac.toLowerCase() === mac), () => true);
+  // A jump left on its address would filter whichever VM gets that address next. If the guest
+  // hasn't let it go yet, the regular check sees to it when it does.
+  if (!pending) firewallSync.syncFirewall(uuid);
+  return { output, answer: { pending } };
+}));
 
-    void logService.appendLog({ type: 'vm.nic.detach', ...log, status: 'success', output, durationMs: Date.now() - start });
-    // virsh gives up waiting after about 5 seconds, whether or not the guest has let it go.
-    // If libvirt can't say, "sent" is still true and "gone" might not be.
-    const pending = await vmService.getVmNics(uuid).then((left) => left.some((n) => n.mac.toLowerCase() === mac.toLowerCase()), () => true);
-    // A jump left on its address would filter whichever VM gets that address next. If the guest
-    // hasn't let it go yet, the regular check sees to it when it does.
-    if (!pending) firewallSync.syncFirewall(uuid);
-    res.json({ ok: true, pending });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.nic.detach', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    if (err instanceof networkService.NetworkError) return res.status(err.status).json({ error: err.message });
-    res.status(500).json({ error: String(err) });
-  }
-});
+vmsRouter.put('/:uuid/nics/:mac/bandwidth', does('vm.nic.bandwidth', async (uuid, req) => {
+  const limits = limitsIn(fields(req));
+  assertNotHeld(uuid);
+  return { output: await vmService.setNicBandwidth(uuid, req.params.mac, limits), answer: limits };
+}));
 
-vmsRouter.put('/:uuid/nics/:mac/bandwidth', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, mac } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { inboundKbps, outboundKbps } = req.body as { inboundKbps?: number; outboundKbps?: number };
-    const inb = typeof inboundKbps === 'number' && inboundKbps > 0 ? Math.floor(inboundKbps) : 0;
-    const outb = typeof outboundKbps === 'number' && outboundKbps > 0 ? Math.floor(outboundKbps) : 0;
-    const output = await vmService.setNicBandwidth(uuid, mac, { inboundKbps: inb, outboundKbps: outb });
-    void logService.appendLog({ type: 'vm.nic.bandwidth', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true, inboundKbps: inb, outboundKbps: outb });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.nic.bandwidth', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
+// ─── Snapshots ───────────────────────────────────────────────────────────────
 
-// Snapshots
-vmsRouter.get('/:uuid/snapshots', requireUuidParam, async (req, res) => {
-  try {
-    const snapshots = await vmService.listSnapshots(req.params.uuid);
-    res.json({ snapshots });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+vmsRouter.get('/:uuid/snapshots', tells(async (uuid) => ({ snapshots: await snapshotService.listSnapshots(uuid) })));
 
-vmsRouter.post('/:uuid/snapshots', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { name: snapshotName, description } = req.body as { name: string; description?: string };
-    if (!snapshotName) return res.status(400).json({ error: 'name is required' });
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(snapshotName)) {
-      return res.status(400).json({ error: 'Snapshot name may only contain letters, numbers, hyphens, and underscores' });
-    }
-    const output = await vmService.createSnapshot(uuid, snapshotName, description);
-    void logService.appendLog({ type: 'vm.snapshot.create', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.snapshot.create', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    const message = failureMessage(err);
-    // A VM carrying backup checkpoints genuinely can't be snapshotted — that's
-    // a conflict the operator resolves, not a server fault. So is a running VM
-    // whose snapshots live in its disk while a PCI device is passed through.
-    res.status(err instanceof DeviceError ? err.status : /checkpoints|already exists/i.test(message) ? 409 : 500).json({ error: message });
-  }
-});
+vmsRouter.post('/:uuid/snapshots', does('vm.snapshot.create', async (uuid, req) => {
+  const { name, description } = fields(req);
+  const { output, warning } = await snapshotService.createSnapshot(uuid, name, description);
+  return { output, answer: { warning } };
+}));
 
-vmsRouter.delete('/:uuid/snapshots/:snapshot', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, snapshot } = req.params;
-  const metadataOnly = req.query.metadataOnly === 'true';
-  const log = await logSubject(uuid);
-  try {
-    const output = await vmService.deleteSnapshot(uuid, snapshot, { metadataOnly });
-    void logService.appendLog({ type: 'vm.snapshot.delete', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.snapshot.delete', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(err instanceof DeviceError ? err.status : 500).json({ error: failureMessage(err) });
-  }
-});
+vmsRouter.delete('/:uuid/snapshots/:snapshot', does('vm.snapshot.delete', async (uuid, req) => {
+  const { output, warning, note } = await snapshotService.deleteSnapshot(uuid, req.params.snapshot, { metadataOnly: req.query.metadataOnly === 'true' });
+  return { output: [warning, output].filter(Boolean).join('\n\n'), incomplete: !!warning, answer: { warning, note } };
+}));
 
-vmsRouter.post('/:uuid/snapshots/:snapshot/revert', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, snapshot } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const before = await vmService.getVmNics(uuid).catch(() => []);
-    const { output, warning } = await vmService.revertSnapshot(uuid, snapshot);
-    void logService.appendLog({ type: 'vm.snapshot.revert', ...log, status: 'success', output: warning ? `${warning}\n${output}` : output, durationMs: Date.now() - start });
-    // A NIC added since the snapshot has gone, and a forward for it would point at nothing.
-    const after = await vmService.getVmNics(uuid).catch(() => null);
-    for (const { mac } of after ? before : []) {
-      if (!after!.some((n) => n.mac.toLowerCase() === mac.toLowerCase())) await forgetNic(uuid, mac);
-    }
-    firewallSync.syncFirewall(uuid);
-    res.json({ ok: true, warning });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.snapshot.revert', ...log, status: 'error', output: err instanceof DeviceError ? err.message : String(err), durationMs: Date.now() - start });
-    // A passthrough problem found before the start (or translated after it) is said in words.
-    sendDeviceError(res, err);
-  }
-});
+vmsRouter.post('/:uuid/snapshots/:snapshot/revert', does('vm.snapshot.revert', async (uuid, req) => {
+  const before = await vmService.getVmNics(uuid).catch(() => []);
+  const { output, warning } = await snapshotService.revertSnapshot(uuid, req.params.snapshot);
+  // A NIC added since the snapshot has gone, and a forward for it would point at nothing.
+  const after = (await vmService.getVmNics(uuid).catch(() => null))?.map((nic) => nic.mac.toLowerCase());
+  if (after) for (const mac of before.map((nic) => nic.mac.toLowerCase())) if (!after.includes(mac)) await forgetNic(uuid, mac);
+  firewallSync.syncFirewall(uuid);
+  return { output: [warning, output].filter(Boolean).join('\n\n'), answer: { warning } };
+}));
 
-vmsRouter.post('/:uuid/snapshots/:snapshot/to-template', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, snapshot } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { templateName, storageDirId, overwrite } = req.body as { templateName?: string; storageDirId?: string; overwrite?: boolean };
-    if (!templateName?.trim()) return res.status(400).json({ error: 'templateName is required' });
-    const safeName = templateName.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
-    const filename = `${safeName}.qcow2`;
+/** The template a VM's first disk was made from, which says what its logo is. A guess, and worth no failure. */
+async function madeFrom(uuid: string): Promise<string | undefined> {
+  const recorded = (await vmMetaService.getVmMeta(uuid).catch(() => null))?.sourceTemplateFilename;
+  if (recorded) return recorded;
+  const first = (await readVmDisks(uuid).catch(() => [])).find((disk) => disk.target === 'vda');
+  const bottom = first && (await chainOf(first).catch(() => [])).slice(1).pop();
+  return bottom && /\.(?:qcow2|img)$/.test(bottom) ? path.basename(bottom) : undefined;
+}
 
-    // Resolve the templates dir to use: explicit choice or templates default.
-    const templatesDir = storageDirId
-      ? await storageDirService.getDir(storageDirId)
-      : await storageDirService.getDefaultDirFor('templates');
-    if (!templatesDir) return res.status(400).json({ error: 'No templates storage directory available' });
-    if (!templatesDir.purposes.includes('templates')) {
-      return res.status(400).json({ error: `Storage directory "${templatesDir.name}" is not flagged for templates` });
-    }
-    const destPath = path.join(storageDirService.getTemplatesSubdir(templatesDir), filename);
+vmsRouter.post('/:uuid/snapshots/:snapshot/to-template', does('vm.snapshot.export', async (uuid, req) => {
+  const { templateName, storageDirId, overwrite } = fields(req);
+  const displayName = typeof templateName === 'string' ? templateName.trim() : '';
+  // "Ubuntu 24.04" is what it is called, and Ubuntu-24-04.qcow2 the file.
+  const plain = displayName.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 200);
+  if (!plain) throw badRequest('A template needs a name with a letter or number in it.');
+  const filename = `${plain}.qcow2`;
+  const { output } = await snapshotService.exportSnapshotAsTemplate(uuid, req.params.snapshot, { filename, displayName, storageDirId, overwrite: overwrite === true });
+  return { output, answer: { filename, sourceTemplateFilename: await madeFrom(uuid) } };
+}));
 
-    // Templates are live backing files for every VM created from them, so
-    // letting `qemu-img convert` write over one would silently corrupt those
-    // disks. storageService.moveTemplate refuses the same collision. Report
-    // the resolved filename — the name is normalised (e.g. "Ubuntu 22.04" →
-    // "Ubuntu-22-04.qcow2"), so a clash on the typed name reads as nonsense.
-    if (overwrite !== true) {
-      let destExists = true;
-      try {
-        await fs.access(destPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        destExists = false;
-      }
-      if (destExists) {
-        // This is an early return, so the success/error logging at the bottom
-        // of the handler never runs — emit the audit entry here or a refused
-        // export leaves no trace at all and looks like it never happened.
-        const conflict = `A template file named "${filename}" already exists in "${templatesDir.name}" - choose another name, or delete the existing template first`;
-        void logService.appendLog({ type: 'vm.snapshot.export', ...log, status: 'error', output: conflict, durationMs: Date.now() - start });
-        return res.status(409).json({ error: conflict });
-      }
-    }
+// ─── Firewall ────────────────────────────────────────────────────────────────
 
-    // Source template recorded at VM-create time is the authoritative answer —
-    // unlike walking the qcow2 backing chain, it stays correct when external
-    // snapshots have inserted overlay layers between the active disk and the
-    // original template.
-    let sourceTemplateFilename: string | undefined;
-    try {
-      const meta = await vmMetaService.getVmMeta(uuid);
-      if (meta?.sourceTemplateFilename) {
-        sourceTemplateFilename = meta.sourceTemplateFilename;
-      } else {
-        const disks = await vmService.getVmDisks(uuid);
-        const primaryDisk = disks.find((d) => d.target === 'vda' && d.source);
-        if (primaryDisk?.source) {
-          const stdout = await qemuImg(['info', '--output=json', primaryDisk.source]);
-          const info = JSON.parse(stdout) as { 'backing-filename'?: string };
-          const backingFile = info['backing-filename'];
-          if (backingFile) {
-            const candidate = path.basename(backingFile);
-            if (candidate.match(/\.(qcow2|img)$/)) sourceTemplateFilename = candidate;
-          }
-        }
-      }
-    } catch { /* non-fatal — proceed without logo hint */ }
+vmsRouter.get('/:uuid/firewall', tells(async (uuid) => {
+  const cfg = await firewallService.getFirewallConfig(uuid);
+  // What is saved isn't always in force: nothing puts rules back after the host restarts.
+  return { ...cfg, ...(await firewallService.getFirewallStatus(uuid, cfg)) };
+}));
 
-    const output = await vmService.exportSnapshotAsTemplate(uuid, snapshot, destPath);
-    await storageService.setTemplateDisplayName(filename, templateName.trim());
-    void logService.appendLog({ type: 'vm.snapshot.export', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true, filename, sourceTemplateFilename });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.snapshot.export', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
+vmsRouter.put('/:uuid/firewall', tells(async (uuid, req) => {
+  const body = fields(req) as unknown as firewallService.FirewallConfig;
+  if (!Array.isArray(body.rules)) throw badRequest('rules must be a list.');
+  // Refused now if it could never be applied, rather than when somebody tries to.
+  await firewallService.saveFirewallConfig(uuid, {
+    rules: body.rules,
+    defaultInbound: body.defaultInbound ?? 'allow',
+    defaultOutbound: body.defaultOutbound ?? 'allow',
+    allowEstablishedInbound: body.allowEstablishedInbound ?? false,
+    allowEstablishedOutbound: body.allowEstablishedOutbound ?? false,
+  });
+  return { ok: true };
+}));
 
-// Firewall
-vmsRouter.get('/:uuid/firewall', requireUuidParam, async (req, res) => {
-  try {
-    const cfg = await firewallService.getFirewallConfig(req.params.uuid);
-    // What is saved isn't always in force: nothing puts rules back after the host restarts.
-    res.json({ ...cfg, ...(await firewallService.getFirewallStatus(req.params.uuid, cfg)) });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+vmsRouter.post('/:uuid/firewall/apply', does('vm.firewall.apply', async (uuid) => {
+  // Every routed NIC's address that can be known, and every NIC's tap. There needn't be any: a VM
+  // that is off, or still waiting for an address, gets its rules from the moment it has one.
+  const { addresses, ports } = await firewallSync.firewallPlan(uuid);
+  // Every forward's address too: its ACCEPT is below the firewall's jumps only on an address they name.
+  const ips = [...new Set([...addresses, ...(await portForwardService.getPortForwardsForVm(uuid)).map((f) => f.vmIp)])];
+  const cfg = await firewallService.getFirewallConfig(uuid);
+  const { bridgeError } = await firewallService.applyFirewallRules(uuid, ips, cfg, ports);
+  const where = [...ips, ...ports];
+  const warning = bridgeError ? `Applied to traffic routed through this host, but not across the bridge: ${bridgeError}`
+    : where.length > 0 ? undefined
+      : 'Applied. This VM is off or has no NIC, so nothing is being filtered until it starts, and the rules then go on by themselves.';
+  return {
+    output: `Applied ${cfg.rules.length} rule(s) to ${where.join(', ') || 'no NIC yet'}${bridgeError ? `. Not across the bridge: ${bridgeError}` : ''}`,
+    incomplete: !!bridgeError,
+    answer: { warning },
+  };
+}));
 
-vmsRouter.put('/:uuid/firewall', requireUuidParam, async (req, res) => {
-  try {
-    const body = req.body as firewallService.FirewallConfig;
-    if (!Array.isArray(body.rules)) return res.status(400).json({ error: 'rules must be an array' });
-    const cfg: firewallService.FirewallConfig = {
-      rules: body.rules,
-      defaultInbound: body.defaultInbound ?? 'allow',
-      defaultOutbound: body.defaultOutbound ?? 'allow',
-      allowEstablishedInbound: body.allowEstablishedInbound ?? false,
-      allowEstablishedOutbound: body.allowEstablishedOutbound ?? false,
-    };
-    await firewallService.saveFirewallConfig(req.params.uuid, cfg);
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    // A rule that could never be applied is a bad request, and saying so at
-    // save time beats letting the operator walk away thinking it took effect.
-    if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
-    res.status(500).json({ error: String(err) });
-  }
-});
+// ─── Device passthrough ──────────────────────────────────────────────────────
 
-vmsRouter.post('/:uuid/firewall/apply', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    // Every routed NIC's address that can be known, and every NIC's tap. There needn't be any: a VM
-    // that is off, or still waiting for an address, gets its rules from the moment it has one.
-    const { addresses, ports } = await firewallSync.firewallPlan(uuid);
-    // Every forward's address too: its ACCEPT is below the firewall's jumps only on an address they name.
-    const ips = [...new Set([...addresses, ...(await portForwardService.getPortForwardsForVm(uuid)).map((f) => f.vmIp)])];
-    const cfg = await firewallService.getFirewallConfig(uuid);
-    const { bridgeError } = await firewallService.applyFirewallRules(uuid, ips, cfg, ports);
-    const where = [...ips, ...ports].join(', ') || 'no NIC yet';
-    void logService.appendLog({ type: 'vm.firewall.apply', ...log, status: bridgeError ? 'error' : 'success', output: `Applied ${cfg.rules.length} rule(s) to ${where}${bridgeError ? `. Not across the bridge: ${bridgeError}` : ''}`, durationMs: Date.now() - start });
-    res.json({
-      ok: true,
-      ...(bridgeError
-        ? { warning: `Applied to traffic routed through this host, but not across the bridge: ${bridgeError}` }
-        : ips.length > 0 || ports.length > 0 ? {} : { warning: 'Applied. This VM is off or has no NIC, so nothing is being filtered until it starts, and the rules then go on by themselves.' }),
-    });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.firewall.apply', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    if (err instanceof networkService.NetworkError) return res.status(err.status).json({ error: err.message });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Autostart
-vmsRouter.put('/:uuid/autostart', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { enabled } = req.body as { enabled: boolean };
-    if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be a boolean' });
-    const output = await vmService.setAutostart(uuid, enabled);
-    void logService.appendLog({ type: 'vm.autostart.set', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.autostart.set', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Move a single VM disk file (primary or extra) to a different storage dir.
-// VM must be stopped — libvirt rejects redefine of a running domain's storage
-// path, and moving a live qcow2 underneath qemu would corrupt the VM.
-//
-// Three-phase commit so a libvirt or filesystem hiccup mid-flight never
-// leaves the operator with split state:
-//   1. Plan + dry-run: compute oldPath/newPath, dry-run the domain XML
-//      rewrite. If the regex doesn't match, return 4xx — nothing has changed
-//      on disk or in the DB yet.
-//   2. Execute: physically move the file and update vm_disk_locations.
-//   3. Apply XML: define the rewritten XML. On failure, roll the move back
-//      so the file/DB/XML stay consistent and the operator can retry.
-vmsRouter.post('/:uuid/disk-files/:filename/move', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  // Before anything is awaited: a copy across filesystems can take hours, and nothing should start
-  // this VM, write to its disks, delete it or move them again from under one.
-  const held = vmService.holdVm(uuid, 'its disk is being moved');
-  if (!held) return res.status(409).json({ error: `That has to wait: ${vmService.heldBecause(uuid)}.` });
-  const releaseVm = held;
-  const log = await logSubject(uuid);
-  try {
-    let safeFilename: string;
-    try {
-      safeFilename = validateFilename(req.params.filename);
-    } catch {
-      return res.status(400).json({ error: 'Invalid filename' });
-    }
-    const { storageDirId } = req.body as { storageDirId?: string };
-    if (typeof storageDirId !== 'string' || !storageDirId) {
-      return res.status(400).json({ error: 'storageDirId is required' });
-    }
-
-    // VM may be undefined (orphan disk) — move is still allowed in that case.
-    // If libvirt can't say this throws: the move would leave a VM's XML naming the old path.
-    const info = await vmService.findVm(uuid);
-    if (info && info.status !== 'stopped') {
-      return res.status(409).json({ error: 'VM must be stopped before moving its disk' });
-    }
-    const vmDefined = !!info;
-    const vmName = info?.name ?? null;
-
-    // Phase 1 — plan + pre-validate. Only to refuse now rather than after the copy.
-    const plan = await storageService.planVmDiskMove(uuid, safeFilename, storageDirId);
-    if (vmDefined && vmName) {
-      try {
-        await vmService.buildReplacedDiskSourceXml(uuid, plan.oldPath, plan.newPath);
-      } catch (err) {
-        return res.status(409).json({
-          error: `Refusing to move: domain XML pre-validation failed (${err instanceof Error ? err.message : String(err)})`,
-        });
-      }
-    }
-
-    // Phase 2 — physically move the file + update DB row. A hold only stops what comes through
-    // here, and virsh can still start it: that is found out before the original goes.
-    await storageService.executeVmDiskMove(plan, async () => {
-      const now = await vmService.findVm(uuid);
-      if (now && now.status !== 'stopped') throw new Error('This VM was started while its disk was being copied, so the copy was thrown away and the disk stays where it was.');
-    });
-
-    // Phase 3 — apply the rewrite to the definition as it is now, as anyone may have changed it in
-    // the hours since. Roll back the move if libvirt rejects the redefine, or the VM has gone.
-    if (vmDefined && vmName) {
-      try {
-        await vmService.defineFromXml(await vmService.buildReplacedDiskSourceXml(uuid, plan.oldPath, plan.newPath), vmName);
-      } catch (err) {
-        await storageService.rollbackVmDiskMove(plan).catch((rbErr) => {
-          // Rollback can fail if the destination filesystem went read-only
-          // mid-flight. Surface the original libvirt error AND the rollback
-          // failure so the operator can investigate.
-          void logService.appendLog({
-            type: 'vm.disk.move',
-            ...log,
-            status: 'error',
-            output: `define failed: ${String(err)}; rollback also failed: ${String(rbErr)}`,
-            durationMs: Date.now() - start,
-          });
-        });
-        void logService.appendLog({
-          type: 'vm.disk.move',
-          ...log,
-          status: 'error',
-          output: `define failed and move was rolled back: ${String(err)}`,
-          durationMs: Date.now() - start,
-        });
-        return res.status(500).json({
-          error: `Domain XML define failed: ${String(err)}. The disk move was rolled back; nothing changed on disk.`,
-        });
-      }
-    }
-
-    void logService.appendLog({
-      type: 'vm.disk.move',
-      ...log,
-      status: 'success',
-      output: `${safeFilename}: ${plan.fromDir.name} → ${plan.toDir.name}`,
-      durationMs: Date.now() - start,
-    });
-    res.json({
-      ok: true,
-      filename: safeFilename,
-      from: { id: plan.fromDir.id, name: plan.fromDir.name },
-      to: { id: plan.toDir.id, name: plan.toDir.name },
-    });
-  } catch (err: unknown) {
-    void logService.appendLog({
-      type: 'vm.disk.move',
-      ...log,
-      status: 'error',
-      output: String(err),
-      durationMs: Date.now() - start,
-    });
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    releaseVm();
-  }
-});
-
-// Disk download — issues a short-lived ticket (60s) tied to a specific qcow2
-// file. The actual stream lives at GET /api/downloads/disk?t=<ticket> so the
-// browser can trigger a save without needing the Bearer token in the URL.
-vmsRouter.post('/:uuid/disk-files/:filename/download-ticket', requireUuidParam, async (req, res) => {
-  try {
-    const { uuid } = req.params;
-    let safeFilename: string;
-    try {
-      safeFilename = validateFilename(req.params.filename);
-    } catch {
-      return res.status(400).json({ error: 'Invalid filename' });
-    }
-    if (!/\.qcow2$/i.test(safeFilename)) {
-      return res.status(400).json({ error: 'Only qcow2 disk files can be downloaded' });
-    }
-    // Resolve the disk's storage dir from vm_disk_locations rather than
-    // assuming it lives under config.vmsDir — disks may live on any
-    // operator-registered storage dir.
-    const diskLocations = await storageDirService.listDiskLocationsForVm(uuid);
-    const match = diskLocations.find((d) => d.diskFilename === safeFilename);
-    if (!match) {
-      return res.status(404).json({ error: 'Disk file not found' });
-    }
-    const dir = await storageDirService.getDir(match.storageDirId);
-    if (!dir) {
-      return res.status(404).json({ error: 'Disk storage dir missing' });
-    }
-    const filePath = path.join(storageDirService.getVmDisksSubdir(dir), uuid, safeFilename);
-    try {
-      await fs.access(filePath);
-    } catch {
-      return res.status(404).json({ error: 'Disk file not found' });
-    }
-
-    // Block tickets while the VM is running — a live qcow2 is being mutated
-    // and the resulting download would be torn. Orphaned VMs (no libvirt
-    // record) are fine to download from. If libvirt can't say, this throws.
-    const vmInfo = await vmService.findVm(uuid);
-    if (vmInfo && vmInfo.status !== 'stopped') {
-      return res.status(409).json({ error: 'VM must be stopped before downloading its disk' });
-    }
-
-    const exp = Math.floor(Date.now() / 1000) + 60;
-    const token = jwt.sign(
-      { scope: 'disk-download', vmUuid: uuid, filename: safeFilename, exp },
-      config.jwtSecret,
-    );
-    res.json({
-      url: `/api/downloads/disk?t=${encodeURIComponent(token)}`,
-      expiresAt: new Date(exp * 1000).toISOString(),
-    });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Disk resize
-vmsRouter.post('/:uuid/disks/:target/resize', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid, target } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { addGb } = req.body as { addGb: number };
-    if (!addGb || addGb <= 0) return res.status(400).json({ error: 'addGb must be a positive number' });
-    const output = await vmService.resizeDisk(uuid, target, addGb);
-    void logService.appendLog({ type: 'vm.disk.resize', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.disk.resize', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Resource editing
-vmsRouter.put('/:uuid/resources', requireUuidParam, async (req, res) => {
-  const start = Date.now();
-  const { uuid } = req.params;
-  const log = await logSubject(uuid);
-  try {
-    const { cpus, memoryMb } = req.body as { cpus: number; memoryMb: number };
-    // Range comparisons alone let NaN and floats through (`NaN < 1` is false),
-    // and both end up in the domain XML.
-    let safeCpus: number;
-    let safeMemoryMb: number;
-    try {
-      safeCpus = validatePositiveInt(cpus, 512);
-    } catch {
-      return res.status(400).json({ error: 'cpus must be a whole number between 1 and 512' });
-    }
-    try {
-      safeMemoryMb = validatePositiveInt(memoryMb, 4_194_304);
-    } catch {
-      return res.status(400).json({ error: 'memoryMb must be a whole number between 128 and 4194304' });
-    }
-    if (safeMemoryMb < 128) return res.status(400).json({ error: 'memoryMb must be ≥ 128' });
-    const vm = await vmService.findVm(uuid);
-    if (!vm) return res.status(404).json({ error: 'VM not found' });
-    if (vm.status !== 'stopped') return res.status(400).json({ error: 'VM must be stopped before editing resources' });
-    const output = await vmService.updateVmResources(uuid, safeCpus, safeMemoryMb);
-    void logService.appendLog({ type: 'vm.resources.update', ...log, status: 'success', output, durationMs: Date.now() - start });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.resources.update', ...log, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Per-VM stats
-vmsRouter.get('/:uuid/stats', requireUuidParam, async (req, res) => {
-  try {
-    const stats = await vmService.getVmStats(req.params.uuid);
-    if (!stats) return res.status(503).json({ error: 'VM is not running or stats unavailable' });
-    res.json(stats);
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// Per-VM persistent metrics history (SQLite-backed)
-vmsRouter.get('/:uuid/metrics', requireUuidParam, (req, res) => {
-  // Long ranges are served from the hourly rollup; anything unrecognised
-  // falls back to the live view rather than erroring.
-  const requested = String(req.query.range ?? '');
-  const range = (['1h', '24h', '7d', '30d'].includes(requested) ? requested : '1h') as vmMetricsService.MetricsRange;
-  try {
-    const history = vmMetricsService.getVmMetricsHistory(req.params.uuid, range);
-    res.json({ range, history });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// ─── Device passthrough ───────────────────────────────────────────────────────
-
-// GET /api/vms/:uuid/devices: what this VM has been given, read from its own
-// definition, so a device that has since left the host is still listed (and
+// Read from the VM's own definition, so a device that has since left the host is still listed (and
 // can be detached), and a change waiting for the next start or stop says so.
-vmsRouter.get('/:uuid/devices', requireUuidParam, async (req, res) => {
-  try {
-    res.json(await deviceService.getVmDevices(req.params.uuid));
-  } catch (err: unknown) {
-    sendDeviceError(res, err);
-  }
-});
+vmsRouter.get('/:uuid/devices', tells((uuid) => deviceService.getVmDevices(uuid)));
 
-vmsRouter.post('/:uuid/devices', requireUuidParam, async (req, res) => {
-  const { uuid } = req.params;
-  const { deviceId } = req.body as { deviceId?: string };
+vmsRouter.post('/:uuid/devices', does('vm.device.attach', async (uuid, req, trace) => {
+  const { deviceId } = fields(req);
   if (typeof deviceId !== 'string' || !/^(?:pci_[0-9a-f]{4}_[0-9a-f]{2}_[0-9a-f]{2}_[0-7]|usb_\d{1,3}-\d{1,3}(?:\.\d{1,3}){0,6})$/.test(deviceId)) {
-    return res.status(400).json({ error: 'deviceId is required' });
+    throw badRequest('deviceId is required.');
   }
+  assertNotHeld(uuid);
+  const result = await deviceService.attachDevice(uuid, deviceId, trace);
+  return { output: result.reason, answer: result };
+}));
 
-  const start = Date.now();
-  const trace: TraceEntry[] = [];
-  const log = await logSubject(uuid);
-  try {
-    const result = await deviceService.attachDevice(uuid, deviceId, trace);
-    void logService.appendLog({ type: 'vm.device.attach', ...log, status: 'success', output: [formatTrace(trace), result.reason].filter(Boolean).join('\n\n'), durationMs: Date.now() - start });
-    res.json({ ok: true, ...result });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.device.attach', ...log, status: 'error', output: [formatTrace(trace), err instanceof Error ? err.message : String(err)].filter(Boolean).join('\n\n'), durationMs: Date.now() - start });
-    sendDeviceError(res, err);
-  }
-});
+function deviceKey(req: Request): string {
+  if (!HOSTDEV_KEY_RE.test(req.params.key)) throw badRequest('That is not a device.');
+  return req.params.key;
+}
 
-// POST /api/vms/:uuid/devices/:key/keep: undo a detach that is waiting for the VM to stop.
-vmsRouter.post('/:uuid/devices/:key/keep', requireUuidParam, async (req, res) => {
-  const { uuid, key } = req.params;
-  if (!HOSTDEV_KEY_RE.test(key)) return res.status(400).json({ error: 'Invalid device' });
-  const start = Date.now();
-  const trace: TraceEntry[] = [];
-  const log = await logSubject(uuid);
-  try {
-    const result = await deviceService.keepAttached(uuid, key, trace);
-    void logService.appendLog({ type: 'vm.device.keep', ...log, status: 'success', output: formatTrace(trace), durationMs: Date.now() - start });
-    res.json({ ok: true, ...result });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.device.keep', ...log, status: 'error', output: [formatTrace(trace), err instanceof Error ? err.message : String(err)].filter(Boolean).join('\n\n'), durationMs: Date.now() - start });
-    sendDeviceError(res, err);
-  }
-});
+// Undoes a detach that is waiting for the VM to stop.
+vmsRouter.post('/:uuid/devices/:key/keep', does('vm.device.keep', async (uuid, req, trace) => {
+  const key = deviceKey(req);
+  assertNotHeld(uuid);
+  return { answer: await deviceService.keepAttached(uuid, key, trace) };
+}));
 
-vmsRouter.delete('/:uuid/devices/:key', requireUuidParam, async (req, res) => {
-  const { uuid, key } = req.params;
-  if (!HOSTDEV_KEY_RE.test(key)) return res.status(400).json({ error: 'Invalid device' });
-  const start = Date.now();
-  const trace: TraceEntry[] = [];
-  const log = await logSubject(uuid);
-  try {
-    const result = await deviceService.detachDevice(uuid, key, trace);
-    void logService.appendLog({ type: 'vm.device.detach', ...log, status: 'success', output: [formatTrace(trace), result.reason].filter(Boolean).join('\n\n'), durationMs: Date.now() - start });
-    res.json({ ok: true, ...result });
-  } catch (err: unknown) {
-    void logService.appendLog({ type: 'vm.device.detach', ...log, status: 'error', output: [formatTrace(trace), err instanceof Error ? err.message : String(err)].filter(Boolean).join('\n\n'), durationMs: Date.now() - start });
-    sendDeviceError(res, err);
-  }
-});
+vmsRouter.delete('/:uuid/devices/:key', does('vm.device.detach', async (uuid, req, trace) => {
+  const key = deviceKey(req);
+  assertNotHeld(uuid);
+  const result = await deviceService.detachDevice(uuid, key, trace);
+  return { output: result.reason, answer: result };
+}));

@@ -13,6 +13,22 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.0',
+    date: '2026-12-31',
+    changes: [
+      { type: 'fixed', text: '"Upgrade all" for the host\'s packages could have the host\'s boot image rebuilt without a single driver, and a host whose system disk needs one then doesn\'t start again. This upgrade finds such an image and rebuilds it. If you have used that button, don\'t restart the host before upgrading VirtPilot. If the Updates card then says "Finish upgrade", press it.' },
+      { type: 'added', text: 'Storage on a SAN or a NAS. A storage directory or the backup folder can be on iSCSI, Fibre Channel, NFS or SMB, and VirtPilot says when it goes away and why, refuses what can\'t work, and carries on with the rest. VMs set to start with the host start when their storage arrives. The README has a chapter on setting it up.' },
+      { type: 'added', text: 'What won\'t fit on a disk is refused before it starts: backups, clones, restores, moves, uploads and downloads. A VM that QEMU paused, as it does when a disk is full, says why and has a Resume button.' },
+      { type: 'added', text: 'The upgrade window shows what is printed as it comes, and follows an upgrade to its end, through restarts and a reloaded page. One that fails leaves the version before it in working order. "Upgrade all" installs new kernels too, finishes an upgrade that a power cut broke off, and says when the host needs a restart.' },
+      { type: 'fixed', text: 'Ways to lose data: a new disk made over another one\'s file, a snapshot\'s name used again, a template or an ISO deleted while in use, disks kept without what was in their snapshots, a VM started or restored again in the middle of a restore, one with its memory saved going on from it over restored disks, hosts that share a backup folder deleting each other\'s backups, and an uninstall that emptied volumes mounted in VirtPilot\'s folder. A VM\'s newest good backup no longer expires.' },
+      { type: 'fixed', text: 'A restore writes beside the VM\'s disks and only then takes their place, so one that fails leaves the VM as it was. There has to be room for both. A backup now holds a UEFI VM\'s boot entries too, and "Download disk" gives a complete disk.' },
+      { type: 'fixed', text: 'A port forward for a port the host itself uses, such as SSH\'s, is refused, and so is a network over one the host is on: both could lock you out. An uploaded disk image can no longer name a file of the host\'s. Firewall rules with a field that does nothing are refused.' },
+      { type: 'fixed', text: 'A clone gets an address of its own, where a NAT network gave it its original\'s. Networks made before this version do so from the next time they start.' },
+      { type: 'fixed', text: 'A list that can\'t be read says so, and why, with "Try again", instead of looking empty. After a host restart the dashboard is there within seconds rather than when every VM has started. Errors are in words.' },
+      { type: 'changed', text: 'Node.js 24, as 20 has had no security fixes since April 2026. The upgrade moves the host to it. Setting a new password now signs everybody out.' },
+    ],
+  },
+  {
     version: '2.17.0',
     date: '2026-11-02',
     changes: [

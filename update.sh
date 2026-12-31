@@ -14,6 +14,29 @@ info() { echo -e "${CYAN}[→]${NC} $*"; }
 warn() { echo -e "${YELLOW}[!]${NC} $*"; }
 die()  { echo -e "${RED}[✗]${NC} $*" >&2; exit 1; }
 
+# Ubuntu upgrades itself in the background, often right after a first boot, and apt gives up at once
+# when it finds that at work.
+apt_install() { apt-get -o DPkg::Lock::Timeout=600 install -y -qq "$@"; }
+# Repairing a partition after a power cut can cost systemd its mount (measured on 24.04). What a package
+# writes to /boot would go into the folder underneath then, where nothing that starts the host looks.
+mount_boot() {
+  local dir
+  for dir in /boot /boot/efi; do
+    findmnt -n --fstab "${dir}" >/dev/null 2>&1 || continue
+    mountpoint -q "${dir}" && continue
+    warn "${dir} is not mounted. Mounting it..."
+    mount "${dir}" || warn "${dir} could not be mounted. Before this host is restarted, see to that."
+  done
+}
+# apt does nothing at all until an upgrade that was cut short, by a power cut for one, has been finished.
+finish_packages() {
+  apt-get -qq -o DPkg::Lock::Timeout=600 check && return
+  warn "An earlier package upgrade was cut short on this host. Finishing that first..."
+  local keep=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  dpkg --force-confdef --force-confold --configure -a || true
+  apt-get -o DPkg::Lock::Timeout=600 "${keep[@]}" -y -qq --fix-broken install || true
+}
+
 # ─── Pre-flight ───────────────────────────────────────────────────────────────
 if [[ $EUID -ne 0 ]]; then
   die "Run as root: sudo bash update.sh"
@@ -23,12 +46,60 @@ FORCE=false
 # Set by the re-exec below; means "the source tree is already current, don't
 # hand off again". Not for operators to pass by hand.
 PHASE2=false
+# Set by VirtPilot when it starts and finds that this script has yet to finish: only the check of the boot image.
+BOOT_IMAGE_ONLY=false
 for arg in "$@"; do
   [[ "$arg" == "--force" ]] && FORCE=true
   [[ "$arg" == "--phase2" ]] && PHASE2=true
+  [[ "$arg" == "--boot-image" ]] && BOOT_IMAGE_ONLY=true
 done
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Which version this script, or install.sh, last finished. What is built says which it is long before
+# the rest is done. VirtPilot reads this too, and offers to finish what isn't.
+FINISHED_FILE="${INSTALL_DIR}/.installed-version"
+
+# has_drivers <boot image>   Says no only of one that could be read. Ubuntu leaves its drivers out of what
+# is compressed, so a name is found at once. lsinitramfs finds them anywhere, but takes half a minute over
+# a thousand of them.
+has_drivers() {
+  local inside
+  if LC_ALL=C grep -qaE '/modules/[^/]+/kernel/[[:alnum:]/_.-]+\.ko' "$1"; then return 0; fi
+  inside="$(lsinitramfs "$1" 2>/dev/null)" || return 0
+  [[ -z "${inside}" || "${inside}" =~ \.ko ]]
+}
+
+# Before 2.18.0 the dashboard's "Upgrade all" ran apt in the service's sandbox, where /lib/modules is
+# empty. A package that has the initramfs rebuilt then had it built without a single driver. Nothing
+# shows until the next boot, when a host whose root disk needs one (SATA, NVMe, RAID) stops at
+# "Gave up waiting for root file system device". This runs outside that sandbox.
+heal_initramfs() {
+  command -v lsinitramfs >/dev/null 2>&1 && command -v update-initramfs >/dev/null 2>&1 || return 0
+  local image version
+  for image in /boot/initrd.img-*; do
+    version="${image#/boot/initrd.img-}"
+    # Only one of a kernel that has modules.
+    [[ -n "$(find "/lib/modules/${version}/kernel" -name '*.ko*' -print -quit 2>/dev/null)" ]] || continue
+    has_drivers "${image}" && continue
+    warn "${image} holds no drivers, so this host might not have started again. Rebuilding it..."
+    # Not while a package has one built: both would write to the same file.
+    for _ in {1..120}; do
+      pgrep -x 'dpkg|update-initramf|mkinitramfs' >/dev/null || break
+      sleep 5
+    done
+    if update-initramfs -u -k "${version}" >/dev/null 2>&1 && has_drivers "${image}"; then
+      log "Rebuilt ${image}"
+    else
+      warn "Could not rebuild ${image}. Before this host is restarted, run: update-initramfs -u -k ${version}"
+    fi
+  done
+}
+
+if [[ "${BOOT_IMAGE_ONLY}" == true ]]; then
+  mount_boot
+  heal_initramfs
+  exit 0
+fi
 
 echo -e "${BOLD}  VirtPilot - Update${NC}\n"
 info "Project root: ${INSTALL_DIR}"
@@ -36,13 +107,17 @@ info "Project root: ${INSTALL_DIR}"
 # ─── Pull latest ──────────────────────────────────────────────────────────────
 info "Pulling latest changes..."
 cd "$INSTALL_DIR"
+# One at a time, whoever starts it.
+exec 9<"${INSTALL_DIR}"
+flock -n 9 || die "VirtPilot is being upgraded already."
 
 # install.sh chowns the repo to the unprivileged virtpilot user. update.sh runs
 # as root (via systemd-run from the dashboard), so git would refuse to touch
 # the now-non-root-owned tree. Pass safe.directory inline via `-c` on every
 # invocation — robust against whichever .gitconfig HOME ends up resolving to
 # in the systemd-run environment.
-GIT_SAFE=(git -c "safe.directory=$INSTALL_DIR")
+# Without its pager, which in a terminal waits for a key when there is much to show.
+GIT_SAFE=(git --no-pager -c "safe.directory=$INSTALL_DIR")
 git config --system --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
 
 # Force the working tree onto origin/main, regardless of how the host got into
@@ -57,7 +132,8 @@ git config --system --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
 # Operator state lives outside git (STORAGE_ROOT, .env, .ssh/, node_modules)
 # and is therefore untouched. Per CLAUDE.md this is not a dev checkout, so
 # discarding tracked-file edits is the right behaviour.
-"${GIT_SAFE[@]}" fetch --tags --prune origin
+# git may go on tidying up in the background after this, and would keep the lock with it.
+"${GIT_SAFE[@]}" fetch --tags --prune origin 9<&-
 
 if ! "${GIT_SAFE[@]}" show-ref --verify --quiet refs/remotes/origin/main; then
   die "origin/main not found - remote unreachable or repository misconfigured"
@@ -92,22 +168,27 @@ AFTER=$("${GIT_SAFE[@]}" rev-parse HEAD)
 # would silently skip the rebuild and the dashboard's "wait for backend"
 # poll would time out: source says v2.3.4, running service still on v2.3.2.
 SOURCE_VERSION=$(node -p "require('${INSTALL_DIR}/packages/backend/package.json').version" 2>/dev/null || echo unknown-source)
-BUILT_VERSION=$(tr -d '[:space:]' < "${INSTALL_DIR}/packages/backend/dist/.version" 2>/dev/null || echo unbuilt)
+BUILT_VERSION=$(cat "${INSTALL_DIR}/packages/backend/dist/.version" 2>/dev/null || echo unbuilt)
+FINISHED_VERSION=$(cat "${FINISHED_FILE}" 2>/dev/null || echo none)
 
 if [[ "$BEFORE" == "$AFTER" ]]; then
   if [[ "$FORCE" == true ]]; then
     warn "Already up to date - rebuilding anyway (--force)"
-  elif [[ "$SOURCE_VERSION" == "$BUILT_VERSION" ]]; then
+  elif [[ "$SOURCE_VERSION" != "$BUILT_VERSION" ]]; then
+    warn "Source unchanged but built artefacts (${BUILT_VERSION}) lag source (v${SOURCE_VERSION}) - rebuilding"
+  elif [[ "$SOURCE_VERSION" != "$FINISHED_VERSION" ]]; then
+    warn "v${SOURCE_VERSION} is here, but its upgrade was not finished on this host - doing it again"
+  else
     log "Already up to date ($("${GIT_SAFE[@]}" rev-parse --short HEAD), built v${BUILT_VERSION})"
     exit 0
-  else
-    warn "Source unchanged but built artefacts (${BUILT_VERSION}) lag source (v${SOURCE_VERSION}) - rebuilding"
   fi
 else
   log "Updated $("${GIT_SAFE[@]}" rev-parse --short "$BEFORE") → $("${GIT_SAFE[@]}" rev-parse --short "$AFTER")"
   "${GIT_SAFE[@]}" log --oneline "${BEFORE}..${AFTER}"
   echo ""
 fi
+
+rm -f "${FINISHED_FILE}"
 
 # ─── Hand off to the version we just pulled ──────────────────────────────────
 # Everything above ran from the update.sh that was already on disk — the
@@ -128,13 +209,17 @@ if [[ "$PHASE2" == false && "$BEFORE" != "$AFTER" ]]; then
   exec bash "${INSTALL_DIR}/update.sh" --phase2 --force
 fi
 
+trap 'warn "The upgrade stopped before its end. The version from before runs on. Starting the upgrade again does all of it."' EXIT
+
 # ─── APT packages ─────────────────────────────────────────────────────────────
 # Never stop to ask (see install.sh): this runs inside a transient unit with
 # no terminal at all.
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 info "Ensuring system packages are present..."
-apt-get install -y -qq \
+mount_boot
+finish_packages
+apt_install \
   ovmf \
   swtpm \
   swtpm-tools \
@@ -142,12 +227,15 @@ apt-get install -y -qq \
   pciutils
 # Before taking a static pool's address, VirtPilot asks who answers for it. The two arping packages
 # conflict, so one an administrator chose stays. The pool works without it, so nothing fails here.
-command -v arping >/dev/null 2>&1 || apt-get install -y -qq iputils-arping || warn "Could not install iputils-arping: static pools can't check an address is free before taking it"
+command -v arping >/dev/null 2>&1 || apt_install iputils-arping || warn "Could not install iputils-arping: static pools can't check an address is free before taking it"
 # A VM's firewall across a bridge is an nftables table. Ubuntu Server has it unless it was removed.
-command -v nft >/dev/null 2>&1 || apt-get install -y -qq nftables || warn "Could not install nftables: VM firewalls can't filter traffic at a VM's NICs"
+command -v nft >/dev/null 2>&1 || apt_install nftables || warn "Could not install nftables: VM firewalls can't filter traffic at a VM's NICs"
 # Lets a VM keep its open connections when its rules first go on at its NICs.
-command -v conntrack >/dev/null 2>&1 || apt-get install -y -qq conntrack || warn "Could not install conntrack: a VM's open connections may drop when its rules are first applied"
+command -v conntrack >/dev/null 2>&1 || apt_install conntrack || warn "Could not install conntrack: a VM's open connections may drop when its rules are first applied"
 log "System packages verified"
+
+# ─── The boot image ──────────────────────────────────────────────────────────
+heal_initramfs
 
 # ─── Storage directories (idempotent) ────────────────────────────────────────
 STORAGE_ROOT="${STORAGE_ROOT:-/var/lib/virtpilot}"
@@ -220,23 +308,57 @@ if [[ -f "${ENV_FILE}" ]] && ! grep -q '^TRUST_PROXY=' "${ENV_FILE}"; then
   fi
 fi
 
-# ─── Dependencies ─────────────────────────────────────────────────────────────
-# Run npm as the service user so installed packages match the runtime owner.
-# Use `npm ci` when a lockfile is present so the lockfile is treated as
-# authoritative — refuses to install if package.json drifts from the lock.
-SERVICE_USER="${SERVICE_USER:-virtpilot}"
-info "Installing npm dependencies (as ${SERVICE_USER})..."
-if [[ -f package-lock.json ]]; then
-  sudo -u "${SERVICE_USER}" npm ci --no-fund --no-audit
-else
-  sudo -u "${SERVICE_USER}" npm install --no-fund --no-audit
+# ─── Node.js ──────────────────────────────────────────────────────────────────
+# Installs from before 2.18.0 have Node.js 20, which has had no security fixes since April 2026.
+# VirtPilot runs on both, so a host that can't get the new one stays on the old, and says so.
+NODE_MAJOR=24
+NODE_LIST=/etc/apt/sources.list.d/nodesource.list
+node_major() { node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
+
+get_node() {
+  local waited=0 said key=/etc/apt/keyrings/nodesource.gpg
+  mkdir -p /etc/apt/keyrings
+  # Beside the one in use, which would be left empty if this fails.
+  if ! curl -fsSL --max-time 60 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o "${key}.new"; then
+    rm -f "${key}.new"
+    return 1
+  fi
+  mv -f "${key}.new" "${key}"
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" > "${NODE_LIST}"
+  # Of this list alone, so that trouble with another one doesn't keep the old Node.js here.
+  until said="$(LC_ALL=C apt-get -o Dir::Etc::sourcelist="${NODE_LIST}" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 update -qq 2>&1)"; do
+    if [[ "${said}" != *"Could not get lock"* || "${waited}" -ge 600 ]]; then
+      echo "${said}" >&2
+      return 1
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  # needrestart would restart VirtPilot in the middle of its own upgrade, with the new Node.js and
+  # modules built for the old one.
+  NEEDRESTART_SUSPEND=1 apt_install nodejs || return 1
+  (( $(node_major) >= NODE_MAJOR ))
+}
+
+if (( $(node_major) < 22 )); then
+  NODE_WAS="$(node --version 2>/dev/null || echo none)"
+  LIST_WAS="$(cat "${NODE_LIST}" 2>/dev/null || true)"
+  info "Moving from Node.js ${NODE_WAS} to ${NODE_MAJOR}, as ${NODE_WAS%%.*} gets no security fixes any more..."
+  if get_node; then
+    log "Node.js $(node --version) installed"
+  else
+    if [[ -n "${LIST_WAS}" ]]; then echo "${LIST_WAS}" > "${NODE_LIST}"; else rm -f "${NODE_LIST}"; fi
+    warn "Could not install Node.js ${NODE_MAJOR}, so VirtPilot stays on ${NODE_WAS} for now. Its next upgrade tries again."
+  fi
 fi
+
+# ─── Dependencies and build ───────────────────────────────────────────────────
+# As the service user, so what npm installs belongs to the one who runs it.
+SERVICE_USER="${SERVICE_USER:-virtpilot}"
+info "Installing npm dependencies and building VirtPilot (as ${SERVICE_USER})..."
+bash scripts/build.sh "${SERVICE_USER}" 2>&1
 # Re-fix ownership in case anything was created as root.
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/node_modules" "${INSTALL_DIR}/packages" 2>/dev/null || true
-
-# ─── Build ────────────────────────────────────────────────────────────────────
-info "Building VirtPilot..."
-sudo -u "${SERVICE_USER}" npm run build 2>&1
 log "Build complete"
 
 # ─── Heal systemd unit (idempotent) ──────────────────────────────────────────
@@ -284,20 +406,41 @@ fi
 # ever been running failed with EACCES (libvirt's dynamic_ownership had
 # chowned the disk to libvirt-qemu mode 0600). Add the missing rule if absent.
 SUDOERS_FILE="/etc/sudoers.d/virtpilot"
+# change_sudoers <rule to add> [sed script for the others]   On a copy, which takes its place once
+# visudo has read it: with a mistake in the file sudo refuses VirtPilot everything.
+change_sudoers() {
+  local copy
+  # sudo passes over a name with a dot in it.
+  copy="$(mktemp /etc/sudoers.d/.virtpilot.XXXXXX)"
+  # An editor may have left the last line without its end.
+  { awk 1 "${SUDOERS_FILE}" | sed "${2:-}"; echo "$1"; } > "${copy}"
+  chmod 0440 "${copy}"
+  if visudo -cf "${copy}" >/dev/null; then
+    mv -f "${copy}" "${SUDOERS_FILE}"
+    log "Sudoers rules updated"
+  else
+    rm -f "${copy}"
+    warn "${SUDOERS_FILE} was left as it is, because of the mistake in it above. It needs this line: $1"
+  fi
+}
 if [[ -f "${SUDOERS_FILE}" ]] && ! grep -q 'libvirt-qemu.*qemu-img' "${SUDOERS_FILE}"; then
   info "Adding qemu-img sudoers rule (backups of running VMs)"
-  echo "${SERVICE_USER} ALL=(libvirt-qemu) NOPASSWD: /usr/bin/qemu-img" >> "${SUDOERS_FILE}"
-  chmod 0440 "${SUDOERS_FILE}"
-  visudo -cf "${SUDOERS_FILE}" >/dev/null
-  log "Sudoers rules healed"
+  change_sudoers "${SERVICE_USER} ALL=(libvirt-qemu) NOPASSWD: /usr/bin/qemu-img"
+fi
+# 2.18.0: the host's packages are upgraded in a unit of their own, which keeps its name after a
+# failure until it is reset. The rule for apt-get goes: see the initramfs above for what it did.
+if [[ -f "${SUDOERS_FILE}" ]] && ! grep -q 'reset-failed virtpilot-apt.service' "${SUDOERS_FILE}"; then
+  change_sudoers "${SERVICE_USER} ALL=(root) NOPASSWD: /bin/systemctl reset-failed virtpilot-apt.service, /usr/bin/systemctl reset-failed virtpilot-apt.service" \
+    '/NOPASSWD: \/usr\/bin\/apt-get -y upgrade$/d'
 fi
 
 # The libvirt hook that puts a VM's firewall in place as it starts. It needs to know where the rules
 # are, which is the one thing it reads from .env, and it reads it rather than running it.
 install_firewall_hook() {
   local env="${INSTALL_DIR}/packages/backend/.env" dir root tmp
-  dir="$(grep -m1 '^CLOUD_INIT_DIR=' "${env}" 2>/dev/null | cut -d= -f2-)"
-  root="$(grep -m1 '^STORAGE_ROOT=' "${env}" 2>/dev/null | cut -d= -f2-)"
+  # Either may be missing, which is no reason to stop.
+  dir="$(sed -n '/^CLOUD_INIT_DIR=/{s///p;q}' "${env}" 2>/dev/null || true)"
+  root="$(sed -n '/^STORAGE_ROOT=/{s///p;q}' "${env}" 2>/dev/null || true)"
   dir="${dir:-${root:-/var/lib/virtpilot}/cloud-init}"
   [[ "${dir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || { warn "CLOUD_INIT_DIR is not a plain path, so the firewall hook was not installed"; return 0; }
   install -d -m 0755 /etc/libvirt/hooks/qemu.d
@@ -338,12 +481,13 @@ chmod 0755 "${INSTALL_DIR}/update.sh" 2>/dev/null || true
 
 # ─── Restart service ──────────────────────────────────────────────────────────
 info "Restarting service..."
-systemctl restart virtpilot
-
-sleep 2
-if systemctl is-active --quiet virtpilot; then
+trap - EXIT
+# Written first, as the new version looks for it when it starts.
+echo "${SOURCE_VERSION}" > "${FINISHED_FILE}"
+if systemctl restart virtpilot && sleep 2 && systemctl is-active --quiet virtpilot; then
   log "VirtPilot restarted successfully"
 else
+  rm -f "${FINISHED_FILE}"
   warn "Service may not have started cleanly. Check: journalctl -u virtpilot -n 30"
   exit 1
 fi

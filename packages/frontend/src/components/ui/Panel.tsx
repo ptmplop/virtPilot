@@ -28,9 +28,11 @@ export function PanelHeader({
   return (
     <div className={cn('panel-head', className)}>
       {icon && <span className="flex shrink-0 text-muted-foreground">{icon}</span>}
-      <div className="flex min-w-0 items-baseline gap-2.5">
-        <h3 className="panel-title shrink-0">{title}</h3>
-        {meta && <span className="panel-meta min-w-0 truncate">{meta}</span>}
+      {/* Room for the title comes first: where it and the actions don't fit on a line, the actions
+          take the next one. What the meta doesn't get, it goes without. */}
+      <div className="flex min-w-0 flex-[1_1_min-content] items-baseline gap-2.5">
+        <h3 className="panel-title shrink-0 whitespace-nowrap">{title}</h3>
+        {meta && <span className="panel-meta w-0 flex-1 truncate">{meta}</span>}
       </div>
       {actions && <div className="ml-auto flex shrink-0 items-center gap-2">{actions}</div>}
     </div>
@@ -62,9 +64,9 @@ export function Stat({
   tone?: 'ok' | 'warn' | 'danger' | 'muted';
   className?: string;
 }) {
-  // A value still on its way ("…") is muted like any other placeholder, not set in full ink.
+  // A value still on its way ("…"), or that can't be had, is muted like any other placeholder.
   const toneClass =
-    value === '…' ? 'text-muted-foreground'
+    value === '…' || value === 'Unknown' ? 'text-muted-foreground'
     : tone === 'ok' ? 'text-emerald-700 dark:text-emerald-300'
     : tone === 'warn' ? 'text-amber-700 dark:text-amber-300'
     : tone === 'danger' ? 'text-red-700 dark:text-red-300'

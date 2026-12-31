@@ -119,31 +119,31 @@ export function parseLspciNames(out: string): Map<string, { vendorName?: string;
   return names;
 }
 
-async function scanPci(): Promise<PciFacts[]> {
-  const base = '/sys/bus/pci/devices';
-  const addresses = (await listDir(base)).filter((n) => PCI_ADDR_RE.test(n)).sort();
+const PCI_DEVICES = '/sys/bus/pci/devices';
+
+/** What a PCI function is, which stays while it is there, as opposed to who has it. */
+type PciIdentity = Omit<PciFacts, 'driver' | 'sriovNumVfs' | 'driverOverride'>;
+
+async function identify(addresses: readonly string[]): Promise<PciIdentity[]> {
   const lspci = await runSafe('lspci', ['-D', '-vmm', '-nn'], { timeout: 15_000 });
   const names = lspci ? parseLspciNames(lspci) : new Map();
 
-  return Promise.all(addresses.map(async (address): Promise<PciFacts> => {
-    const dir = path.join(base, address);
-    const [cls, vendor, device, subVendor, subDevice, driver, group, bootVga, reset, total, num, physfn, numa, resource, override, real] =
+  return Promise.all(addresses.map(async (address): Promise<PciIdentity> => {
+    const dir = path.join(PCI_DEVICES, address);
+    const [cls, vendor, device, subVendor, subDevice, group, bootVga, reset, total, physfn, numa, resource, real] =
       await Promise.all([
         readText(path.join(dir, 'class')),
         readText(path.join(dir, 'vendor')),
         readText(path.join(dir, 'device')),
         readText(path.join(dir, 'subsystem_vendor')),
         readText(path.join(dir, 'subsystem_device')),
-        linkBase(path.join(dir, 'driver')),
         linkBase(path.join(dir, 'iommu_group')),
         readText(path.join(dir, 'boot_vga')),
         readText(path.join(dir, 'reset_method')),
         readText(path.join(dir, 'sriov_totalvfs')),
-        readText(path.join(dir, 'sriov_numvfs')),
         linkBase(path.join(dir, 'physfn')),
         readText(path.join(dir, 'numa_node')),
         readText(path.join(dir, 'resource')),
-        readText(path.join(dir, 'driver_override')),
         realPath(dir),
       ]);
 
@@ -169,22 +169,39 @@ async function scanPci(): Promise<PciFacts[]> {
       subsystemDeviceId: hexId(subDevice, 4),
       vendorName: name?.vendorName,
       deviceName: name?.deviceName,
-      driver,
       iommuGroup: intOrUndefined(group),
       bootVga: bootVga === undefined ? undefined : bootVga === '1',
       resetMethods: reset === undefined ? undefined : reset.split(/\s+/).filter(Boolean),
       sriovTotalVfs: intOrUndefined(total),
-      sriovNumVfs: intOrUndefined(num),
       physfn: physfn && PCI_ADDR_RE.test(physfn) ? physfn : undefined,
       numaNode: numaNode !== undefined && numaNode >= 0 ? numaNode : undefined,
       memoryBars: parseBarSizes(resource),
-      driverOverride: override && override !== '(null)' ? override : undefined,
       headerType,
       // What VFIO exempts from group checks: bridges by header type, not by class. An LPC or host
       // bridge (class 06, header type 0) still counts as an endpoint.
       isBridge: headerType === undefined ? classCode.startsWith('0604') : headerType === 1 || headerType === 2,
       parent: chain.length >= 2 ? chain[chain.length - 2] : undefined,
     };
+  }));
+}
+
+// A server has 200 functions and more, and an open page asks every few seconds. Reading all there
+// is to know of each took a second of processor time, nearly all of it for what can't have changed.
+let identities: { at: number; of: string; facts: Promise<PciIdentity[]> } | null = null;
+const IDENTITIES_MS = 5 * 60_000;
+
+async function scanPci(fresh: boolean): Promise<PciFacts[]> {
+  const addresses = (await listDir(PCI_DEVICES)).filter((n) => PCI_ADDR_RE.test(n)).sort();
+  const of = addresses.join();
+  if (fresh || identities?.of !== of || Date.now() - identities.at > IDENTITIES_MS) identities = { at: Date.now(), of, facts: identify(addresses) };
+  return Promise.all((await identities.facts).map(async (identity): Promise<PciFacts> => {
+    const dir = path.join(PCI_DEVICES, identity.address);
+    const [driver, num, override] = await Promise.all([
+      linkBase(path.join(dir, 'driver')),
+      identity.sriovTotalVfs === undefined ? undefined : readText(path.join(dir, 'sriov_numvfs')),
+      readText(path.join(dir, 'driver_override')),
+    ]);
+    return { ...identity, driver, sriovNumVfs: intOrUndefined(num), driverOverride: override && override !== '(null)' ? override : undefined };
   }));
 }
 
@@ -412,7 +429,7 @@ async function readJournal(): Promise<string[]> {
   return out.split('\n').map((l) => l.trim()).filter(Boolean).slice(-60);
 }
 
-export async function scanHost(): Promise<HostFacts> {
+async function scanHost(fresh: boolean): Promise<HostFacts> {
   const kernel = (await readText('/proc/sys/kernel/osrelease')) ?? 'unknown';
   const cmdline = (await readText('/proc/cmdline')) ?? '';
   const [cpu, kvm, dmar, ivrs, groups, interrupts, unsafe, vfioPci, journal, meminfo, arc, pci, usb, block, net, drm] =
@@ -428,7 +445,7 @@ export async function scanHost(): Promise<HostFacts> {
       readJournal(),
       readText('/proc/meminfo'),
       readZfsArcReclaimableKb(),
-      scanPci(),
+      scanPci(fresh),
       scanUsb(),
       scanBlock(),
       scanNet(),
@@ -461,14 +478,16 @@ export async function scanHost(): Promise<HostFacts> {
 let cached: { at: number; facts: Promise<HostFacts> } | null = null;
 const CACHE_MS = 3_000;
 
-/** After anything that changes drivers or devices: the next read scans again. */
+/** After anything that changes drivers or devices: the next read scans again, all of it. */
 export function invalidateHostFacts(): void {
   cached = null;
+  identities = null;
 }
 
+/** `force` for whatever a decision hangs on: nothing in it is then remembered from before. */
 export function getHostFacts(force = false): Promise<HostFacts> {
   if (!force && cached && Date.now() - cached.at < CACHE_MS) return cached.facts;
-  const facts = scanHost();
+  const facts = scanHost(force);
   cached = { at: Date.now(), facts };
   facts.catch(() => { if (cached?.facts === facts) cached = null; });
   return facts;

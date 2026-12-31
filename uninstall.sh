@@ -37,6 +37,7 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_USER="virtpilot"
 PUBLIC_PORT=3001
 BACKEND_PORT=3002
+DATA_DIR="/var/lib/virtpilot"
 
 # ─── Flags ────────────────────────────────────────────────────────────────────
 ASSUME_YES=0
@@ -57,7 +58,7 @@ Options:
   -y, --yes              Skip the confirmation prompt
   --remove-install-dir   Also delete the project directory (${INSTALL_DIR})
   --purge-deps           Also purge apt packages installed by install.sh
-                         (qemu-kvm, libvirt-daemon-system, nginx, swtpm, ovmf, ...)
+                         (QEMU, libvirt, nginx, swtpm, ovmf, ...)
   -h, --help             Show this help
 HELP
       exit 0
@@ -66,15 +67,146 @@ HELP
   esac
 done
 
+# ─── Before anything is touched ───────────────────────────────────────────────
+# This script's own folder, which is somebody's home if they downloaded it there.
+if [[ ${REMOVE_INSTALL_DIR} -eq 1 && ! ( -f "${INSTALL_DIR}/install.sh" && -f "${INSTALL_DIR}/packages/backend/package.json" ) ]]; then
+  die "${INSTALL_DIR} is not VirtPilot's folder, so it won't be deleted. Run the uninstall.sh inside VirtPilot's folder, usually /usr/local/virtpilot."
+fi
+
+# Without libvirt the VMs would stay, some running, with their disks deleted from under them.
+if command -v virsh >/dev/null 2>&1 && compgen -G "${DATA_DIR}/vms/*" >/dev/null \
+   && ! timeout 120 virsh -c qemu:///system list >/dev/null 2>&1; then
+  die "libvirt is not answering, so VirtPilot's VMs can't be removed. Nothing has been changed. See 'systemctl status libvirtd', then run this again."
+fi
+
+# A volume mounted inside the data folder, such as a NAS share for the backups, is not VirtPilot's
+# to empty: it may well hold other things. Neither is a storage directory somewhere else.
+VOLUMES=()
+# The folder may be a link to a bigger disk, and what is mounted is listed by where it really is.
+DATA_REAL="$(readlink -f "${DATA_DIR}" || echo "${DATA_DIR}")"
+while read -r _ _ _ _ target _; do
+  # Not from findmnt, which shows a tab or a letter with an accent as something else. Here a space is \040.
+  target="$(printf '%b' "${target//\\/\\0}")"
+  [[ "${target}" == "${DATA_REAL}"/* ]] && VOLUMES+=("${DATA_DIR}${target#"${DATA_REAL}"}")
+done < /proc/self/mountinfo
+
+# A path as it is under ${DATA_DIR}, whichever way it is written.
+in_data_dir() {
+  if [[ "$1/" == "${DATA_REAL}"/* ]]; then printf '%s\n' "${DATA_DIR}${1#"${DATA_REAL}"}"; else printf '%s\n' "$1"; fi
+}
+goes_with_data_dir() {
+  local volume dir
+  dir="$(in_data_dir "$1")"
+  [[ "${dir}/" == "${DATA_DIR}"/* ]] || return 1
+  for volume in "${VOLUMES[@]}"; do
+    [[ "${dir}/" == "${volume}"/* ]] && return 1
+  done
+  return 0
+}
+
+STAYS=("${VOLUMES[@]}")
+while IFS= read -r dir; do
+  [[ -z "${dir}" ]] || goes_with_data_dir "${dir}" || [[ " ${STAYS[*]} " == *" ${dir} "* ]] || STAYS+=("${dir}")
+done < <(
+  node -e '
+    const db = require(process.argv[1])(process.argv[2], { readonly: true });
+    for (const { path } of db.prepare("SELECT path FROM storage_dirs").all()) console.log(path);
+  ' "${INSTALL_DIR}/node_modules/better-sqlite3" "${DATA_DIR}/virtpilot.db" 2>/dev/null
+  sed -n 's/^BACKUP_ROOT=//p' "${INSTALL_DIR}/packages/backend/.env" 2>/dev/null
+)
+
+# A disk is only what has changed since the template it was made from, and nothing without it. So what
+# a disk that stays is built on stays too: one on such a volume, or one of a VM that isn't VirtPilot's.
+# From the image's own header, as qemu-img would open whatever that names.
+image_under() {
+  local head at under
+  head="$(od -An -v -tx1 -N20 "$1" | tr -d ' \n')"
+  [[ "${head}" =~ ^514649fb[0-9a-f]{32}$ ]] || return 1
+  at=$((16#${head:16:16}))
+  [[ ${at} -gt 0 ]] || return 1
+  under="$(tail -c "+$((at + 1))" "$1" | head -c "$((16#${head:32:8}))")"
+  [[ "${under}" == /* ]] || under="$(dirname "$1")/${under}"
+  realpath -ms "${under}"
+}
+built_on_in_data_dir() {
+  local image depth
+  for image in "$@"; do
+    for ((depth = 0; depth < 50; depth++)); do
+      image="$(image_under "${image}")" || break
+      goes_with_data_dir "${image}" && [[ -e "${image}" ]] && in_data_dir "${image}"
+    done
+  done
+}
+# VirtPilot's own record of its VMs, or a hard disk under /var/lib/virtpilot/, or a cloud-init seed
+# from there, whatever device it is attached as. The record is what finds a VM installed from an ISO
+# onto a storage directory elsewhere: it has neither of the others, and was left without its network
+# and its UEFI settings (before 2.18.0). A hand-made VM merely booting an ISO out of our isos/
+# directory must not match.
+is_ours() {
+  local uuid device source
+  uuid="$(virsh -c qemu:///system domuuid "$1" 2>/dev/null | tr -d '[:space:]')"
+  [[ -n "${uuid}" ]] && grep -qsF "\"${uuid}\"" "${DATA_DIR}/vm-metadata.json" && return 0
+  while read -r _ device _ source; do
+    [[ "${source}" == "${DATA_DIR}"/cloud-init/* ]] && return 0
+    [[ "${device}" == "disk" && "${source}" == "${DATA_DIR}"/* ]] && return 0
+  done < <(virsh -c qemu:///system domblklist --details "$1" 2>/dev/null | tail -n +3)
+  return 1
+}
+OTHER_VM_DISKS=()
+while IFS= read -r dom; do
+  [[ -z "${dom}" ]] && continue
+  while read -r type device _target source; do
+    [[ "${type}" == "file" && "${device}" == "disk" ]] && ! goes_with_data_dir "${source}" && OTHER_VM_DISKS+=("${source}")
+  done < <(virsh -c qemu:///system domblklist --details "${dom}" 2>/dev/null | tail -n +3)
+done < <(virsh -c qemu:///system list --all --name 2>/dev/null)
+NEEDED=()
+SILENT=0
+FOUND="$(mktemp)"
+(
+  shopt -s nullglob
+  built_on_in_data_dir "${OTHER_VM_DISKS[@]}"
+  for dir in "${STAYS[@]}"; do built_on_in_data_dir "${dir}"/vms/*/*.qcow2; done
+  echo "all looked at"
+) > "${FOUND}" 2>/dev/null < /dev/null &
+# On its own, as a share whose server is away holds up whoever looks at it, for ever on NFS.
+for _ in {1..120}; do kill -0 $! 2>/dev/null || break; sleep 0.25; done
+mapfile -t NEEDED < <(grep '^/' "${FOUND}" | sort -u)
+if [[ "$(tail -n 1 "${FOUND}")" != "all looked at" ]]; then
+  SILENT=1
+  [[ -d "${DATA_DIR}/templates" ]] && NEEDED+=("${DATA_DIR}/templates")
+fi
+rm -f "${FOUND}"
+
+# libvirt can't stop a VM whose disk doesn't answer, and waits with it: for ever on NFS, and with half
+# of VirtPilot removed. Any answer will do, an error too.
+answers() {
+  dd if="$1" bs=4096 count=1 iflag=direct > /dev/null 2>&1 < /dev/null &
+  for _ in {1..20}; do kill -0 $! 2>/dev/null || return 0; sleep 0.25; done
+  return 1
+}
+if [[ ${SILENT} -eq 1 ]]; then
+  STUCK=()
+  while IFS= read -r dom; do
+    [[ -z "${dom}" ]] && continue
+    is_ours "${dom}" || continue
+    while read -r type device _target source; do
+      [[ "${type}" == "file" && "${device}" == "disk" ]] || continue
+      answers "${source}" || { STUCK+=("${dom}"); break; }
+    done < <(virsh -c qemu:///system domblklist --details "${dom}" 2>/dev/null | tail -n +3)
+  done < <(virsh -c qemu:///system list --name 2>/dev/null)
+  if [[ ${#STUCK[@]} -gt 0 ]]; then
+    die "The storage under these running VMs is not answering, so they can't be stopped: $(printf '%s, ' "${STUCK[@]}" | sed 's/, $//'). Nothing has been changed. Bring the storage back, or restart this host without it, and run this again."
+  fi
+fi
+
 # ─── Confirmation ─────────────────────────────────────────────────────────────
 echo -e "${YELLOW}This will remove:${NC}"
 echo "  • virtpilot systemd service and unit file"
 echo "  • All libvirt networks named virtpilot-* (defined by VirtPilot)"
-echo "  • Libvirt VMs created by VirtPilot (a hard disk under /var/lib/virtpilot/,"
-echo "    or a cloud-init seed from /var/lib/virtpilot/cloud-init/) - the domain"
-echo "    and those disk images only; disks stored elsewhere are kept"
+echo "  • Every VM made with VirtPilot, running or not, and its disks under ${DATA_DIR}"
 echo "  • VXLAN tunnels (interfaces named vpx*) and managed bridges (vp<N>)"
-echo "  • iptables VP-IN-* / VP-OUT-* / VP-VXLAN chains and the nftables table bridge virtpilot"
+echo "  • VMs' firewall rules and port forwards (iptables VP-* chains and virtpilot-* rules,"
+echo "    and the nftables table bridge virtpilot)"
 echo "  • The libvirt hook /etc/libvirt/hooks/qemu.d/virtpilot-firewall"
 echo "  • /etc/nginx/sites-{available,enabled}/virtpilot"
 echo "  • UFW rules for ports ${PUBLIC_PORT}/${BACKEND_PORT}"
@@ -85,7 +217,22 @@ echo "  • The ${SERVICE_USER} system user"
 echo "  • /var/lib/virtpilot and everything inside it (VM disks, ISOs, templates,"
 echo "    cloud-init seeds, backups, TLS cert)"
 [[ ${REMOVE_INSTALL_DIR} -eq 1 ]] && echo "  • The install directory ${INSTALL_DIR}"
-[[ ${PURGE_DEPS} -eq 1 ]]        && echo "  • apt packages: qemu-kvm, libvirt-*, virtinst, ovmf, swtpm*, genisoimage, bridge-utils, nginx"
+[[ ${PURGE_DEPS} -eq 1 ]]        && echo "  • apt packages: qemu-*, libvirt-*, virtinst, ovmf, swtpm*, genisoimage, nginx"
+[[ ${PURGE_DEPS} -eq 1 ]]        && echo "    (not from under other VMs or websites on this host)"
+if [[ ${#STAYS[@]} -gt 0 ]]; then
+  echo ""
+  echo -e "${YELLOW}This stays as it is, with the VM disks, templates, ISOs and backups on it:${NC}"
+  printf '  • %s\n' "${STAYS[@]}"
+fi
+if [[ ${SILENT} -eq 1 && ${#NEEDED[@]} -gt 0 ]]; then
+  echo ""
+  echo -e "${YELLOW}Not all of that is answering, so which templates the disks on it are built on can't be told.${NC}"
+  echo "  • ${DATA_DIR}/templates stays, with everything in it"
+elif [[ ${#NEEDED[@]} -gt 0 ]]; then
+  echo ""
+  echo -e "${YELLOW}So does this, as a disk that stays is built on it and can't be read without:${NC}"
+  printf '  • %s\n' "${NEEDED[@]}"
+fi
 echo ""
 
 if [[ ${ASSUME_YES} -ne 1 ]]; then
@@ -109,60 +256,46 @@ if [[ -f /etc/systemd/system/virtpilot.service ]]; then
 fi
 
 # ─── 2. Remove VMs created by VirtPilot ───────────────────────────────────────
-# Identification and deletion are deliberately two different tests.
+# Identification (is_ours) and deletion are deliberately two different tests.
 #
-# Identification: a VirtPilot VM either has a hard disk under /var/lib/virtpilot/
-# or carries its cloud-init seed from /var/lib/virtpilot/cloud-init/. The seed
-# marker is scoped to that prefix specifically, NOT the whole tree — a hand-made
-# VM merely booting an ISO out of our isos/ directory must not match. Since v2.2
-# a VM's primary disk can live on a registered storage dir at an arbitrary path
-# (e.g. /mnt/nfs/vms/<uuid>/disk.qcow2), so "has a qualifying disk" alone would
-# skip it — and step 10 would then delete the seed ISO out from under a domain
-# left defined but unbootable, exactly what this uninstaller exists to prevent.
-#
-# Deletion: only the disks we actually collected under /var/lib/virtpilot/.
-# Never --remove-all-storage; out-of-tree disks stay on disk and are reported so
-# the operator can reclaim the space themselves.
+# Deletion: only the disks that go with /var/lib/virtpilot/. Never
+# --remove-all-storage; the rest stay and are reported so the operator can
+# reclaim the space themselves.
 MANAGED_BRIDGES=()
 if command -v virsh >/dev/null 2>&1; then
   info "Looking for VMs created by VirtPilot..."
   while IFS= read -r dom; do
     [[ -z "$dom" ]] && continue
+    is_ours "$dom" || continue
     # domblklist --details gives us "Type Device Target Source" per block
-    # device, which is far less error-prone than parsing dumpxml. If it fails
-    # for any reason we collect nothing and skip the domain — leaving a VM
-    # behind is the safe failure mode here.
+    # device, which is far less error-prone than parsing dumpxml.
     VP_DISKS=()
     OTHER_DISKS=()
-    IS_VP=false
     while read -r _type device _target source; do
-      [[ -z "$source" || "$source" == "-" ]] && continue
-      # The cloud-init seed is the marker, whatever device it is attached as.
-      [[ "$source" == /var/lib/virtpilot/cloud-init/* ]] && IS_VP=true
-      [[ "$device" == "disk" ]] || continue
-      if [[ "$source" == /var/lib/virtpilot/* ]]; then
+      [[ "$device" == "disk" && -n "$source" && "$source" != "-" ]] || continue
+      if goes_with_data_dir "$source"; then
         VP_DISKS+=("$source")
       else
         OTHER_DISKS+=("$source")
       fi
     done < <(virsh -c qemu:///system domblklist --details "$dom" 2>/dev/null | tail -n +3)
-    [[ "${IS_VP}" == false && ${#VP_DISKS[@]} -eq 0 ]] && continue
 
     info "  Removing VM: $dom (${#VP_DISKS[@]} disk(s))"
-    virsh -c qemu:///system destroy "$dom" 2>/dev/null || true
-    # --nvram drops the per-domain UEFI vars file. Deliberately no
-    # --remove-all-storage: that deletes every disk libvirt knows about,
-    # including ones the installer never created. Fall back without --nvram in
-    # case the libvirt build doesn't support it.
-    virsh -c qemu:///system undefine --nvram "$dom" 2>/dev/null \
-      || virsh -c qemu:///system undefine "$dom" 2>/dev/null || true
+    virsh -c qemu:///system destroy "$dom" >/dev/null 2>&1 || true
+    # --nvram drops the per-domain UEFI vars file, and libvirt refuses a VM with snapshots,
+    # checkpoints of incremental backups or a saved state without the others: such VMs stayed
+    # defined with their disks gone (before 2.18.0). Deliberately no --remove-all-storage: that
+    # deletes every disk libvirt knows about, including ones the installer never created.
+    if ! said="$(virsh -c qemu:///system undefine --nvram --managed-save --snapshots-metadata --checkpoints-metadata "$dom" 2>&1 >/dev/null)"; then
+      warn "  $dom is still defined: ${said//$'\n'/ }"
+    fi
     if [[ ${#VP_DISKS[@]} -gt 0 ]]; then
       for disk in "${VP_DISKS[@]}"; do
-        rm -f "$disk"
+        printf '%s\n' "${NEEDED[@]}" | grep -qxF -- "$(in_data_dir "${disk}")" || rm -f "$disk"
       done
     fi
     if [[ ${#OTHER_DISKS[@]} -gt 0 ]]; then
-      warn "  $dom had disk(s) outside /var/lib/virtpilot - left in place, remove manually if unwanted:"
+      warn "  $dom had disk(s) on other storage - left in place, remove manually if unwanted:"
       for disk in "${OTHER_DISKS[@]}"; do
         warn "    ${disk}"
       done
@@ -197,9 +330,9 @@ if command -v virsh >/dev/null 2>&1; then
     [[ -z "$net" ]] && continue
     if [[ "$net" == virtpilot-* ]]; then
       info "  Removing network: $net"
-      virsh -c qemu:///system net-destroy "$net" 2>/dev/null || true
-      virsh -c qemu:///system net-autostart --disable "$net" 2>/dev/null || true
-      virsh -c qemu:///system net-undefine "$net" 2>/dev/null || true
+      virsh -c qemu:///system net-destroy "$net" >/dev/null 2>&1 || true
+      virsh -c qemu:///system net-autostart --disable "$net" >/dev/null 2>&1 || true
+      virsh -c qemu:///system net-undefine "$net" >/dev/null 2>&1 || true
     fi
   done < <(virsh -c qemu:///system net-list --all --name 2>/dev/null)
 fi
@@ -222,21 +355,23 @@ for br in "${MANAGED_BRIDGES[@]}"; do
   ip link delete "${br}" 2>/dev/null || warn "Could not remove the bridge ${br}"
 done
 
-# ─── 4. Remove iptables VP-* chains ───────────────────────────────────────────
+# ─── 4. Remove the iptables rules ─────────────────────────────────────────────
 # The backend creates VP-IN-{vm} / VP-OUT-{vm} / VP-VXLAN chains and references
-# them from built-in chains (FORWARD, INPUT). Atomic approach: dump the ruleset,
-# strip every line that mentions one (chain declarations, rules inside them, and
-# -j references), then restore. Cleaner than chasing -D rule-by-rule.
+# them from built-in chains (FORWARD, INPUT), and tags each port forward's rules
+# with a comment, virtpilot-{id}. Atomic approach: dump the ruleset, strip every
+# line that is one of these (chain declarations, rules inside them, and -j
+# references), then restore. Cleaner than chasing -D rule-by-rule.
+OUR_RULES='VP-(IN-|OUT-|VXLAN)|--comment "?virtpilot-'
 if command -v iptables >/dev/null 2>&1 \
-   && iptables-save 2>/dev/null | grep -qE 'VP-(IN-|OUT-|VXLAN)'; then
-  info "Removing VirtPilot iptables chains..."
+   && iptables-save 2>/dev/null | grep -qE "${OUR_RULES}"; then
+  info "Removing VirtPilot iptables rules..."
   TMP_RULES="$(mktemp)"
-  if iptables-save 2>/dev/null | grep -vE 'VP-(IN-|OUT-|VXLAN)' > "${TMP_RULES}"; then
+  if iptables-save 2>/dev/null | grep -vE "${OUR_RULES}" > "${TMP_RULES}"; then
     iptables-restore < "${TMP_RULES}" 2>/dev/null \
       || warn "iptables-restore failed; check iptables-save manually"
   fi
   rm -f "${TMP_RULES}"
-  log "iptables VP-* chains removed"
+  log "VMs' firewall rules and port forwards removed"
 fi
 
 # ─── 5. nginx site ────────────────────────────────────────────────────────────
@@ -297,9 +432,45 @@ if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
 fi
 
 # ─── 10. /var/lib/virtpilot ───────────────────────────────────────────────────
-if [[ -d /var/lib/virtpilot ]]; then
-  rm -rf /var/lib/virtpilot
-  log "Removed /var/lib/virtpilot"
+# All but the volumes mounted inside it, and what disks that stay are built on. rm's own two options are
+# only the second net, as they don't notice a folder of the same disk mounted there with "bind". Names are
+# compared before anything is looked at: a share whose server is away would hold this up for ever.
+remove_the_rest() {
+  local entry kept holds_one
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    holds_one=0
+    for kept in "${VOLUMES[@]}" "${NEEDED[@]}"; do
+      [[ "${kept}" == "${entry}" ]] && continue 2
+      [[ "${kept}" == "${entry}"/* ]] && holds_one=1
+    done
+    if [[ ${holds_one} -eq 1 ]]; then
+      # What a link leads to is in another folder, and isn't gone through.
+      [[ -L "${entry}" ]] || remove_the_rest "${entry}"
+    elif [[ -e "${entry}" || -L "${entry}" ]]; then
+      rm -rf --one-file-system --preserve-root=all "${entry}"
+    fi
+  done
+  rmdir "$1" 2>/dev/null || true
+}
+if [[ -d "${DATA_DIR}" ]]; then
+  remove_the_rest "${DATA_DIR}"
+  if [[ ! -d "${DATA_DIR}" ]]; then
+    log "Removed ${DATA_DIR}"
+  elif [[ $((${#VOLUMES[@]} + ${#NEEDED[@]})) -gt 0 ]]; then
+    log "Removed ${DATA_DIR}, except what is named above"
+  else
+    log "Emptied ${DATA_DIR}"
+  fi
+  # The user they belonged to is gone, and with its group the way QEMU got at them: a VM that isn't
+  # VirtPilot's may still have a disk on one.
+  QEMU_GROUP="$(id -gn libvirt-qemu 2>/dev/null || echo root)"
+  for kept in "${NEEDED[@]}"; do
+    chown -R "root:${QEMU_GROUP}" "${kept}" && chmod -R u=rwX,g=rX,o= "${kept}"
+    while [[ "${kept}" == "${DATA_DIR}"/* ]]; do
+      kept="$(dirname "${kept}")"
+      chown root:root "${kept}" && chmod 0711 "${kept}"
+    done
+  done
 fi
 
 # ─── VM firewalls across a bridge ─────────────────────────────────────────────
@@ -323,6 +494,8 @@ fi
 git config --global --unset-all safe.directory "${INSTALL_DIR}" 2>/dev/null || true
 
 # ─── 13. (optional) Remove the install directory ──────────────────────────────
+# Left by scripts/build.sh if the host went down in the middle of it.
+rm -rf "$(dirname "${INSTALL_DIR}")/.virtpilot-build"
 if [[ ${REMOVE_INSTALL_DIR} -eq 1 && -d "${INSTALL_DIR}" ]]; then
   # cd out before rm — bash holds this script open, but rm'ing the cwd that the
   # current shell still references makes some subsequent commands behave oddly.
@@ -336,14 +509,28 @@ fi
 # and serving the dashboard. We do NOT purge curl/openssl/ca-certificates/
 # gnupg/build-essential/python3 — those are general system packages the
 # operator likely uses for other things, and yanking them can break the host.
-# nodejs is also left alone for the same reason.
+# nodejs is also left alone for the same reason, and so is bridge-utils, which the
+# host's own bridges may need at its next boot.
 if [[ ${PURGE_DEPS} -eq 1 ]]; then
+  PURGE=(genisoimage)
+  if [[ -n "$(virsh -c qemu:///system list --all --name 2>/dev/null | tr -d '[:space:]')" ]]; then
+    warn "This host has other VMs, so QEMU and libvirt stay installed."
+  else
+    # qemu-kvm is only another name for qemu-system-x86, and purging it by that name does nothing.
+    PURGE+=(qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst ovmf swtpm swtpm-tools)
+  fi
+  if [[ -n "$(find /etc/nginx/sites-enabled /etc/nginx/conf.d -mindepth 1 2>/dev/null)" ]]; then
+    warn "nginx serves other sites on this host, so it stays installed."
+  else
+    PURGE+=(nginx)
+  fi
   info "Purging apt packages installed by VirtPilot..."
-  DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge \
-    qemu-kvm libvirt-daemon-system libvirt-clients virtinst \
-    ovmf swtpm swtpm-tools genisoimage bridge-utils nginx 2>/dev/null || true
-  apt-get -y -qq autoremove 2>/dev/null || true
-  log "Purged apt packages"
+  if DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 -y -qq purge "${PURGE[@]}" \
+     && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 -y -qq autoremove; then
+    log "Purged apt packages: ${PURGE[*]}"
+  else
+    warn "apt could not remove all of them: ${PURGE[*]}. Its reason is above."
+  fi
 fi
 
 # ─── Summary ──────────────────────────────────────────────────────────────────
@@ -352,9 +539,17 @@ echo -e "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━�
 echo -e "${BOLD}  VirtPilot has been uninstalled.${NC}"
 echo -e "${BOLD}${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
+if [[ ${#STAYS[@]} -gt 0 ]]; then
+  echo "  Left as they were, with the VM disks, templates, ISOs and backups on them:"
+  printf '    %s\n' "${STAYS[@]}"
+fi
+if [[ ${#NEEDED[@]} -gt 0 ]]; then
+  echo "  Left for the disks that are built on it. Delete it once none of them is needed any more:"
+  printf '    %s\n' "${NEEDED[@]}"
+fi
 [[ ${REMOVE_INSTALL_DIR} -ne 1 ]] && echo -e "  Project directory left in place: ${CYAN}${INSTALL_DIR}${NC}"
 if [[ ${PURGE_DEPS} -ne 1 ]]; then
-  echo -e "  apt packages (qemu-kvm, libvirt-*, nginx, ...) left installed."
+  echo -e "  apt packages (qemu-*, libvirt-*, nginx, ...) left installed."
   echo -e "  Re-run with ${CYAN}--purge-deps${NC} to remove them."
 fi
 echo ""

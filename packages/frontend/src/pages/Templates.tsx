@@ -10,11 +10,16 @@ import { Input } from '@/components/ui/Input';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Spinner } from '@/components/ui/Spinner';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
-import { api } from '@/lib/api';
+import { LoadFailed } from '@/components/ui/LoadFailed';
+import { UnavailableNote } from '@/components/UnavailableNote';
+import { api, apiErrorMessage, failureMessage } from '@/lib/api';
+import { sourceKey } from '@/lib/sourceFile';
+import type { Template } from '@/types';
 import {
-  useTemplates, useDeleteTemplate, useUploadTemplate, useRenameTemplate,
-  useDownloadTemplateFromUrl, useCancelTemplateDownload, useMoveTemplate, type DownloadJob,
+  useTemplates, useTemplatesUnavailable, useDeleteTemplate, useUploadTemplate, useRenameTemplate,
+  useDownloadTemplateFromUrl, useCancelTemplateDownload, useMoveTemplate,
 } from '@/hooks/useTemplates';
+import { useFollowDownload } from '@/hooks/useFollowDownload';
 import { MoveDialog } from '@/components/MoveDialog';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { useSettings, useDismissTemplateSet } from '@/hooks/useSettings';
@@ -39,13 +44,8 @@ function ProgressBar({ pct, indeterminate = false }: { pct?: number; indetermina
   );
 }
 
-function InlineName({
-  filename,
-  name,
-}: {
-  filename: string;
-  name: string;
-}) {
+function InlineName({ template }: { template: Template }) {
+  const { name } = template;
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(name);
   const renameTemplate = useRenameTemplate();
@@ -58,10 +58,10 @@ function InlineName({
     const trimmed = value.trim();
     if (!trimmed || trimmed === name) { setEditing(false); setValue(name); return; }
     try {
-      await renameTemplate.mutateAsync({ filename, name: trimmed });
+      await renameTemplate.mutateAsync({ ...template, name: trimmed });
       toast.success('Renamed');
-    } catch {
-      toast.error('Failed to rename');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to rename'), { duration: 10_000 });
       setValue(name);
     }
     setEditing(false);
@@ -212,11 +212,12 @@ function TemplateSetCard({
 }
 
 export function TemplatesPage() {
-  const { data: templates, isLoading } = useTemplates();
+  const { data: templates, isLoading, error, refetch } = useTemplates();
+  const unavailable = useTemplatesUnavailable();
   const deleteTemplate = useDeleteTemplate();
   const moveTemplate = useMoveTemplate();
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [moveTarget, setMoveTarget] = useState<{ filename: string; storageDirId: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Template | null>(null);
+  const [moveTarget, setMoveTarget] = useState<Template | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const { templates: templateLogos, setTemplateLogo } = useLogoStore();
@@ -230,7 +231,6 @@ export function TemplatesPage() {
     setTemplateUploadPct: setUploadPct,
     setTemplateUploadName: setUploadingName,
     setTemplateActiveJob: setActiveJob,
-    updateTemplateActiveJob: updateActiveJob,
     setTemplateUploadAbort: setUploadAbort,
   } = useUploadProgressStore();
 
@@ -265,18 +265,10 @@ export function TemplatesPage() {
       await uploadTemplate.mutateAsync({ file, displayName, storageDirId: uploadStorageDirId || undefined, signal: ac.signal });
       if (logoSlug) setTemplateLogo(file.name, logoSlug);
       toast.success(`${displayName || file.name} uploaded`);
-    } catch (err: unknown) {
-      if (ac.signal.aborted) {
-        toast.info('Upload cancelled');
-      } else {
-        // Surface the backend's message verbatim — a 409 names the exact
-        // filename already on disk, which the operator cannot guess from a
-        // generic "Upload failed".
-        toast.error(
-          (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-          'Upload failed'
-        );
-      }
+    } catch (err) {
+      if (ac.signal.aborted) toast.info('Upload cancelled');
+      // The server says why, and which name on disk is taken already.
+      else toast.error(failureMessage(`${file.name} was not uploaded`, err), { duration: 15_000 });
     } finally {
       setUploadPct(null);
       setUploadingName('');
@@ -314,40 +306,12 @@ export function TemplatesPage() {
       if (downloadLogoSlug) setTemplateLogo(result.filename, downloadLogoSlug);
       resetUrlDialog();
       setActiveJob({ jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
-    } catch (err: unknown) {
-      // 409 here means the resolved filename already exists — show which one.
-      toast.error(
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to start download'
-      );
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to start download'), { duration: 12_000 });
     }
   };
 
-  const pollJob = useCallback(async (jobId: string) => {
-    try {
-      const { data } = await api.get<DownloadJob>(`/api/templates/download/${jobId}`);
-      updateActiveJob((prev) => prev ? { ...prev, job: data } : null);
-      if (data.status === 'done') {
-        toast.success(`${data.filename} downloaded`);
-        qc.invalidateQueries({ queryKey: ['templates'] });
-        setActiveJob(null);
-      } else if (data.status === 'error') {
-        toast.error(`Download failed: ${data.error}`);
-        setActiveJob(null);
-      } else if (data.status === 'cancelled') {
-        toast.info('Download cancelled');
-        setActiveJob(null);
-      }
-    } catch {
-      setActiveJob(null);
-    }
-  }, [qc, updateActiveJob, setActiveJob]);
-
-  useEffect(() => {
-    if (!activeJob || activeJob.job.status !== 'downloading') return;
-    const id = setInterval(() => pollJob(activeJob.jobId), 800);
-    return () => clearInterval(id);
-  }, [activeJob, pollJob]);
+  useFollowDownload('templates', activeJob, setActiveJob);
 
   // ── Starter template-set card ────────────────────────────────────────────
   // Bulk-download state lives in the upload-progress store (not local React
@@ -362,10 +326,11 @@ export function TemplatesPage() {
   //   - a bulk run is in flight (so progress UI doesn't vanish mid-download), OR
   //   - the user has zero templates AND hasn't dismissed it. The empty-state
   //     gate keeps the card out of the way once a user has any templates of
-  //     their own — even if they haven't downloaded the full starter set.
+  //     their own — even if they haven't downloaded the full starter set, or
+  //     theirs are on storage that can't be read right now.
   const templatesCount = templates?.length ?? 0;
   const showTemplateSet = bulk !== null
-    || (!isLoading && templatesCount === 0 && settings?.templateSetDismissed === false);
+    || (templates?.length === 0 && unavailable.length === 0 && settings?.templateSetDismissed === false);
 
   // Reset the dismiss flag whenever templates count is non-zero, so the card
   // re-appears next time the user empties the templates list. Otherwise the
@@ -387,12 +352,13 @@ export function TemplatesPage() {
 
   const handleDismissTemplateSet = useCallback(() => {
     dismissTemplateSet.mutate(undefined, {
-      onError: () => toast.error('Failed to hide card'),
+      onError: (err) => toast.error(apiErrorMessage(err, 'Failed to hide card')),
     });
   }, [dismissTemplateSet]);
 
   const totalTemplateGb = templates?.reduce((s, t) => s + t.sizeGb, 0) ?? 0;
 
+  const finishing = activeJob?.job.status === 'processing';
   const downloadPct = activeJob?.job.totalBytes
     ? Math.round((activeJob.job.bytesDownloaded / activeJob.job.totalBytes) * 100)
     : undefined;
@@ -454,38 +420,43 @@ export function TemplatesPage() {
           <div className="mb-2 flex items-center justify-between">
             <span className="flex items-center gap-2 text-xs font-medium text-foreground">
               <Spinner className="h-3 w-3" />
-              Downloading {activeJob.job.filename}
+              {finishing ? `Checking ${activeJob.job.filename} and putting it in its place` : `Downloading ${activeJob.job.filename}`}
             </span>
-            <div className="ml-4 flex shrink-0 items-center gap-3">
-              <span className="font-mono text-xs text-muted-foreground">
-                {activeJob.job.totalBytes > 0
-                  ? `${formatBytes(activeJob.job.bytesDownloaded)} / ${formatBytes(activeJob.job.totalBytes)}`
-                  : formatBytes(activeJob.job.bytesDownloaded)}
-              </span>
-              <button
-                type="button"
-                onClick={() => cancelDownload.mutate(activeJob.jobId)}
-                title="Cancel download"
-                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-              >
-                <X size={12} />
-              </button>
-            </div>
+            {!finishing && (
+              <div className="ml-4 flex shrink-0 items-center gap-3">
+                <span className="font-mono text-xs text-muted-foreground">
+                  {activeJob.job.totalBytes > 0
+                    ? `${formatBytes(activeJob.job.bytesDownloaded)} / ${formatBytes(activeJob.job.totalBytes)}`
+                    : formatBytes(activeJob.job.bytesDownloaded)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => cancelDownload.mutate(activeJob.jobId)}
+                  title="Cancel download"
+                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
           </div>
-          <ProgressBar pct={downloadPct} indeterminate={downloadPct === undefined} />
+          <ProgressBar pct={downloadPct} indeterminate={finishing || downloadPct === undefined} />
         </div>
       )}
 
       {/* Template list */}
+      <UnavailableNote reasons={unavailable} />
       <div className="panel overflow-hidden">
         {isLoading ? (
           <div className="space-y-px p-3">
             {[1, 2, 3].map((i) => <Skeleton key={i} className="h-[60px] rounded-lg" />)}
           </div>
-        ) : !templates?.length ? (
+        ) : !templates ? (
+          <LoadFailed what="templates" error={error} onRetry={refetch} />
+        ) : !templates.length ? (
           <div className="flex flex-col items-center justify-center py-20 text-center">
             <HardDrive className="mb-3 h-5 w-5 text-muted-foreground" />
-            <p className="text-sm font-semibold text-foreground">No templates yet</p>
+            <p className="text-sm font-semibold text-foreground">{unavailable.length > 0 ? 'No templates that can be read right now' : 'No templates yet'}</p>
             <p className="mt-1 text-xs text-muted-foreground">
               Upload a .qcow2 cloud image or download one from a URL.
             </p>
@@ -506,7 +477,7 @@ export function TemplatesPage() {
             </thead>
             <tbody className="divide-y divide-border">
               {templates.map((t) => (
-                <tr key={t.filename} className="transition-colors hover:bg-surface/70">
+                <tr key={sourceKey(t)} className="transition-colors hover:bg-surface/70">
                   <td className="px-5 py-3">
                     <div className="flex items-center gap-3">
                       <button
@@ -520,7 +491,7 @@ export function TemplatesPage() {
                           <Pencil size={9} className="text-white opacity-0 transition-opacity group-hover:opacity-100" />
                         </div>
                       </button>
-                      <InlineName filename={t.filename} name={t.name} />
+                      <InlineName template={t} />
                     </div>
                   </td>
                   <td className="hidden px-5 py-3 font-mono text-xs text-muted-foreground xl:table-cell">{t.filename}</td>
@@ -534,7 +505,7 @@ export function TemplatesPage() {
                       <Tooltip label="Move to another storage directory">
                         <button
                           type="button"
-                          onClick={() => setMoveTarget({ filename: t.filename, storageDirId: t.storageDirId })}
+                          onClick={() => setMoveTarget(t)}
                           aria-label={`Move ${t.name} to another storage directory`}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                         >
@@ -544,7 +515,7 @@ export function TemplatesPage() {
                       <Tooltip label="Delete">
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(t.filename)}
+                          onClick={() => setDeleteTarget(t)}
                           aria-label={`Delete ${t.name}`}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                         >
@@ -683,16 +654,11 @@ export function TemplatesPage() {
         itemLabel={moveTarget?.filename ?? ''}
         purpose="templates"
         currentStorageDirId={moveTarget?.storageDirId ?? ''}
-        notes={
-          <>
-            Templates are referenced by absolute path in every VM's qcow2 backing chain. Moving a template
-            that's already used as a backing image will be refused; delete those VMs first or leave the template in place.
-          </>
-        }
+        notes="A template that VMs were made from has to stay where it is: their disks go on reading from it there."
         busy={moveTemplate.isPending}
-        onMove={async (storageDirId) => {
+        onMove={async (to) => {
           if (!moveTarget) return;
-          await moveTemplate.mutateAsync({ filename: moveTarget.filename, storageDirId });
+          await moveTemplate.mutateAsync({ ...moveTarget, to });
         }}
       />
 
@@ -701,7 +667,7 @@ export function TemplatesPage() {
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         title="Delete template"
-        description={`Remove ${deleteTarget} from the templates directory?`}
+        description={deleteTarget ? `Remove ${deleteTarget.filename} from "${deleteTarget.storageDirName}"?` : undefined}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setDeleteTarget(null)}>Cancel</Button>
@@ -715,7 +681,7 @@ export function TemplatesPage() {
                   await deleteTemplate.mutateAsync(deleteTarget);
                   toast.success('Template deleted');
                   setDeleteTarget(null);
-                } catch { toast.error('Failed to delete'); }
+                } catch (err) { toast.error(apiErrorMessage(err, 'Failed to delete the template'), { duration: 12_000 }); }
               }}
             >
               {deleteTemplate.isPending ? 'Deleting…' : 'Delete'}
@@ -724,7 +690,8 @@ export function TemplatesPage() {
         }
       >
         <p className="text-sm text-foreground">
-          This cannot be undone. VMs already created from this template are not affected.
+          This cannot be undone. A template that VMs were made from can't be deleted before they are: their disks go
+          on reading from it.
         </p>
       </Dialog>
     </Layout>

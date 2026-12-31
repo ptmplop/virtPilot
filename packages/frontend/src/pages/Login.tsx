@@ -8,13 +8,25 @@ import { useAuthStore } from '@/store/authStore';
 import { Button } from '@/components/ui/Button';
 import { APP_VERSION } from '@/components/layout/Layout';
 
-function ipBlockedMessage(err: unknown): string | null {
-  if (!axios.isAxiosError(err) || err.response?.status !== 403) return null;
-  const ip = (err.response.data as { clientIp?: string })?.clientIp;
-  return ip
-    ? `Access denied - your IP address ${ip} is not on the allowlist. Contact your administrator.`
-    : 'Access denied - your IP address is not on the allowlist. Contact your administrator.';
+interface Refusal {
+  error?: string;
+  /** Present when it is the address that is refused. */
+  clientIp?: string;
+  /** The password has to be given again. */
+  startAgain?: boolean;
 }
+
+const refusalIn = (err: unknown): Refusal => (axios.isAxiosError<Refusal>(err) ? err.response?.data : undefined) ?? {};
+
+/** Why signing in failed: a wrong password, a lock-out and a server that is down each need something else done. */
+function whyRefused(err: unknown): string {
+  const { error, clientIp } = refusalIn(err);
+  if (clientIp) return `Access denied - your IP address ${clientIp} is not on the allowlist. Contact your administrator.`;
+  return error ?? 'VirtPilot is not answering. Try again in a moment.';
+}
+
+/** Signing in is a question, so unlike a change it is given up on. */
+const ASK = { timeout: 30_000 };
 
 type Step = 'password' | 'totp';
 
@@ -41,6 +53,7 @@ export function LoginPage() {
       const { data } = await api.post<{ token?: string; requiresTotp?: boolean; tempToken?: string }>(
         '/api/auth/login',
         { password },
+        ASK,
       );
       if (data.requiresTotp && data.tempToken) {
         setTempToken(data.tempToken);
@@ -51,7 +64,7 @@ export function LoginPage() {
         navigate('/', { replace: true });
       }
     } catch (err) {
-      setError(ipBlockedMessage(err) ?? 'Invalid password.');
+      setError(whyRefused(err));
     } finally {
       setLoading(false);
     }
@@ -65,18 +78,14 @@ export function LoginPage() {
       const { data } = await api.post<{ token: string }>('/api/auth/verify-totp', {
         tempToken,
         code: totpCode,
-      });
+      }, ASK);
       setToken(data.token);
       navigate('/', { replace: true });
     } catch (err) {
-      const ipMsg = ipBlockedMessage(err);
-      if (ipMsg) {
-        setError(ipMsg);
-      } else {
-        setError('Invalid authenticator code.');
-        setTotpCode('');
-        totpInputRef.current?.focus();
-      }
+      setError(whyRefused(err));
+      setTotpCode('');
+      if (refusalIn(err).startAgain) setStep('password');
+      else totpInputRef.current?.focus();
     } finally {
       setLoading(false);
     }
@@ -168,7 +177,6 @@ export function LoginPage() {
                     onChange={handleTotpInput}
                     placeholder="000000"
                     required
-                    maxLength={6}
                     className={fieldClass + ' text-center font-mono text-lg tracking-[0.35em]'}
                   />
                   {error && <p role="alert" className="text-[12.5px] text-destructive">{error}</p>}

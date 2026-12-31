@@ -1,7 +1,8 @@
-import fs from 'fs/promises';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
+import { conflict } from '../lib/httpError.js';
+import { readJsonList, writeJsonList } from '../lib/jsonFile.js';
 
 export interface SshKey {
   id: string;
@@ -12,21 +13,15 @@ export interface SshKey {
 
 const keysFile = () => path.join(config.storageRoot, 'ssh-keys.json');
 
-async function readAll(): Promise<SshKey[]> {
-  try {
-    const raw = await fs.readFile(keysFile(), 'utf8');
-    return JSON.parse(raw) as SshKey[];
-  } catch {
-    return [];
-  }
-}
+/** Throws if the file can't be read: taken for no keys, the next one added would be the only one left. */
+export const listSshKeys = async (): Promise<SshKey[]> => (await readJsonList(keysFile())) as SshKey[];
 
-async function writeAll(keys: SshKey[]): Promise<void> {
-  await fs.writeFile(keysFile(), JSON.stringify(keys, null, 2), 'utf8');
-}
-
-export async function listSshKeys(): Promise<SshKey[]> {
-  return readAll();
+// Read, changed and written back one at a time, or of two changes at once the first is lost.
+let changes: Promise<unknown> = Promise.resolve();
+function changeKeys(change: (keys: SshKey[]) => SshKey[]): Promise<void> {
+  const run = changes.then(async () => writeJsonList(keysFile(), change(await listSshKeys())));
+  changes = run.catch(() => {});
+  return run;
 }
 
 // Two lines are the same key when their type and base64 body match; the trailing
@@ -37,38 +32,23 @@ export function sameSshKey(a: string, b: string): boolean {
   return !!ta && !!ba && ta === tb && ba === bb;
 }
 
-export class DuplicateSshKeyError extends Error {
-  constructor(public readonly existing: SshKey) {
-    super(`This key is already saved as "${existing.name}"`);
-  }
-}
-
 export async function addSshKey(name: string, publicKey: string): Promise<SshKey> {
-  const keys = await readAll();
-  // Saving the same key twice only produced a second, indistinguishable entry —
-  // and a VM provisioned with both would carry the key twice in authorized_keys.
-  const existing = keys.find((k) => sameSshKey(k.publicKey, publicKey));
-  if (existing) throw new DuplicateSshKeyError(existing);
-  const key: SshKey = {
-    id: randomUUID(),
-    name,
-    publicKey: publicKey.trim(),
-    createdAt: new Date().toISOString(),
-  };
-  keys.push(key);
-  await writeAll(keys);
+  const key: SshKey = { id: randomUUID(), name, publicKey: publicKey.trim(), createdAt: new Date().toISOString() };
+  await changeKeys((keys) => {
+    // Saving the same key twice only produced a second, indistinguishable entry —
+    // and a VM provisioned with both would carry the key twice in authorized_keys.
+    const existing = keys.find((k) => sameSshKey(k.publicKey, publicKey));
+    if (existing) throw conflict(`This key is already saved as "${existing.name}"`);
+    return [...keys, key];
+  });
   return key;
 }
 
 export async function deleteSshKey(id: string): Promise<boolean> {
-  const keys = await readAll();
-  const filtered = keys.filter((k) => k.id !== id);
-  if (filtered.length === keys.length) return false;
-  await writeAll(filtered);
-  return true;
-}
-
-export async function getSshKeysByIds(ids: string[]): Promise<SshKey[]> {
-  const keys = await readAll();
-  return keys.filter((k) => ids.includes(k.id));
+  let found = false;
+  await changeKeys((keys) => {
+    found = keys.some((k) => k.id === id);
+    return keys.filter((k) => k.id !== id);
+  });
+  return found;
 }

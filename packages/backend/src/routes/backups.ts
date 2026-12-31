@@ -1,398 +1,221 @@
-import { Router, type Request, type Response, type NextFunction } from 'express';
-import { validateVmUuid, validateNonNegativeInt, validatePositiveInt, ValidationError } from '../lib/validate.js';
+// /api/backups: taking, listing, checking and restoring backups, and their schedules.
+
+import { Router, type Request, type RequestHandler } from 'express';
+import { badRequest, failureForLog, failureOf, notFound, sendFailure } from '../lib/httpError.js';
+import { plainDashes } from '../lib/plainDashes.js';
+import { validateNonNegativeInt, validatePositiveInt, validateVmUuid } from '../lib/validate.js';
 import {
-  listAllVmBackupSummaries,
-  listBackupsForVm,
-  getBackupManifest,
-  createBackup,
-  deleteBackup,
-  restoreBackup,
-  getSchedule,
-  getScheduleForDisplay,
-  updateSchedule,
-  deleteSchedule,
   computeNextRunAt,
+  createBackup,
+  DEFAULT_FULL_EVERY,
+  deleteBackup,
+  deleteSchedule,
+  getBackupAlerts,
+  getBackupManifest,
   getBackupsInProgress,
   getIncrementalStatus,
-  verifyBackup,
-  getBackupAlerts,
-  DEFAULT_FULL_EVERY,
+  getSchedule,
+  getScheduleForDisplay,
+  isBackupId,
+  listAllVmBackupSummaries,
+  listBackupsForVm,
   MAX_FULL_EVERY,
+  NeedsCascade,
+  restoreBackup,
+  updateSchedule,
+  verifyBackup,
   type BackupFrequency,
   type BackupKindRequest,
   type BackupSchedule,
   type BackupScheduleMode,
 } from '../services/backupService.js';
+import { findVm } from '../services/domain.js';
+import * as logService from '../services/logService.js';
 import { createVmFromBackup } from '../services/vmDeriveService.js';
 import * as vmMetaService from '../services/vmMetaService.js';
-import * as logService from '../services/logService.js';
-import { findVm, startVm } from '../services/vmService.js';
-import { plainDashes } from '../lib/plainDashes.js';
+import { MAX_RETENTION_DAYS } from '../services/userSettingsService.js';
+import { startVm } from '../services/vmService.js';
 
 export const backupsRouter = Router();
 
-// backupId() in backupService.ts produces e.g. "20260504T131415Z-abc123":
-// 8 digits date + T + 6 digits time + Z + dash + 6 hex chars. Anything else
-// is either malformed or an attempt to traverse — reject it before the path
-// it composes (`backupRoot/<vmUuid>/<id>`) reaches fs.* calls.
-const BACKUP_ID_RE = /^\d{8}T\d{6}Z-[0-9a-f]{6}$/;
-function validateBackupId(req: Request, res: Response, next: NextFunction): void {
-  if (!BACKUP_ID_RE.test(req.params.backupId ?? '')) {
-    res.status(400).json({ error: 'Invalid backup id' });
-    return;
-  }
-  next();
+/** Whatever comes back is the answer, and whatever is thrown says why there is none. */
+function answers(work: (req: Request) => object | Promise<object>): RequestHandler {
+  return async (req, res) => {
+    try {
+      res.json(await work(req));
+    } catch (err: unknown) {
+      sendFailure(res, err);
+    }
+  };
 }
 
-// Kept in sync with BackupFrequency in backupService.ts — the union is the
-// only set computeNextRunAt knows how to schedule.
-const BACKUP_FREQUENCIES: readonly BackupFrequency[] = ['hourly', 'daily', 'weekly', 'monthly'];
-function isBackupFrequency(v: unknown): v is BackupFrequency {
-  return typeof v === 'string' && (BACKUP_FREQUENCIES as readonly string[]).includes(v);
-}
-
-const BACKUP_KINDS: readonly BackupKindRequest[] = ['full', 'incremental', 'auto'];
-function isBackupKind(v: unknown): v is BackupKindRequest {
-  return typeof v === 'string' && (BACKUP_KINDS as readonly string[]).includes(v);
-}
-
-const SCHEDULE_MODES: readonly BackupScheduleMode[] = ['full', 'incremental'];
-function isScheduleMode(v: unknown): v is BackupScheduleMode {
-  return typeof v === 'string' && (SCHEDULE_MODES as readonly string[]).includes(v);
-}
-
-function requireUuidParam(req: Request, res: Response, next: NextFunction): void {
+backupsRouter.param('vmUuid', (req, res, next, raw) => {
   try {
-    validateVmUuid(req.params.vmUuid);
+    req.params.vmUuid = validateVmUuid(raw);
     next();
   } catch {
     res.status(400).json({ error: 'Invalid VM UUID' });
   }
-}
-
-// A restore can be refused for reasons that are entirely the caller's to fix —
-// the VM is still running, the backup is incomplete, the chain is broken. Those
-// are 4xx outcomes the UI acts on, not server faults, and reporting them as 500
-// makes a legible error look like a crash.
-function restoreFailureStatus(err: unknown): number {
-  if (err instanceof ValidationError) return 400;
-  const message = err instanceof Error ? err.message : String(err);
-  if (/manifest not found/i.test(message)) return 404;
-  if (/already exists/i.test(message)) return 409;
-  if (/must be stopped|incomplete or corrupt|cannot be restored|no vmDisks storage directory|has no free IP|no free IP|not currently booting from/i.test(message)) {
-    return 409;
-  }
-  if (/refusing to restore|no domain definition|contains no disks/i.test(message)) return 422;
-  return 500;
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-// Resolve a friendly name for a VM identified by UUID. Used when the route
-// caller hasn't supplied one — schedules carry the name in the body, so this
-// is mostly the fallback for orphaned-VM display.
-async function resolveVmName(vmUuid: string): Promise<string> {
-  try {
-    const info = await findVm(vmUuid);
-    if (info) return info.name;
-  } catch { /* fall back on what is on record */ }
-  try {
-    const meta = await vmMetaService.getVmMeta(vmUuid);
-    if (meta?.name) return meta.name;
-  } catch { /* fall through */ }
-  return vmUuid;
-}
-
-// ─── Summaries ────────────────────────────────────────────────────────────────
-
-backupsRouter.get('/', async (_req, res) => {
-  try {
-    const summaries = await listAllVmBackupSummaries();
-    res.json({ summaries });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
+});
+// Both become part of a path.
+backupsRouter.param('backupId', (_req, res, next, raw) => {
+  if (isBackupId(raw)) next();
+  else res.status(400).json({ error: 'Invalid backup id' });
 });
 
-// ─── In-progress ─────────────────────────────────────────────────────────────
+const fields = (req: Request): Record<string, unknown> => (typeof req.body === 'object' && req.body !== null ? req.body as Record<string, unknown> : {});
 
-backupsRouter.get('/running', (_req, res) => {
-  res.json({ running: getBackupsInProgress() });
-});
+function oneOf<T extends string>(field: string, value: unknown, allowed: readonly T[]): T {
+  if (!allowed.includes(value as T)) throw badRequest(`${field} must be one of: ${allowed.join(', ')}.`);
+  return value as T;
+}
 
-// ─── Alerts ───────────────────────────────────────────────────────────────────
-// Registered before the /:vmUuid wildcard so "alerts" isn't captured as a UUID.
+function flag(field: string, value: unknown, otherwise: boolean): boolean {
+  if (value === undefined) return otherwise;
+  if (typeof value !== 'boolean') throw badRequest(`${field} must be true or false.`);
+  return value;
+}
 
-backupsRouter.get('/alerts', async (_req, res) => {
-  try {
-    res.json({ alerts: await getBackupAlerts() });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+function text(field: string, value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw badRequest(`${field} must be text.`);
+  return value;
+}
 
-// ─── Schedules ────────────────────────────────────────────────────────────────
-// Schedule routes must be registered BEFORE /:vmUuid/:backupId to avoid
-// "schedules" being captured as vmUuid by the wildcard routes.
+// ─── All of them ─────────────────────────────────────────────────────────────
+// These come before /:vmUuid, which would take their names for one.
 
-backupsRouter.get('/schedules/:vmUuid', requireUuidParam, async (req, res) => {
-  try {
-    const schedule = await getSchedule(req.params.vmUuid);
-    res.json({ schedule });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+backupsRouter.get('/', answers(async () => ({ summaries: await listAllVmBackupSummaries() })));
+backupsRouter.get('/running', answers(() => ({ running: getBackupsInProgress() })));
+backupsRouter.get('/alerts', answers(async () => ({ alerts: await getBackupAlerts() })));
 
-backupsRouter.put('/schedules/:vmUuid', requireUuidParam, async (req, res) => {
-  try {
-    const { vmUuid } = req.params;
-    const body = req.body as {
-      frequency?: unknown;
-      hour?: unknown;
-      minute?: unknown;
-      dayOfWeek?: unknown;
-      dayOfMonth?: unknown;
-      retentionDays?: number | null;
-      enabled?: boolean;
-      mode?: unknown;
-      fullEvery?: unknown;
-    };
+// ─── Schedules ───────────────────────────────────────────────────────────────
 
-    // An unknown or missing frequency makes computeNextRunAt fall back to
-    // "now", and the scheduler then re-fires the backup every tick until the
-    // disk fills. Reject it outright rather than guessing a default.
-    if (!isBackupFrequency(body.frequency)) {
-      return res.status(400).json({ error: `frequency must be one of: ${BACKUP_FREQUENCIES.join(', ')}` });
-    }
-    // Resolved before taking the lock: it can shell out to virsh, and the lock
-    // serialises every schedule write on the host.
-    const vmNameFallback = await resolveVmName(vmUuid);
+const FREQUENCIES: readonly BackupFrequency[] = ['hourly', 'daily', 'weekly', 'monthly'];
+const MODES: readonly BackupScheduleMode[] = ['full', 'incremental'];
 
-    // Built inside updateSchedule so the merge sees the stored value as it is
-    // at write time. Reading it separately first would let a scheduled run
-    // finishing in between be read back stale and then written over — which is
-    // precisely the lastRunAt/lastRunStatus/lastError this merge preserves.
-    const schedule = await updateSchedule(vmUuid, (existing): BackupSchedule => {
-      // Validate rather than clamp: Math.min/max pass NaN straight through
-      // (Math.min(23, Math.max(0, NaN)) is NaN), which poisons every date
-      // computed from the schedule.
-      const next: BackupSchedule = {
-        vmUuid,
-        vmName: existing?.vmName ?? vmNameFallback,
-        frequency: body.frequency as BackupFrequency,
-        hour: body.hour != null ? validateNonNegativeInt(body.hour, 23) : (existing?.hour ?? 2),
-        minute: body.minute != null ? validateNonNegativeInt(body.minute, 59) : (existing?.minute ?? 0),
-        dayOfWeek: body.dayOfWeek != null ? validateNonNegativeInt(body.dayOfWeek, 6) : (existing?.dayOfWeek ?? 1),
-        // Capped at 28 — day 29+ overflows on short months.
-        dayOfMonth: body.dayOfMonth != null ? validatePositiveInt(body.dayOfMonth, 28) : (existing?.dayOfMonth ?? 1),
-        retentionDays: body.retentionDays !== undefined ? body.retentionDays : (existing?.retentionDays ?? null),
-        enabled: body.enabled !== undefined ? body.enabled : true,
-        lastRunAt: existing?.lastRunAt ?? null,
+/** A name for a schedule to go by once its VM is gone. */
+async function nameOf(vmUuid: string): Promise<string> {
+  const vm = await findVm(vmUuid);
+  if (!vm) throw notFound('VM not found');
+  return vm.name || (await vmMetaService.getVmMeta(vmUuid).catch(() => null))?.name || vmUuid;
+}
+
+backupsRouter.get('/schedules/:vmUuid', answers(async (req) => ({ schedule: await getSchedule(req.params.vmUuid) })));
+
+backupsRouter.put('/schedules/:vmUuid', answers(async (req) => {
+  const { vmUuid } = req.params;
+  const body = fields(req);
+  // Refused rather than guessed at: a date worked out from any of these being wrong is due at once, and
+  // again on every tick, until the disk is full.
+  const asked = {
+    frequency: oneOf('frequency', body.frequency, FREQUENCIES),
+    ...(body.hour == null ? {} : { hour: validateNonNegativeInt(body.hour, 23, 'hour') }),
+    ...(body.minute == null ? {} : { minute: validateNonNegativeInt(body.minute, 59, 'minute') }),
+    ...(body.dayOfWeek == null ? {} : { dayOfWeek: validateNonNegativeInt(body.dayOfWeek, 6, 'dayOfWeek') }),
+    // Not every month has a 29th.
+    ...(body.dayOfMonth == null ? {} : { dayOfMonth: validatePositiveInt(body.dayOfMonth, 28, 'dayOfMonth') }),
+    // Null goes by the setting for all of them, and 0 keeps them for ever.
+    ...(body.retentionDays === undefined ? {} : { retentionDays: body.retentionDays === null ? null : validateNonNegativeInt(body.retentionDays, MAX_RETENTION_DAYS, 'retentionDays') }),
+    ...(body.mode == null ? {} : { mode: oneOf('mode', body.mode, MODES) }),
+    // A chain of thousands of incrementals is slow to restore, and one damaged link loses all after it.
+    ...(body.fullEvery == null ? {} : { fullEvery: validatePositiveInt(body.fullEvery, MAX_FULL_EVERY, 'fullEvery') }),
+    enabled: flag('enabled', body.enabled, true),
+  };
+  // Before the lock, which every schedule on the host waits for, as this asks libvirt.
+  const vmName = await nameOf(vmUuid);
+  return {
+    schedule: await updateSchedule(vmUuid, (existing): BackupSchedule => {
+      const schedule: BackupSchedule = {
+        vmUuid, hour: 2, minute: 0, dayOfWeek: 1, dayOfMonth: 1, retentionDays: null, lastRunAt: null, mode: 'full', fullEvery: DEFAULT_FULL_EVERY,
+        // How its last run ended stays: saving a schedule that failed doesn't mean it works now.
+        ...existing,
+        ...asked,
+        vmName,
         nextRunAt: null,
-        // Carried over deliberately. These are the record of how the last run
-        // ended, not settings, and rebuilding the schedule without them meant
-        // that opening a failed schedule to investigate and pressing Save cleared
-        // the red "last scheduled backup failed" alert — hiding a backup that had
-        // still never succeeded until the next run failed, up to a month later.
-        ...(existing?.lastRunStatus ? { lastRunStatus: existing.lastRunStatus } : {}),
-        ...(existing?.lastError ? { lastError: existing.lastError } : {}),
-        mode: isScheduleMode(body.mode) ? body.mode : (existing?.mode ?? 'full'),
-        // Bounded rather than free-form: a chain of thousands of incrementals is
-        // slow to restore and loses everything if any one link is damaged.
-        fullEvery: body.fullEvery != null
-          ? validatePositiveInt(body.fullEvery, MAX_FULL_EVERY)
-          : (existing?.fullEvery ?? DEFAULT_FULL_EVERY),
       };
-      next.nextRunAt = computeNextRunAt(next).toISOString();
-      return next;
-    });
-    res.json({ schedule });
-  } catch (err: unknown) {
-    if (err instanceof ValidationError) {
-      return res.status(400).json({ error: err.message });
-    }
-    res.status(500).json({ error: String(err) });
-  }
-});
+      return { ...schedule, nextRunAt: computeNextRunAt(schedule).toISOString() };
+    }),
+  };
+}));
 
-backupsRouter.delete('/schedules/:vmUuid', requireUuidParam, async (req, res) => {
+backupsRouter.delete('/schedules/:vmUuid', answers(async (req) => {
+  await deleteSchedule(req.params.vmUuid);
+  return { ok: true };
+}));
+
+// ─── One VM's ────────────────────────────────────────────────────────────────
+
+const KINDS: readonly BackupKindRequest[] = ['full', 'incremental', 'auto'];
+
+backupsRouter.get('/:vmUuid', answers(async (req) => {
+  const backups = await listBackupsForVm(req.params.vmUuid);
+  // Without its schedule if that can't be read: the backups still list.
+  return { backups, schedule: await getScheduleForDisplay(req.params.vmUuid), incremental: await getIncrementalStatus(backups) };
+}));
+
+backupsRouter.post('/:vmUuid', answers(async (req) => {
+  const { kind } = fields(req);
+  const asked = kind === undefined ? 'full' : oneOf('kind', kind, KINDS);
+  const schedule = await getScheduleForDisplay(req.params.vmUuid);
+  return { backup: await createBackup(req.params.vmUuid, { triggerType: 'manual', kind: asked, fullEvery: schedule?.fullEvery }) };
+}));
+
+// ─── One of those ────────────────────────────────────────────────────────────
+
+backupsRouter.get('/:vmUuid/:backupId', answers(async (req) => {
+  const manifest = await getBackupManifest(req.params.vmUuid, req.params.backupId);
+  if (!manifest) throw notFound('Backup not found');
+  // The guest's password is for a restore, and before 2.7 it was kept as it is.
+  const { password: _password, ...vmMeta } = (manifest.vmMeta ?? {}) as Record<string, unknown>;
+  return { manifest: { ...manifest, vmMeta, ...(manifest.notes ? { notes: manifest.notes.map(plainDashes) } : {}) } };
+}));
+
+backupsRouter.delete('/:vmUuid/:backupId', async (req, res) => {
   try {
-    await deleteSchedule(req.params.vmUuid);
+    await deleteBackup(req.params.vmUuid, req.params.backupId, { cascade: req.query.cascade === 'true' });
     res.json({ ok: true });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    // The page offers to delete all that is built on it.
+    if (err instanceof NeedsCascade) res.status(err.status).json({ error: err.message, requiresCascade: true });
+    else sendFailure(res, err);
   }
 });
 
-// ─── Per-VM backup list ───────────────────────────────────────────────────────
+// A check that finds something wrong did what it was asked to: the caller reads `result.ok`.
+backupsRouter.post('/:vmUuid/:backupId/verify', answers(async (req) => ({ result: await verifyBackup(req.params.vmUuid, req.params.backupId) })));
 
-backupsRouter.get('/:vmUuid', requireUuidParam, async (req, res) => {
-  try {
-    const { vmUuid } = req.params;
-    const backups = await listBackupsForVm(vmUuid);
-    // Display path: a schedule store that cannot be parsed must not take the
-    // whole backups page down with it — the backups themselves still list.
-    const schedule = await getScheduleForDisplay(vmUuid);
-    const incremental = await getIncrementalStatus(vmUuid);
-    res.json({ backups, schedule, incremental });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+backupsRouter.post('/:vmUuid/:backupId/restore', answers(async (req) => {
+  const targetVmUuid = text('targetVmUuid', fields(req).targetVmUuid);
+  return { ok: true, ...(await restoreBackup(req.params.vmUuid, req.params.backupId, targetVmUuid)) };
+}));
 
-// ─── Trigger manual backup ────────────────────────────────────────────────────
-
-backupsRouter.post('/:vmUuid', requireUuidParam, async (req, res) => {
-  try {
-    const { vmUuid } = req.params;
-    const { kind } = (req.body ?? {}) as { kind?: unknown };
-    if (kind !== undefined && !isBackupKind(kind)) {
-      return res.status(400).json({ error: `kind must be one of: ${BACKUP_KINDS.join(', ')}` });
-    }
-    // Only `fullEvery` is read from it, so a corrupt schedule store must not
-    // stop the operator taking a backup by hand.
-    const schedule = await getScheduleForDisplay(vmUuid);
-    const backup = await createBackup(vmUuid, {
-      triggerType: 'manual',
-      kind: kind ?? 'full',
-      fullEvery: schedule?.fullEvery,
-    });
-    res.json({ backup });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// ─── Backup detail ────────────────────────────────────────────────────────────
-
-backupsRouter.get('/:vmUuid/:backupId', requireUuidParam, validateBackupId, async (req, res) => {
-  try {
-    const { vmUuid, backupId } = req.params;
-    const manifest = await getBackupManifest(vmUuid, backupId);
-    if (!manifest) return res.status(404).json({ error: 'Backup not found' });
-    // Notes written before 2.13.2 may carry long dashes, as in the list endpoint.
-    res.json({ manifest: manifest.notes ? { ...manifest, notes: manifest.notes.map(plainDashes) } : manifest });
-  } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// ─── Delete backup ────────────────────────────────────────────────────────────
-
-backupsRouter.delete('/:vmUuid/:backupId', requireUuidParam, validateBackupId, async (req, res) => {
-  try {
-    const { vmUuid, backupId } = req.params;
-    const cascade = req.query.cascade === 'true';
-    await deleteBackup(vmUuid, backupId, { cascade });
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    // Refusing to orphan a chain is an expected outcome the UI acts on, not a
-    // server fault — it offers the cascade option in response.
-    if (err instanceof Error && /depend on this one/.test(err.message)) {
-      return res.status(409).json({ error: err.message, requiresCascade: true });
-    }
-    res.status(500).json({ error: String(err) });
-  }
-});
-
-// ─── Verify backup ────────────────────────────────────────────────────────────
-
-// Proves a backup is restorable rather than merely present: walks the whole
-// chain and runs qemu-img check over every image it depends on. Nothing else
-// reads those files between the day they are written and the day they are
-// needed.
-backupsRouter.post('/:vmUuid/:backupId/verify', requireUuidParam, validateBackupId, async (req, res) => {
-  try {
-    const { vmUuid, backupId } = req.params;
-    const result = await verifyBackup(vmUuid, backupId);
-    // A failed verification is a successful *check* — the request did what was
-    // asked. The caller reads `ok`.
-    res.json({ result });
-  } catch (err: unknown) {
-    res.status(restoreFailureStatus(err)).json({ error: errorMessage(err) });
-  }
-});
-
-// ─── Restore backup ───────────────────────────────────────────────────────────
-
-backupsRouter.post('/:vmUuid/:backupId/restore', requireUuidParam, validateBackupId, async (req, res) => {
-  try {
-    const { vmUuid, backupId } = req.params;
-    const { targetVmUuid } = req.body as { targetVmUuid?: string };
-    await restoreBackup(vmUuid, backupId, targetVmUuid);
-    res.json({ ok: true });
-  } catch (err: unknown) {
-    res.status(restoreFailureStatus(err)).json({ error: errorMessage(err) });
-  }
-});
-
-// ─── Restore into a brand-new VM ──────────────────────────────────────────────
-
-// Rebuilds the whole machine from the backup's stored domain definition rather
-// than overwriting an existing VM's disks. This is what makes a backup a
-// recovery point for a VM that has been deleted outright.
-backupsRouter.post('/:vmUuid/:backupId/restore-as-new', requireUuidParam, validateBackupId, async (req, res) => {
+// Builds the whole machine again from the definition in the backup, which brings back a VM that has been deleted.
+backupsRouter.post('/:vmUuid/:backupId/restore-as-new', async (req, res) => {
   const start = Date.now();
   const { vmUuid, backupId } = req.params;
-  const { name, storageDirId, regenerateCloudInit, password, start: startAfter } = (req.body ?? {}) as {
-    name?: unknown;
-    storageDirId?: unknown;
-    regenerateCloudInit?: unknown;
-    password?: unknown;
-    start?: unknown;
-  };
-
-  if (typeof name !== 'string' || !name.trim()) {
-    return res.status(400).json({ error: 'name is required' });
-  }
-  if (storageDirId !== undefined && typeof storageDirId !== 'string') {
-    return res.status(400).json({ error: 'storageDirId must be a string' });
-  }
-  if (password !== undefined && typeof password !== 'string') {
-    return res.status(400).json({ error: 'password must be a string' });
-  }
-
+  const body = fields(req);
+  const log = (status: 'success' | 'error', subject: string, subjectUuid: string, output: string) =>
+    void logService.appendLog({ type: 'backup.restore.new', subject, subjectUuid, status, output, durationMs: Date.now() - start });
   try {
-    const result = await createVmFromBackup({
+    const newName = text('name', body.name)?.trim();
+    if (!newName) throw badRequest('name is required.');
+    const startAfter = flag('start', body.start, false);
+    const made = await createVmFromBackup({
       sourceVmUuid: vmUuid,
       backupId,
-      newName: name.trim(),
-      storageDirId: storageDirId as string | undefined,
-      regenerateCloudInit: regenerateCloudInit !== false,
-      password: password as string | undefined,
+      newName,
+      storageDirId: text('storageDirId', body.storageDirId),
+      regenerateCloudInit: flag('regenerateCloudInit', body.regenerateCloudInit, true),
+      password: text('password', body.password),
     });
-
-    if (startAfter === true) {
-      try {
-        await startVm(result.uuid);
-      } catch (err: unknown) {
-        result.warnings.push(`The VM was created but would not start: ${err instanceof Error ? err.message : String(err)}`);
-      }
+    if (startAfter) {
+      await startVm(made.uuid).catch((err: unknown) => made.warnings.push(`The VM was created but did not start: ${failureOf(err).error}`));
     }
-
-    void logService.appendLog({
-      type: 'backup.restore.new',
-      subject: result.name,
-      subjectUuid: result.uuid,
-      status: 'success',
-      output: [`Rebuilt from backup ${backupId} of "${result.sourceVmName}"`, ...result.warnings, result.output]
-        .filter(Boolean)
-        .join('\n'),
-      durationMs: Date.now() - start,
-    });
-    res.status(201).json({ uuid: result.uuid, name: result.name, warnings: result.warnings });
+    log('success', made.name, made.uuid, [`Rebuilt from backup ${backupId} of "${made.sourceVmName}"`, ...made.warnings, made.output].filter(Boolean).join('\n'));
+    res.status(201).json({ uuid: made.uuid, name: made.name, warnings: made.warnings });
   } catch (err: unknown) {
-    void logService.appendLog({
-      type: 'backup.restore.new',
-      subject: typeof name === 'string' ? name : vmUuid,
-      subjectUuid: vmUuid,
-      status: 'error',
-      output: String(err),
-      durationMs: Date.now() - start,
-    });
-    res.status(restoreFailureStatus(err)).json({ error: errorMessage(err) });
+    if (failureOf(err).status !== 400) log('error', String(body.name), vmUuid, failureForLog(err));
+    sendFailure(res, err);
   }
 });

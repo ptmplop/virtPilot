@@ -15,10 +15,12 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
-import { formatDateTime, formatBytes } from '@/lib/format';
+import { failureToast } from '@/lib/api';
+import { figure, formatDateTime, formatBytes } from '@/lib/format';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Select } from '@/components/ui/Select';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Tooltip } from '@/components/ui/Tooltip';
@@ -97,9 +99,12 @@ function withTip(label: string, show: boolean, node: React.ReactElement) {
 // A backup that has quietly stopped working is the failure that actually costs
 // you something, and until now the only trace of a failed scheduled run was a
 // line in journalctl.
-function BackupAlertsBanner() {
-  const { data: alerts = [] } = useBackupAlerts();
-  if (alerts.length === 0) return null;
+function BackupAlertsBanner({ sayWhenUnknown }: { sayWhenUnknown: boolean }) {
+  const { data: alerts, error, refetch } = useBackupAlerts();
+  if (!alerts && error && sayWhenUnknown) {
+    return <Panel><LoadFailed compact what="backup problems" error={error} onRetry={refetch} /></Panel>;
+  }
+  if (!alerts?.length) return null;
   const errors = alerts.filter((a) => a.severity === 'error');
   const tone = errors.length > 0 ? 'destructive' : 'amber';
 
@@ -160,10 +165,7 @@ function frequencyLabel(f: BackupFrequency): string {
   return { hourly: 'Hourly', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' }[f];
 }
 
-function apiError(e: unknown): string {
-  const err = e as { response?: { data?: { error?: string } }; message?: string };
-  return String(err.response?.data?.error ?? err.message ?? e);
-}
+class NoGood extends Error {}
 
 // ─── Page router ──────────────────────────────────────────────────────────────
 
@@ -194,11 +196,15 @@ const LIST_COLS_NARROW = 'minmax(0,1fr) 56px 76px 96px 112px 76px';
 const LIST_FULL_MIN = 892;
 
 function BackupsList({ onSelect }: { onSelect: (uuid: string) => void }) {
-  const { data: summaries, isLoading: summariesLoading } = useBackupSummaries();
-  const { data: vms, isLoading: vmsLoading } = useVms();
+  const { data: summaries, isLoading: summariesLoading, error: summariesError, refetch: refetchSummaries } = useBackupSummaries();
+  const { data: vms, isLoading: vmsLoading, error: vmsError, refetch: refetchVms } = useVms();
   const { data: runningBackups = [] } = useRunningBackups();
 
   const isLoading = summariesLoading || vmsLoading;
+  // With one of the two missing there are no rows: every VM would look as if it had no backups and
+  // no schedule, and setting one would replace the one it has.
+  const known = !!summaries && !!vms;
+  const tile = (value: string) => figure({ data: known || undefined, isLoading }, () => value);
   const runningSet = new Set(runningBackups.map((r) => r.vmUuid));
   const templateByVm = new Map((vms ?? []).map((vm) => [vm.id, vm.sourceTemplateFilename]));
   const [tableRef, narrow] = useNarrow<HTMLDivElement>(LIST_FULL_MIN);
@@ -241,13 +247,13 @@ function BackupsList({ onSelect }: { onSelect: (uuid: string) => void }) {
 
         {/* Readouts */}
         <StatStrip>
-          <Stat label="Virtual machines" value={vms ? String(vms.length) : vmsLoading ? '…' : 'Unknown'} />
-          <Stat label="VMs backed up" value={isLoading ? '…' : String(withBackups)} />
-          <Stat label="Total backups" value={isLoading ? '…' : String(totalBackups)} />
-          <Stat label="Storage used" value={isLoading ? '…' : formatBytes(totalSize)} />
+          <Stat label="Virtual machines" value={figure({ data: vms, isLoading: vmsLoading }, (all) => all.length)} />
+          <Stat label="VMs backed up" value={tile(String(withBackups))} />
+          <Stat label="Total backups" value={tile(String(totalBackups))} />
+          <Stat label="Storage used" value={tile(formatBytes(totalSize))} />
         </StatStrip>
 
-        <BackupAlertsBanner />
+        <BackupAlertsBanner sayWhenUnknown={known} />
 
         {/* Table */}
         <Panel className="overflow-hidden">
@@ -266,7 +272,7 @@ function BackupsList({ onSelect }: { onSelect: (uuid: string) => void }) {
                 <span className="text-right">Actions</span>
               </div>
 
-              {!isLoading && rows.length > 0 && (
+              {known && rows.length > 0 && (
                 <div className="divide-y divide-border">
                   {rows.map((s, i) => (
                     <SummaryRow
@@ -290,9 +296,13 @@ function BackupsList({ onSelect }: { onSelect: (uuid: string) => void }) {
             </div>
           )}
 
-          {!isLoading && rows.length === 0 && <EmptyState />}
+          {!isLoading && !known && (
+            <LoadFailed what="backups" error={summaries ? vmsError : summariesError} onRetry={() => Promise.all([refetchSummaries(), refetchVms()])} />
+          )}
 
-          {!isLoading && rows.length > 0 && scheduled > 0 && (
+          {known && rows.length === 0 && <EmptyState />}
+
+          {known && rows.length > 0 && scheduled > 0 && (
             <div className="border-t border-border bg-surface/60 px-5 py-2.5">
               <p className="text-[12px] text-muted-foreground">
                 {scheduled} VM{scheduled !== 1 ? 's' : ''} with active schedule
@@ -426,7 +436,7 @@ function SummaryRow({
     toast.promise(createBackup.mutateAsync(kind), {
       loading: 'Creating backup…',
       success: (b) => `${b.kind === 'incremental' ? 'Incremental' : 'Full'} backup created`,
-      error: (e) => `Backup failed: ${apiError(e)}`,
+      error: failureToast(`Backup of ${summary.vmName} failed`),
     });
   }
 
@@ -447,20 +457,25 @@ function SummaryRow({
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
             {busy ? <Spinner className="h-4 w-4" /> : <VmLogo slug={logoSlug} size={20} />}
           </span>
-          <span className="flex min-w-0 items-center gap-2.5">
+          {/* Beside the name there is no room for both in a narrow table, and the name was what went. */}
+          <span className={cn('flex min-w-0', narrow ? 'flex-col items-start' : 'items-center gap-2.5')}>
             <span
-              className="truncate text-[13.5px] font-medium text-foreground transition-colors group-hover/name:text-primary"
+              className="max-w-full truncate text-[13.5px] font-medium text-foreground transition-colors group-hover/name:text-primary"
               title={summary.vmName}
             >
               {summary.vmName}
               <span className="sr-only">: backup history</span>
             </span>
-            {orphaned && (
+            {orphaned && (summary.madeOn ? (
+              <span className={cn('shrink-0 truncate text-[12px] text-muted-foreground', narrow ? 'max-w-full' : 'max-w-[60%]')} title={`Backed up on ${summary.madeOn}, another host`}>
+                From {summary.madeOn}
+              </span>
+            ) : (
               <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300">
                 <WarnGlyph size={9} />
                 Orphaned
               </span>
-            )}
+            ))}
           </span>
         </button>
 
@@ -573,13 +588,15 @@ function EmptyState() {
 const BACKUP_COLS = 'minmax(0,1fr) 92px 52px 136px 108px 160px';
 const BACKUP_COLS_NARROW = 'minmax(0,1fr) 80px 44px 124px 92px 108px';
 const BACKUP_FULL_MIN = 900;
+// The table scrolls sideways on a phone, and the note stays within the screen.
+const ROW_NOTE = 'col-span-full -mt-1 max-w-[min(110ch,calc(100vw-5rem))] text-[12px] leading-snug';
 
 function backupCols(narrow: boolean) {
   return narrow ? BACKUP_COLS_NARROW : BACKUP_COLS;
 }
 
 function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void }) {
-  const { data, isLoading } = useVmBackups(vmUuid);
+  const { data, isLoading, error, refetch } = useVmBackups(vmUuid);
   const { data: runningBackups = [] } = useRunningBackups();
   // Friendly name comes from the backup summaries (live VM > most recent
   // manifest > schedule). Falls back to the UUID if no summary exists.
@@ -603,7 +620,7 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
     toast.promise(createBackup.mutateAsync(kind), {
       loading: kind === 'full' ? 'Creating full backup…' : 'Creating incremental backup…',
       success: (b) => `${b.kind === 'incremental' ? 'Incremental' : 'Full'} backup created`,
-      error: (e) => `Backup failed: ${apiError(e)}`,
+      error: failureToast(`Backup of ${vmName} failed`),
     });
   }
 
@@ -629,7 +646,9 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
   // full as well. Worth one confirmation rather than an unexplained extra full.
   const fullWouldEndChain = schedule?.mode === 'incremental' && incremental.canChain;
 
-  const incrementalHint = !incremental.supported
+  const incrementalHint = !data
+    ? 'Not known until the backups can be read'
+    : !incremental.supported
     ? 'This host\'s libvirt/qemu cannot do incremental backups'
     : !incremental.canChain
       // Deliberately still enabled: the engine handles this case by taking a
@@ -645,7 +664,8 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
       ? 'No checkpoint to measure changes against yet - this run takes a full backup and, if the VM is running, records one so the next can be a true incremental'
       : 'Copy only the blocks that changed since the last backup';
 
-  const emptyTable = !isLoading && backups.length === 0 && !busy;
+  const emptyTable = !!data && backups.length === 0 && !busy;
+  const tile = (value: string) => figure({ data, isLoading }, () => value);
   const [tableRef, narrow] = useNarrow<HTMLDivElement>(BACKUP_FULL_MIN);
 
   return (
@@ -673,7 +693,8 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" onClick={() => setScheduleOpen(true)} disabled={isLoading}>
+            {/* Not before the one there is is known: a blank form saved over it would replace it. */}
+            <Button variant="secondary" onClick={() => setScheduleOpen(true)} disabled={!data}>
               <CalendarClock size={14} />
               {schedule ? 'Edit schedule' : 'Set schedule'}
             </Button>
@@ -702,19 +723,19 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
 
         {/* Readouts */}
         <StatStrip>
-          <Stat label="Backups" value={isLoading ? '…' : String(backups.length)} />
-          <Stat label="Total size" value={isLoading ? '…' : formatBytes(totalSize)} />
+          <Stat label="Backups" value={tile(String(backups.length))} />
+          <Stat label="Total size" value={tile(formatBytes(totalSize))} />
           <Stat
             label="Last backup"
-            value={isLoading ? '…' : (lastBackupAt ? formatRelative(lastBackupAt) : 'Never')}
-            sub={!isLoading && lastBackupAt ? formatDate(lastBackupAt) : undefined}
-            tone={!isLoading && !lastBackupAt ? 'muted' : undefined}
+            value={tile(lastBackupAt ? formatRelative(lastBackupAt) : 'Never')}
+            sub={lastBackupAt ? formatDate(lastBackupAt) : undefined}
+            tone={data && !lastBackupAt ? 'muted' : undefined}
           />
           <Stat
             label="Next scheduled"
-            value={nextRunAt ? formatUntil(nextRunAt) : !schedule && isLoading ? '…' : schedule && !schedule.enabled ? 'Paused' : 'None'}
+            value={nextRunAt ? formatUntil(nextRunAt) : schedule ? 'Paused' : tile('None')}
             sub={nextRunAt ? formatDate(nextRunAt) : undefined}
-            tone={nextRunAt || (!schedule && isLoading) ? undefined : schedule && !schedule.enabled ? 'warn' : 'muted'}
+            tone={nextRunAt || (!schedule && !data) ? undefined : schedule ? 'warn' : 'muted'}
           />
         </StatStrip>
 
@@ -746,7 +767,7 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
                 {unusableCount} backup director{unusableCount !== 1 ? 'ies' : 'y'} ({formatBytes(unusableSize)})
               </span>{' '}
               hold data no backup can use - left by a run that was interrupted, or by a manifest that has become
-              unreadable. Interrupted runs are cleared automatically once they are a day old.
+              unreadable. What an interrupted run left is cleared by the first backup of this VM a day or more later.
             </p>
           </div>
         )}
@@ -767,7 +788,7 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
                 <span className="text-right">Actions</span>
               </div>
 
-              {!isLoading && !emptyTable && (
+              {(busy || backups.length > 0) && (
                 <div className="divide-y divide-border">
                   {busy && <BackupInProgressRow triggerType={runningEntry?.triggerType ?? 'manual'} narrow={narrow} />}
                   {backups.map((b, i) => (
@@ -792,6 +813,8 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
             </div>
           )}
 
+          {!isLoading && !data && <LoadFailed what="backups" error={error} onRetry={refetch} />}
+
           {emptyTable && (
             <div className="px-6 py-12 text-center">
               <p className="text-[13.5px] font-medium text-foreground">No backups yet</p>
@@ -802,7 +825,7 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
         </Panel>
 
         {/* The legend lives under the table whose State column it explains. */}
-        {!emptyTable && <BackupInfoPanel />}
+        {backups.length > 0 && <BackupInfoPanel />}
       </div>
 
       {scheduleOpen && (
@@ -883,7 +906,7 @@ function ScheduleBanner({
     toast.promise(deleteSchedule.mutateAsync().then(() => setConfirmOpen(false)), {
       loading: 'Removing schedule…',
       success: 'Schedule removed',
-      error: 'Failed to remove schedule',
+      error: failureToast('Failed to remove schedule'),
     });
   }
 
@@ -903,7 +926,7 @@ function ScheduleBanner({
           </p>
           <p className="mt-0.5 text-[12.5px] text-muted-foreground">
             {schedule.nextRunAt && `Next run: ${formatDate(schedule.nextRunAt)}`}
-            {schedule.retentionDays != null && ` · Keep ${schedule.retentionDays} days`}
+            {schedule.retentionDays != null && (schedule.retentionDays === 0 ? ' · Keep forever' : ` · Keep ${schedule.retentionDays} ${schedule.retentionDays === 1 ? 'day' : 'days'}`)}
             {schedule.mode === 'incremental'
               ? ` · Incremental, full every ${schedule.fullEvery ?? 7}`
               : ' · Always full'}
@@ -943,7 +966,7 @@ function ScheduleBanner({
       >
         <p className="text-[13.5px] leading-relaxed text-muted-foreground">
           Remove the <span className="font-medium text-foreground">{frequencyLabel(schedule.frequency).toLowerCase()}</span> backup
-          schedule? Existing backups will not be deleted.
+          schedule? The backups it has made stay for as long as they were to be kept.
         </p>
       </Dialog>
     </>
@@ -1033,16 +1056,20 @@ function BackupRow({
   const verify = useVerifyBackup(vmUuid);
 
   function handleVerify() {
-    toast.promise(verify.mutateAsync(backup.id), {
+    // A backup that is no good is an answer to the request, and a failure to whoever asked.
+    const good = verify.mutateAsync(backup.id).then((r) => (r.ok ? r : Promise.reject(new NoGood(r.summary))));
+    toast.promise(good, {
       loading: 'Checking every image in the chain…',
-      success: (r) => (r.ok ? r.summary : `Verification FAILED. ${r.summary}`),
-      error: (e) => `Could not verify: ${apiError(e)}`,
+      success: (r) => ({ message: r.summary, duration: 8_000 }),
+      error: (err) => (err instanceof NoGood
+        ? { message: `This backup can't be relied on. ${err.message}`, duration: Infinity }
+        : failureToast('Could not verify')(err)),
     });
   }
 
   return (
     <div
-      className={cn('table-row grid items-center px-5 py-2.5', narrow ? 'gap-3' : 'gap-4')}
+      className={cn('table-row grid items-center gap-y-2 px-5 py-2.5', narrow ? 'gap-x-3' : 'gap-x-4')}
       style={{ gridTemplateColumns: backupCols(narrow), animationDelay: `${index * 20}ms` }}
     >
       {/* Date + kind */}
@@ -1088,15 +1115,6 @@ function BackupRow({
             </Tooltip>
           )}
         </div>
-        {backup.chainBroken && (
-          <p className="mt-1 text-[12px] leading-snug text-red-700 dark:text-red-300">
-            A backup this one builds on is missing - it can no longer be restored.
-          </p>
-        )}
-        {!backup.chainBroken && backup.notes?.length ? (
-          // An explanation, not an alarm: the State cell carries the one warning that matters.
-          <p className="mt-1 text-[12px] leading-snug text-muted-foreground">{backup.notes.join(' ')}</p>
-        ) : null}
       </div>
 
       {/* Size — for an incremental, its own delta plus what the full chain costs */}
@@ -1164,6 +1182,16 @@ function BackupRow({
           </button>
         </Tooltip>
       </div>
+
+      {/* Under the whole row: in the date's cell a narrow table squeezes it to a word or two per line. */}
+      {backup.chainBroken ? (
+        <p className={cn(ROW_NOTE, 'text-red-700 dark:text-red-300')}>
+          A backup this one builds on is missing - it can no longer be restored.
+        </p>
+      ) : backup.notes?.length ? (
+        // An explanation, not an alarm: the State cell carries the one warning that matters.
+        <p className={cn(ROW_NOTE, 'text-muted-foreground')}>{backup.notes.join(' ')}</p>
+      ) : null}
     </div>
   );
 }
@@ -1215,7 +1243,7 @@ function ScheduleDialog({
         mode,
         fullEvery: parseInt(fullEvery) || 7,
       }).then(onClose),
-      { loading: 'Saving schedule…', success: 'Schedule saved', error: (e) => `Failed to save schedule: ${apiError(e)}` }
+      { loading: 'Saving schedule…', success: 'Schedule saved', error: failureToast('Failed to save schedule') }
     );
   }
 
@@ -1406,7 +1434,7 @@ function DeleteBackupDialog({
       {
         loading: 'Deleting backup…',
         success: cascade ? 'Backup and its incrementals deleted' : 'Backup deleted',
-        error: (e) => `Failed to delete backup: ${apiError(e)}`,
+        error: failureToast('Failed to delete backup'),
       }
     );
   }
@@ -1487,10 +1515,11 @@ function RestoreDialog({
   const restoreBackup = useRestoreBackup(vmUuid);
   const restoreAsNew = useRestoreBackupAsNewVm(vmUuid);
   // A running VM's disks can't be replaced: the dialog says so before the click, rather
-  // than the server refusing after it with the VM's UUID.
-  const running = vmStatus === 'running';
+  // than the server refusing after it. A paused one holds them just the same.
+  const running = !['stopped', 'deleted', 'loading'].includes(vmStatus);
+  const gone = vmStatus === 'deleted';
   const diskCount = backup.disks.length;
-  const [mode, setMode] = useState<RestoreMode>('overwrite');
+  const [mode, setMode] = useState<RestoreMode>(gone ? 'new' : 'overwrite');
   const [newName, setNewName] = useState(`${vmName}-restored`);
   const [storageDirId, setStorageDirId] = useState('');
   const [startAfter, setStartAfter] = useState(false);
@@ -1500,11 +1529,14 @@ function RestoreDialog({
   function handleRestore() {
     if (mode === 'overwrite') {
       toast.promise(
-        restoreBackup.mutateAsync({ backupId: backup.id }).then(onClose),
+        restoreBackup.mutateAsync({ backupId: backup.id }).then(({ warnings }) => {
+          onClose();
+          warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
+        }),
         {
           loading: 'Restoring…',
           success: 'Restore complete - VM disks replaced',
-          error: (e) => `Restore failed: ${apiError(e)}`,
+          error: failureToast(`Restore of ${vmName} failed`),
         }
       );
       return;
@@ -1520,14 +1552,14 @@ function RestoreDialog({
         })
         .then((created) => {
           onClose();
-          created.warnings.forEach((w) => toast.warning(w));
+          created.warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
           navigate(`/vms/${created.uuid}`);
           return created;
         }),
       {
         loading: 'Rebuilding VM from backup…',
         success: (created) => `Created "${created.name}" from this backup`,
-        error: (e) => `Restore failed: ${apiError(e)}`,
+        error: failureToast('Restore failed'),
       }
     );
   }
@@ -1546,7 +1578,7 @@ function RestoreDialog({
             variant={mode === 'overwrite' ? 'danger' : 'primary'}
             size="sm"
             onClick={handleRestore}
-            disabled={pending || (mode === 'new' && !newName.trim()) || (mode === 'overwrite' && (running || vmStatus === 'loading'))}
+            disabled={pending || (mode === 'new' && !newName.trim()) || (mode === 'overwrite' && (running || gone || vmStatus === 'loading'))}
           >
             <ArchiveRestore size={13} />
             {mode === 'overwrite' ? 'Overwrite' : 'Create VM'}
@@ -1573,10 +1605,15 @@ function RestoreDialog({
         </div>
 
         {mode === 'overwrite' ? (
-          running ? (
+          gone ? (
             <p className="text-[13.5px] leading-relaxed text-muted-foreground">
-              <strong className="font-semibold text-foreground">{vmName}</strong> is running. Power it off first: its
-              disks can't be replaced while it runs.
+              <strong className="font-semibold text-foreground">{vmName}</strong> is no longer on this host, so there is
+              nothing to roll back. Restore it as a new VM instead.
+            </p>
+          ) : running ? (
+            <p className="text-[13.5px] leading-relaxed text-muted-foreground">
+              <strong className="font-semibold text-foreground">{vmName}</strong> is {vmStatus === 'paused' ? 'paused' : 'running'}.
+              Power it off first: its disks can't be replaced while it has them open.
             </p>
           ) : (
             <p className="text-[13.5px] leading-relaxed text-muted-foreground">

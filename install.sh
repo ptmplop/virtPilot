@@ -20,6 +20,32 @@ info() { echo -e "${CYAN}[→]${NC} $*"; }
 warn() { echo -e "${YELLOW}[!]${NC} $*"; }
 die()  { echo -e "${RED}[✗]${NC} $*" >&2; exit 1; }
 
+# Ubuntu upgrades itself in the background, often right after a first boot, and apt gives up at once
+# when it finds that at work.
+apt_install() { apt-get -o DPkg::Lock::Timeout=600 install -y -qq "$@"; }
+# apt does nothing at all until an upgrade that was cut short, by a power cut for one, has been finished.
+finish_packages() {
+  apt-get -qq -o DPkg::Lock::Timeout=600 check && return
+  warn "An earlier package upgrade was cut short on this host. Finishing that first..."
+  local keep=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  dpkg --force-confdef --force-confold --configure -a || true
+  apt-get -o DPkg::Lock::Timeout=600 "${keep[@]}" -y -qq --fix-broken install || true
+}
+# The package lists have a lock of their own, which apt can't be told to wait for.
+apt_update() {
+  local said waited=0
+  until said="$(LC_ALL=C apt-get update -qq 2>&1)"; do
+    if [[ "${said}" != *"Could not get lock"* || "${waited}" -ge 600 ]]; then
+      echo "${said}" >&2
+      return 1
+    fi
+    [[ "${waited}" -gt 0 ]] || info "Another program is using apt. Waiting for it to finish..."
+    sleep 5
+    waited=$((waited + 5))
+  done
+  [[ -z "${said}" ]] || echo "${said}" >&2
+}
+
 # ─── Banner ───────────────────────────────────────────────────────────────────
 echo -e "${BOLD}${CYAN}"
 cat << 'BANNER'
@@ -83,10 +109,11 @@ fi
 
 # ─── APT dependencies ─────────────────────────────────────────────────────────
 info "Updating package lists..."
-apt-get update -qq
+apt_update
+finish_packages
 
 info "Installing system dependencies..."
-apt-get install -y -qq \
+apt_install \
   qemu-kvm \
   libvirt-daemon-system \
   libvirt-clients \
@@ -108,23 +135,26 @@ apt-get install -y -qq \
   python3
 # Before taking a static pool's address, VirtPilot asks who answers for it. The two arping packages
 # conflict, so one an administrator chose stays. The pool works without it, so nothing fails here.
-command -v arping >/dev/null 2>&1 || apt-get install -y -qq iputils-arping || warn "Could not install iputils-arping: static pools can't check an address is free before taking it"
+command -v arping >/dev/null 2>&1 || apt_install iputils-arping || warn "Could not install iputils-arping: static pools can't check an address is free before taking it"
 
-# ─── Node.js 20 ───────────────────────────────────────────────────────────────
-NODE_MAJOR=20
-REQUIRED_NODE="v${NODE_MAJOR}"
+# ─── Node.js 24 ───────────────────────────────────────────────────────────────
+# Which gets security fixes until April 2028. 22 or a newer one that is here already will do.
+NODE_MAJOR=24
 
-if node --version 2>/dev/null | grep -q "^${REQUIRED_NODE}"; then
+if (( $(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0) >= 22 )); then
   log "Node.js $(node --version) already installed"
 else
   info "Installing Node.js ${NODE_MAJOR} via NodeSource..."
   mkdir -p /etc/apt/keyrings
+  # Beside one that is there already, which would be left empty if this fails.
   curl -fsSL "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" \
-    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg.new
+  mv -f /etc/apt/keyrings/nodesource.gpg.new /etc/apt/keyrings/nodesource.gpg
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
-  apt-get update -qq
-  apt-get install -y -qq nodejs
+  apt_update
+  # On a host that has VirtPilot, needrestart would restart it here, with modules built for the old one.
+  NEEDRESTART_SUSPEND=1 apt_install nodejs
   log "Node.js $(node --version) installed"
 fi
 
@@ -146,20 +176,9 @@ systemctl start libvirtd
 log "libvirtd running"
 
 # ─── Build ────────────────────────────────────────────────────────────────────
-info "Installing npm dependencies (this may take a minute on first run)..."
+info "Installing npm dependencies and building VirtPilot (this may take a minute or two)..."
 cd "$INSTALL_DIR"
-# Use `npm ci` to enforce the lockfile — refuses to install if the lockfile
-# disagrees with package.json, defending against tampered npm registry mirrors.
-# Falls back to `npm install` if the lockfile is missing (first-time clones
-# from a tag that pre-dates lockfile commits).
-if [[ -f package-lock.json ]]; then
-  npm ci --no-fund --no-audit
-else
-  npm install --no-fund --no-audit
-fi
-
-info "Building VirtPilot..."
-npm run build 2>&1
+bash scripts/build.sh 2>&1
 log "Build complete"
 
 # ─── Storage directories ──────────────────────────────────────────────────────
@@ -404,7 +423,7 @@ log "Configuration written"
 # Ports 80 and 443 are intentionally left alone.
 
 info "Installing nginx..."
-apt-get install -y -qq nginx
+apt_install nginx
 
 # On a host that had no nginx before, the package ships an enabled default vhost
 # on :80 serving the welcome page — a plain-HTTP service the operator never
@@ -522,14 +541,14 @@ fi
 # The service user needs to run a tiny set of privileged commands:
 #  - iptables / ip link (firewall + bridge management)
 #  - systemd-run (self-upgrade orchestration)
-#  - systemctl reset-failed on the transient upgrade unit only
-#  - apt-get -y upgrade (the dashboard's "update system packages" button). The
-#    bare `apt-get` grant this replaces was a root shell in disguise:
-#    `apt-get -o APT::Update::Pre-Invoke::=<cmd> update` runs <cmd> as root.
+#  - systemctl reset-failed on the two transient upgrade units only
+#    (There is none for apt-get: run from the service it is in the service's
+#    sandbox, where /lib/modules is empty, and a package that rebuilds the
+#    initramfs then leaves a host that doesn't boot. It has a unit of its own.)
 #  - qemu-img as libvirt-qemu (backup of running VMs — the disk file is chowned
 #    to libvirt-qemu by libvirt's dynamic_ownership and mode 0600, so the
 #    unprivileged service user cannot read it directly)
-# The upgrade itself is launched via systemd-run (routes/system.ts), never via
+# The upgrades are launched via systemd-run (services/hostUpgrades.ts), never via
 # a direct `sudo bash update.sh` — that grant was vestigial and is gone.
 # systemd-run stays unrestricted, and it is the one rule that keeps the service
 # account effectively root: `--property=ExecStartPre=…` runs anything. Sudoers
@@ -546,8 +565,8 @@ cat > "${SUDOERS_FILE}" << EOF
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/sbin/iptables, /sbin/iptables, /usr/sbin/ip, /sbin/ip
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemd-run
 ${SERVICE_USER} ALL=(root) NOPASSWD: /bin/systemctl reset-failed virtpilot-update.service, /usr/bin/systemctl reset-failed virtpilot-update.service
+${SERVICE_USER} ALL=(root) NOPASSWD: /bin/systemctl reset-failed virtpilot-apt.service, /usr/bin/systemctl reset-failed virtpilot-apt.service
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/journalctl
-${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/apt-get -y upgrade
 ${SERVICE_USER} ALL=(libvirt-qemu) NOPASSWD: /usr/bin/qemu-img
 EOF
 chmod 0440 "${SUDOERS_FILE}"
@@ -558,8 +577,9 @@ log "Sudoers rules installed"
 # are, which is the one thing it reads from .env, and it reads it rather than running it.
 install_firewall_hook() {
   local env="${INSTALL_DIR}/packages/backend/.env" dir root tmp
-  dir="$(grep -m1 '^CLOUD_INIT_DIR=' "${env}" 2>/dev/null | cut -d= -f2-)"
-  root="$(grep -m1 '^STORAGE_ROOT=' "${env}" 2>/dev/null | cut -d= -f2-)"
+  # Either may be missing, which is no reason to stop.
+  dir="$(sed -n '/^CLOUD_INIT_DIR=/{s///p;q}' "${env}" 2>/dev/null || true)"
+  root="$(sed -n '/^STORAGE_ROOT=/{s///p;q}' "${env}" 2>/dev/null || true)"
   dir="${dir:-${root:-/var/lib/virtpilot}/cloud-init}"
   [[ "${dir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || { warn "CLOUD_INIT_DIR is not a plain path, so the firewall hook was not installed"; return 0; }
   install -d -m 0755 /etc/libvirt/hooks/qemu.d
@@ -620,7 +640,7 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 # NB: this heredoc is unquoted (it has to expand ${INSTALL_DIR} and friends),
 # so never use backticks in these comments - the shell runs them as commands.
 # The blast-radius argument is illusory here - the service already has sudo
-# rights to apt-get/systemctl per /etc/sudoers.d/virtpilot, which is strictly
+# rights to systemd-run per /etc/sudoers.d/virtpilot, which is strictly
 # more powerful than any cap a hostile exec could gain. The real isolation
 # is ProtectSystem=strict + ProtectKernel* + ReadWritePaths below.
 WorkingDirectory=${INSTALL_DIR}
@@ -633,8 +653,9 @@ StandardError=journal
 SyslogIdentifier=virtpilot
 
 # Hardening - limits the blast radius if the backend is ever exploited. We
-# deliberately do NOT set NoNewPrivileges here: the in-app self-upgrade and
-# "apt upgrade" flows shell out to "sudo systemd-run" / "sudo apt-get", and
+# deliberately do NOT set NoNewPrivileges here: both upgrades the dashboard
+# offers shell out to "sudo systemd-run" (never to apt-get itself, which would
+# run in this sandbox and see no /lib/modules), and
 # the kernel's no_new_privs bit makes sudo refuse to elevate even with the
 # NOPASSWD rules in /etc/sudoers.d/virtpilot. The other hardening below all
 # stays in force.
@@ -651,7 +672,7 @@ ProtectControlGroups=true
 # hardening below (ProtectKernel*, ProtectControlGroups, RestrictNamespaces,
 # RestrictRealtime, LockPersonality) still constrains exec-time behaviour;
 # the realistic blast-radius difference is small given the service already
-# has sudo NOPASSWD on apt-get/systemctl per /etc/sudoers.d/virtpilot.
+# has sudo NOPASSWD on systemd-run per /etc/sudoers.d/virtpilot.
 # RestrictSUIDSGID is deliberately omitted. Per systemd.exec(5) it "implies
 # NoNewPrivileges=yes, ignoring the value of [the explicit NoNewPrivileges]
 # setting" - so leaving it on silently re-enables the kernel no_new_privs bit
@@ -674,71 +695,71 @@ systemctl daemon-reload
 systemctl enable virtpilot
 
 # ─── Default NAT network (myNet) ──────────────────────────────────────────────
-# Seed a NAT network on bridge vp0 / 10.0.1.0/24 so a fresh install has working
-# VM networking without first visiting the dashboard. Idempotent: skipped if
-# networks.json already contains an entry named "myNet".
+# Seed a NAT network so a fresh install has working VM networking without first
+# visiting the dashboard. Only where there has never been one: once the
+# dashboard has written networks.json, what it holds is the operator's choice,
+# an empty list included.
 NETWORKS_JSON="/var/lib/virtpilot/networks.json"
-if [[ -f "${NETWORKS_JSON}" ]] && grep -q '"name": *"myNet"' "${NETWORKS_JSON}"; then
-  log "Default network 'myNet' already present - leaving in place"
-else
-  info "Creating default NAT network 'myNet' (10.0.1.0/24, bridge vp0)..."
-  NET_UUID="$(cat /proc/sys/kernel/random/uuid)"
-  LIBVIRT_NET_NAME="virtpilot-${NET_UUID:0:8}"
-  NET_XML="$(mktemp)"
-  cat > "${NET_XML}" << NETXML
-<network>
-  <name>${LIBVIRT_NET_NAME}</name>
-  <forward mode='nat'/>
-  <bridge name='vp0' stp='on' delay='0'/>
-  <ip address='10.0.1.1' prefix='24'>
-    <dhcp>
-      <range start='10.0.1.2' end='10.0.1.254'/>
-    </dhcp>
-  </ip>
-</network>
-NETXML
-  virsh -c qemu:///system net-define "${NET_XML}" >/dev/null
-  virsh -c qemu:///system net-start "${LIBVIRT_NET_NAME}" >/dev/null
-  virsh -c qemu:///system net-autostart "${LIBVIRT_NET_NAME}" >/dev/null
-  rm -f "${NET_XML}"
 
-  # Append to networks.json so the dashboard sees it. The backend reads this
-  # file from disk on every list call, so no service restart is needed.
-  NET_CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
-  NETWORKS_JSON="${NETWORKS_JSON}" \
-  NET_UUID="${NET_UUID}" \
-  LIBVIRT_NET_NAME="${LIBVIRT_NET_NAME}" \
-  NET_CREATED_AT="${NET_CREATED_AT}" \
-  node -e '
+seed_default_network() {
+  local dir bridge="vp0" n ignore="" name virsh=(virsh -c qemu:///system)
+  dir="$(mktemp -d)" || return 1
+  chown "${SERVICE_USER}:" "${dir}"
+  for n in {0..99}; do
+    bridge="vp${n}"
+    [[ -e "/sys/class/net/${bridge}" ]] || break
+  done
+  # dnsmasq 2.81 and later can tell a clone from its original.
+  dnsmasq --test --conf-file=/dev/null --dhcp-ignore-clid >/dev/null 2>&1 && ignore=1
+  # Written by the backend's own code, so it is the network the dashboard would
+  # make, on a range that nothing this host can reach is using.
+  ip -j -4 route show | sudo -u "${SERVICE_USER}" node -e '
     const fs = require("fs");
-    const p = process.env.NETWORKS_JSON;
-    let arr = [];
-    try { arr = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
-    arr.push({
-      id: process.env.NET_UUID,
-      name: "myNet",
-      type: "nat",
-      cidr: "10.0.1.0/24",
-      gateway: "10.0.1.1",
-      dns: ["1.1.1.1", "8.8.8.8"],
-      bridge: "vp0",
-      libvirtName: process.env.LIBVIRT_NET_NAME,
-      createdAt: process.env.NET_CREATED_AT,
-    });
-    fs.writeFileSync(p, JSON.stringify(arr, null, 2));
-  '
-  chown "${SERVICE_USER}:${SERVICE_USER}" "${NETWORKS_JSON}"
-  chmod 600 "${NETWORKS_JSON}"
-  log "Default network 'myNet' created (${LIBVIRT_NET_NAME})"
+    const { randomUUID } = require("crypto");
+    const [repo, dir, bridge, ignore] = process.argv.slice(1);
+    const { natNetworkXml, parseHostRoutes, routeInTheWay } = require(`${repo}/packages/backend/dist/lib/natNetwork.js`);
+    // What is behind a router counts too: nobody has been asked whether to cut it off.
+    const routes = parseHostRoutes(fs.readFileSync(0, "utf8")).map((route) => ({ ...route, direct: true }));
+    const net = ["10.0.1", "10.77.1", "172.30.1", "192.168.177"].find((n) => !routeInTheWay(`${n}.0/24`, routes));
+    if (!net) {
+      console.error("every range it could use overlaps a network this host is on or has a route to");
+      process.exit(1);
+    }
+    const id = randomUUID();
+    const libvirtName = `virtpilot-${id.slice(0, 8)}`;
+    const [cidr, gateway] = [`${net}.0/24`, `${net}.1`];
+    fs.writeFileSync(`${dir}/name`, libvirtName);
+    fs.writeFileSync(`${dir}/cidr`, cidr);
+    fs.writeFileSync(`${dir}/net.xml`, natNetworkXml({ libvirtName, bridge, gateway, prefix: 24, start: `${net}.2`, end: `${net}.254`, dns: [], ignoreClientIds: ignore === "1" }));
+    fs.writeFileSync(`${dir}/networks.json`, JSON.stringify([{ id, name: "myNet", type: "nat", cidr, gateway, dns: [], bridge, libvirtName, createdAt: new Date().toISOString() }], null, 2));
+  ' "${INSTALL_DIR}" "${dir}" "${bridge}" "${ignore}" || return 1
+  name="$(cat "${dir}/name")"
+  "${virsh[@]}" net-define "${dir}/net.xml" >/dev/null || return 1
+  if ! { "${virsh[@]}" net-start "${name}" && "${virsh[@]}" net-autostart "${name}"; } >/dev/null; then
+    # Left defined, it would keep the bridge's name from every network made later.
+    "${virsh[@]}" net-destroy "${name}" >/dev/null 2>&1 || true
+    "${virsh[@]}" net-undefine "${name}" >/dev/null 2>&1 || true
+    return 1
+  fi
+  install -m 600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${dir}/networks.json" "${NETWORKS_JSON}"
+  log "Default network 'myNet' created ($(cat "${dir}/cidr"), bridge ${bridge})"
+  rm -rf "${dir}"
+}
+
+if [[ -f "${NETWORKS_JSON}" ]]; then
+  log "Networks are set up already - leaving them as they are"
+else
+  info "Creating a default NAT network, 'myNet'..."
+  seed_default_network || warn "No default network was made. Add one on the Networks page before you create a VM."
 fi
 
-systemctl restart virtpilot
-
-# Brief wait then check status
-sleep 2
-if systemctl is-active --quiet virtpilot; then
+# Which version was finished on this host, for update.sh and the dashboard. Before the start, as that
+# is when VirtPilot looks for it.
+node -p "require('${INSTALL_DIR}/packages/backend/package.json').version" > "${INSTALL_DIR}/.installed-version"
+if systemctl restart virtpilot && sleep 2 && systemctl is-active --quiet virtpilot; then
   log "VirtPilot service started"
 else
+  rm -f "${INSTALL_DIR}/.installed-version"
   warn "Service may not have started cleanly. Check: journalctl -u virtpilot -n 30"
 fi
 

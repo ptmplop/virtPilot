@@ -201,7 +201,7 @@ html, body, #root { height: 100%; }
   }
   /* Its title bar: a label on the left, readouts or actions on the right. */
   .panel-head {
-    @apply flex min-h-[48px] items-center gap-3 border-b border-border px-5 py-2.5;
+    @apply flex min-h-[48px] flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-5 py-2.5;
   }
   .panel-title {
     @apply text-[13.5px] font-semibold leading-5 text-foreground;

@@ -1,22 +1,24 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
+import type { SourceFile } from '@/lib/sourceFile';
 import type { Template } from '@/types';
 
-export function useTemplates() {
-  return useQuery({
-    queryKey: ['templates'],
-    queryFn: async () => {
-      const { data } = await api.get<{ templates: Template[] }>('/api/templates');
-      return data.templates;
-    },
-  });
-}
+const templatesQuery = {
+  queryKey: ['templates'],
+  queryFn: async () => (await api.get<{ templates: Template[]; unavailable: string[] }>('/api/templates')).data,
+};
+
+export const useTemplates = () => useQuery({ ...templatesQuery, select: (answer) => answer.templates });
+
+/** Why some may be missing from the list: a sentence for each storage directory that can't be read. */
+export const useTemplatesUnavailable = () => useQuery({ ...templatesQuery, select: (answer) => answer.unavailable }).data ?? [];
 
 export function useDeleteTemplate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (filename: string) => {
-      await api.delete(`/api/templates/${encodeURIComponent(filename)}`);
+    mutationFn: async ({ filename, storageDirId }: SourceFile) => {
+      await api.delete(`/api/templates/${encodeURIComponent(filename)}`, { params: { storageDirId } });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['templates'] });
@@ -30,8 +32,8 @@ export function useDeleteTemplate() {
 export function useRenameTemplate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ filename, name }: { filename: string; name: string }) => {
-      await api.patch(`/api/templates/${encodeURIComponent(filename)}`, { name });
+    mutationFn: async ({ filename, storageDirId, name }: SourceFile & { name: string }) => {
+      await api.patch(`/api/templates/${encodeURIComponent(filename)}`, { name }, { params: { storageDirId } });
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['templates'] }),
   });
@@ -46,7 +48,6 @@ export function useUploadTemplate(onProgress?: (pct: number) => void) {
       if (displayName?.trim()) form.append('name', displayName.trim());
       if (storageDirId) form.append('storageDirId', storageDirId);
       await api.post('/api/templates/upload', form, {
-        timeout: 0,
         signal,
         onUploadProgress: (e) => {
           if (e.total && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
@@ -58,14 +59,6 @@ export function useUploadTemplate(onProgress?: (pct: number) => void) {
       qc.invalidateQueries({ queryKey: ['storage-dirs'] });
     },
   });
-}
-
-export interface DownloadJob {
-  filename: string;
-  bytesDownloaded: number;
-  totalBytes: number;
-  status: 'downloading' | 'done' | 'error' | 'cancelled';
-  error?: string;
 }
 
 export function useDownloadTemplateFromUrl() {
@@ -88,8 +81,8 @@ export function useCancelTemplateDownload() {
 export function useMoveTemplate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ filename, storageDirId }: { filename: string; storageDirId: string }) => {
-      await api.post(`/api/templates/${encodeURIComponent(filename)}/move`, { storageDirId });
+    mutationFn: async ({ filename, storageDirId, to }: SourceFile & { to: string }) => {
+      await api.post(`/api/templates/${encodeURIComponent(filename)}/move`, { storageDirId: to }, { params: { storageDirId } });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['templates'] });

@@ -1,293 +1,229 @@
-// Produces a consistent copy of a VM's disks without stalling the guest.
+// Copies a VM's disks without stalling its guest. A backup and a clone both need
+// that, and both need the same of it: every disk as it was at one moment, and
+// how far that can be trusted.
 //
-// Shared by the backup engine and the VM-clone flow, because both need exactly
-// the same thing: "give me a point-in-time image of these disks, and tell me
-// how trustworthy it is".
+// Four ways, best first. Each is only tried when the one before can't be used,
+// and `notes` says why, for whoever wonders about a crash-consistent backup.
 //
-// Four tiers, best first. Each falls through to the next only when the one
-// above is unavailable or fails, and every degradation is recorded in `notes`
-// so the operator can see *why* a backup came out crash-consistent.
+//   1. libvirt-backup    QEMU copies what is about to be overwritten, itself. The
+//                        guest is held still for the milliseconds it takes to
+//                        start. The only way to copy just what has changed.
+//   2. snapshot-convert  The VM writes to a layer on the side while what is under
+//                        it is copied. The layer is merged back afterwards.
+//   3. direct-convert    The disk is copied while it is being written to.
+//   4. offline-convert   The VM is off, so nothing moves.
 //
-//   1. libvirt-backup   qemu does copy-before-write internally. Guest freeze is
-//                       the job's start latency (milliseconds). Only tier that
-//                       can produce incrementals.
-//   2. snapshot-convert Pivot the domain onto a throwaway overlay, copy the now
-//                       static base, commit the overlay back.
-//   3. direct-convert   Copy the live disk with no coordination at all.
-//                       Crash-consistent; the last resort for a running VM.
-//   4. offline-convert  VM is off, the image is idle. Always consistent.
+// A copy that would fill the disk it goes to is refused before it starts, and one
+// that ran out of room all the same isn't tried another way: see copyRoom.
 //
-// Tier 3 deliberately does NOT freeze the guest for the duration of the copy.
-// That was the old behaviour and it held guest filesystems frozen for as long
-// as the copy took — up to an hour on a large disk, long enough to trip guest
-// watchdogs and stall every application on the machine.
+// The guest is never kept still for as long as a copy takes: up to an hour on a
+// large disk, long enough to trip its watchdogs and stall all that runs on it.
+// Whoever calls this holds the VM (see vmHold).
 
 import fs from 'fs/promises';
-import * as vmService from './vmService.js';
+import path from 'path';
+import { assertRoom } from '../lib/diskRoom.js';
+import { failureOf } from '../lib/httpError.js';
+import { validateDiskTarget, validateVmUuid } from '../lib/validate.js';
+import { assertCopiesFit } from './copyRoom.js';
+import { ALL_DAY, needVm } from './domain.js';
+import { whileQuiet } from './guestAgent.js';
 import * as libvirtBackup from './libvirtBackupService.js';
-import { run, qemuImg } from './safeExec.js';
-import { validateVmUuid, validateDiskTarget } from '../lib/validate.js';
+import { qemuImg, run } from './safeExec.js';
+import { endCopyLayers, startCopyLayers, type StartedLayers } from './snapshotService.js';
+import { assertFileReady, sharesDiskWithVms } from './storageDirService.js';
+import { openToQemu, takeBack } from './storageHealth.js';
+import { makeImage } from './storageService.js';
 import type { TraceEntry } from './traceService.js';
 
 export type CopyMethod = 'libvirt-backup' | 'snapshot-convert' | 'direct-convert' | 'offline-convert';
 
-export interface DiskCopyBacking {
-  /** Resolvable now, so `qemu-img create` can read the parent's size. */
-  absolutePath: string;
-  /** Stored in the image, so the whole backup tree stays relocatable. */
-  relativePath: string;
-}
-
 export interface DiskCopySpec {
-  /** libvirt disk target, e.g. `vda` */
+  /** libvirt's name for the disk, such as `vda`. */
   target: string;
-  /** The domain's current image for that target, captured before any snapshot. */
+  /** The image the VM reads and writes now. */
   sourcePath: string;
-  /** Absolute path to write the copy to. */
+  /** What kind of image that is: `qcow2`, `raw`. */
+  format: string;
+  /** Where the copy goes. It is always qcow2. */
   destPath: string;
-  /** Parent image to layer this copy on top of. Incremental copies only. */
-  backing?: DiskCopyBacking;
+  /**
+   * The copy this one only holds the changes to, as it is written in the image: relative, so that
+   * all of a VM's backups can be moved together.
+   */
+  backing?: string;
 }
 
 export interface DiskCopyOptions {
   vmUuid: string;
-  vmName: string;
-  running: boolean;
+  /** QEMU has the disks open. */
+  live: boolean;
   disks: DiskCopySpec[];
-  /** Targets present on the domain that must not be copied (cdroms). */
+  /** Everything else the VM has: libvirt takes a disk nobody mentions to be one it should copy. */
   excludeTargets: string[];
-  /** Compress the output with `qemu-img -c`. Ignored for incrementals. */
+  /** Not for a copy of what has changed. */
   compress?: boolean;
-  /** Create this checkpoint alongside the copy, enabling later incrementals. */
+  /** Leave this checkpoint behind, for a later copy of only what has changed since. */
   createCheckpoint?: string;
-  /** Copy only clusters changed since this checkpoint. Forces the libvirt tier. */
+  /** Copy only what has changed since this checkpoint. */
   incrementalFrom?: string;
-  /** Snapshot name to use for the tier-2 overlay. */
-  snapshotLabel: string;
-  timeoutMs?: number;
+  /** What the layers of the second way are called after. */
+  label: string;
   trace?: TraceEntry[];
 }
 
 export interface DiskCopyResult {
   method: CopyMethod;
-  /** Guest filesystems were quiesced, or the VM was off — restorable without fsck. */
+  /** The guest had written everything out, or was off: nothing will need repairing. */
   consistent: boolean;
   checkpointCreated: boolean;
   compressed: boolean;
-  /** Operator-facing explanation of any fallback that was taken. */
   notes: string[];
 }
 
-const DEFAULT_TIMEOUT = 6 * 60 * 60_000;
+// Measured on a 1 GB image: 5 s, against 80 s for zlib on its one thread, and slightly smaller.
+const COMPRESSED = ['-c', '-o', 'compression_type=zstd', '-W', '-m', '16'];
 
-function convertArgs(src: string, dest: string, opts: { compress?: boolean; forceShare?: boolean }): string[] {
-  const args = ['convert'];
-  if (opts.forceShare) args.push('-U');
-  if (opts.compress) args.push('-c');
-  args.push('-f', 'qcow2', '-O', 'qcow2', src, dest);
-  return args;
+/** Makes one complete image of another and all it is layered on. */
+async function convert(source: { file: string; format: string }, dest: string, opts: { compress?: boolean; inUse?: boolean; trace?: TraceEntry[] }): Promise<void> {
+  const args = ['convert', ...(opts.inUse ? ['-U'] : []), ...(opts.compress ? COMPRESSED : []), '-f', source.format, '-O', 'qcow2', source.file, dest];
+  await makeImage(dest, () => qemuImg(args, { timeout: ALL_DAY, trace: opts.trace }));
 }
 
-// Re-encode an already-written image in place. Used only when the operator has
-// asked for compression on a path that cannot compress inline (libvirt's block
-// job writes uncompressed). Costs one extra pass and transiently doubles the
-// space used by that disk in the backup directory.
-async function compressInPlace(destPath: string, timeoutMs: number, trace?: TraceEntry[]): Promise<void> {
-  const tmp = `${destPath}.compressing`;
+const outOfRoom = (err: unknown): boolean => failureOf(err).status === 507;
+
+/**
+ * libvirt writes what it copies as it is. Compressing that takes a second pass, and for a while the
+ * room for both. Without that it stays as it is, which is a good backup too. Says whether it was done.
+ */
+async function compressInPlace(file: string, trace?: TraceEntry[]): Promise<boolean> {
+  const smaller = `${file}.compressing`;
   try {
-    await qemuImg(convertArgs(destPath, tmp, { compress: true }), { timeout: timeoutMs, trace });
-    // rename() needs write permission on the directory, not on either file, so
-    // it works even though qemu-img wrote `tmp` as libvirt-qemu.
-    await fs.rename(tmp, destPath);
+    await assertRoom(path.dirname(file), (await fs.stat(file)).size);
+    await convert({ file, format: 'qcow2' }, smaller, { compress: true, trace });
   } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
+    if (outOfRoom(err)) return false;
     throw err;
   }
+  await fs.rename(smaller, file);
+  return true;
 }
 
-async function virtualSizeBytes(imagePath: string): Promise<number> {
-  // -U because the source may be open by a running guest.
-  const out = await qemuImg(['info', '-U', '--output=json', imagePath], { timeout: 60_000 });
-  const size = (JSON.parse(out) as { 'virtual-size'?: number })['virtual-size'];
-  if (typeof size !== 'number' || size <= 0) throw new Error(`Could not read the virtual size of ${imagePath}`);
-  return size;
+/** Refuses a copy there is no room for. Here, as nothing has been frozen, layered or written yet. */
+async function assertItFits(opts: DiskCopyOptions, compress: boolean): Promise<void> {
+  const folder = path.dirname(opts.disks[0].destPath);
+  if (opts.incrementalFrom) {
+    const changed = await libvirtBackup.changedSince(opts.vmUuid, opts.incrementalFrom, opts.disks.map(({ target }) => target));
+    return assertRoom(folder, changed);
+  }
+  // How small it gets nobody knows. Where no VM has its disks, running out of room stops nothing but the copy.
+  if (compress && !opts.live && !await sharesDiskWithVms(folder)) return undefined;
+  return assertCopiesFit(opts.disks.map(({ sourcePath, format, destPath }) => ({ file: sourcePath, format, dest: destPath })));
 }
 
 /**
- * Creates the empty target image a push-mode backup will be written into.
- *
- * Done as the service account (not via the libvirt-qemu wrapper) so the
- * finished backup is owned by us at mode 0660 — readable both by the service
- * and, through the shared group, by every later `qemu-img` call. Letting
- * libvirt create the file instead leaves it `root:root 0600` once the job
- * releases it, which silently breaks incrementals and restores.
+ * The empty image libvirt will write into. Made here, as one it makes itself is root's alone once
+ * the job is done, and nothing could ever read that backup again.
  */
-async function precreateBackupTarget(spec: DiskCopySpec, trace?: TraceEntry[]): Promise<void> {
-  await fs.unlink(spec.destPath).catch(() => { /* no leftover from an aborted run */ });
+async function makeTarget({ sourcePath, format, destPath, backing }: DiskCopySpec, trace?: TraceEntry[]): Promise<void> {
+  await fs.rm(destPath, { force: true });
+  const info = JSON.parse(await qemuImg(['info', '-U', '-f', format, '--output=json', sourcePath], { timeout: 60_000 })) as { 'virtual-size': number };
+  // A size of its own even on top of another: the disk may have been grown since that one.
+  await run('qemu-img', ['create', '-f', 'qcow2', ...(backing ? ['-F', 'qcow2', '-b', backing] : []), destPath, String(info['virtual-size'])],
+    { timeout: 120_000, trace, cwd: path.dirname(destPath) });
+  await openToQemu(destPath);
+}
 
-  if (spec.backing) {
-    // Created against the absolute path so qemu-img can open the parent to
-    // inherit its virtual size, then rewritten to the relative form with a
-    // metadata-only rebase.
-    await run(
-      'qemu-img',
-      ['create', '-f', 'qcow2', '-F', 'qcow2', '-b', spec.backing.absolutePath, spec.destPath],
-      { timeout: 120_000, trace },
-    );
-    await run(
-      'qemu-img',
-      ['rebase', '-u', '-F', 'qcow2', '-b', spec.backing.relativePath, spec.destPath],
-      { timeout: 120_000, trace },
-    );
-  } else {
-    const size = await virtualSizeBytes(spec.sourcePath);
-    await run('qemu-img', ['create', '-f', 'qcow2', spec.destPath, String(size)], { timeout: 120_000, trace });
+const NO_AGENT = 'The guest agent did not answer, so the copy is crash-consistent: as if the power had been cut at that moment.';
+
+async function byLibvirt(uuid: string, opts: DiskCopyOptions, compress: boolean, notes: string[]): Promise<DiskCopyResult> {
+  for (const disk of opts.disks) await makeTarget(disk, opts.trace);
+  const { quiet } = await whileQuiet(uuid, () => libvirtBackup.beginPushBackup({
+    vmUuid: uuid,
+    disks: opts.disks.map(({ target, destPath }) => ({ target, destPath })),
+    excludeTargets: opts.excludeTargets,
+    incrementalFrom: opts.incrementalFrom,
+    createCheckpoint: opts.createCheckpoint,
+    reuseExternal: true,
+    trace: opts.trace,
+  }));
+  await libvirtBackup.waitForBackupJob(uuid);
+  for (const { destPath } of opts.disks) await takeBack(destPath);
+  let compressed = compress;
+  if (compress) for (const { destPath } of opts.disks) compressed = await compressInPlace(destPath, opts.trace) && compressed;
+  if (compress && !compressed) notes.push('It is not compressed, as there was no room for the compressed copy beside the first one.');
+  if (!quiet) notes.push(NO_AGENT);
+
+  // Asked rather than assumed: every later backup trusts that it is there to build on.
+  const checkpointCreated = !!opts.createCheckpoint && await libvirtBackup.checkpointExists(uuid, opts.createCheckpoint).catch(() => false);
+  if (opts.createCheckpoint && !checkpointCreated) notes.push('libvirt kept no checkpoint of this backup, so the next one can\'t be an incremental.');
+  return { method: 'libvirt-backup', consistent: quiet, checkpointCreated, compressed, notes };
+}
+
+async function besideLayers(uuid: string, layers: StartedLayers, opts: DiskCopyOptions, compress: boolean, notes: string[]): Promise<DiskCopyResult> {
+  const moving: string[] = [];
+  try {
+    for (const disk of opts.disks) {
+      const still = layers.disks.find(({ target }) => target === disk.target);
+      if (!still) moving.push(disk.target);
+      await convert({ file: still?.base ?? disk.sourcePath, format: disk.format }, disk.destPath, { compress, inUse: true, trace: opts.trace });
+    }
+  } finally {
+    const problem = await endCopyLayers(uuid, opts.trace ?? []);
+    if (problem) notes.push(`What the VM wrote during the copy could not be merged back into its disks yet. ${problem} It is tried again before the next backup or snapshot, and the VM goes on as it is.`);
   }
-
-  await fs.chmod(spec.destPath, 0o660).catch(() => { /* best-effort */ });
+  if (moving.length > 0) notes.push(`${moving.join(', ')} can't be snapshotted, and was copied while the guest was writing to it. After a restore it may need a file system check.`);
+  if (!layers.quiet) notes.push(NO_AGENT);
+  return { method: 'snapshot-convert', consistent: layers.quiet && moving.length === 0, checkpointCreated: false, compressed: compress, notes };
 }
 
 export async function copyVmDisks(opts: DiskCopyOptions): Promise<DiskCopyResult> {
   const uuid = validateVmUuid(opts.vmUuid);
-  for (const d of opts.disks) validateDiskTarget(d.target);
+  for (const { target } of opts.disks) validateDiskTarget(target);
   if (opts.disks.length === 0) throw new Error('copyVmDisks: no disks to copy');
-
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT;
-  const notes: string[] = [];
   const compress = !!opts.compress && !opts.incrementalFrom;
+  const notes: string[] = [];
+  const startOver = async () => { for (const { destPath } of opts.disks) await fs.rm(destPath, { force: true }); };
+  // On a volume that isn't mounted a disk only looks deleted.
+  for (const { sourcePath } of opts.disks) await assertFileReady(sourcePath);
+  await assertItFits(opts, compress);
 
-  // ── Tier 4: VM is off ──────────────────────────────────────────────────────
-  if (!opts.running) {
-    if (opts.incrementalFrom) {
-      throw new Error('Incremental backups require the VM to be running - libvirt cannot read dirty bitmaps from a stopped domain');
-    }
-    for (const d of opts.disks) {
-      await qemuImg(convertArgs(d.sourcePath, d.destPath, { compress }), { timeout: timeoutMs, trace: opts.trace });
-    }
-    return { method: 'offline-convert', consistent: true, checkpointCreated: false, compressed: compress, notes };
+  if (!opts.live) {
+    if (opts.incrementalFrom) throw new Error('only a running VM can say what has changed');
+    for (const disk of opts.disks) await convert({ file: disk.sourcePath, format: disk.format }, disk.destPath, { compress, trace: opts.trace });
+    // What the guest had yet to write out is in the memory it was stopped with, and no copy has that.
+    const { memorySaved = false } = await needVm(uuid);
+    if (memorySaved) notes.push('The VM was stopped with its memory saved, which is not in the copy, so that is crash-consistent: as if the power had been cut at that moment.');
+    return { method: 'offline-convert', consistent: !memorySaved, checkpointCreated: false, compressed: compress, notes };
   }
 
-  // ── Tier 1: libvirt push-mode backup ───────────────────────────────────────
-  const supported = await libvirtBackup.isBackupSupported();
-  if (supported) {
+  if (await libvirtBackup.isBackupSupported()) {
+    // One that was paused before stays so.
+    const ran = (await needVm(uuid)).status === 'running';
     try {
-      for (const d of opts.disks) await precreateBackupTarget(d, opts.trace);
-
-      // The freeze only has to span `backup-begin`, which returns once qemu has
-      // the job running and the point-in-time captured.
-      const frozen = await vmService.fsFreeze(uuid);
-      try {
-        await libvirtBackup.beginPushBackup({
-          vmUuid: uuid,
-          disks: opts.disks.map((d) => ({ target: d.target, destPath: d.destPath })),
-          excludeTargets: opts.excludeTargets,
-          incrementalFrom: opts.incrementalFrom,
-          createCheckpoint: opts.createCheckpoint,
-          reuseExternal: true,
-          trace: opts.trace,
-        });
-      } finally {
-        if (frozen) await vmService.fsThaw(uuid);
-      }
-
-      await libvirtBackup.waitForBackupJob(uuid, timeoutMs);
-
-      // libvirt hands back the target files only once the job is done; confirm
-      // they exist before declaring success, since a job whose completion stats
-      // libvirt had already discarded reads as "not failed".
-      for (const d of opts.disks) {
-        try {
-          await fs.access(d.destPath);
-        } catch {
-          throw new Error(`libvirt reported no failure but produced no image for ${d.target}`);
-        }
-      }
-
-      if (compress) {
-        for (const d of opts.disks) await compressInPlace(d.destPath, timeoutMs, opts.trace);
-      }
-      if (!frozen) {
-        notes.push('Guest agent unavailable - the copy is crash-consistent rather than application-consistent.');
-      }
-      // Ask libvirt whether the checkpoint is really there rather than assuming
-      // it because we passed the argument. The manifest's `checkpointName` is
-      // what every later run trusts to decide it can chain, so recording one
-      // that does not exist produces a backup advertised as chainable that
-      // nothing can chain onto — and hides the failure from the alert that
-      // exists to catch exactly this.
-      const checkpointCreated = opts.createCheckpoint
-        ? await libvirtBackup.checkpointExists(uuid, opts.createCheckpoint)
-        : false;
-      if (opts.createCheckpoint && !checkpointCreated) {
-        notes.push(
-          `The backup completed but no checkpoint was left behind (${opts.createCheckpoint} is not in libvirt), `
-          + 'so the next run cannot be an incremental.',
-        );
-      }
-      return {
-        method: 'libvirt-backup',
-        consistent: frozen,
-        checkpointCreated,
-        compressed: compress,
-        notes,
-      };
+      return await byLibvirt(uuid, opts, compress, notes);
     } catch (err) {
-      if (opts.incrementalFrom) {
-        // There is no non-libvirt way to compute a delta, so an incremental
-        // cannot degrade — the caller retries as a full backup instead.
-        throw err;
-      }
-      notes.push(`libvirt push-mode backup failed (${String(err)}); fell back to a snapshot-assisted copy.`);
-      // Partial output from the aborted job would otherwise be mistaken for a
-      // real image by the fallback tiers.
-      for (const d of opts.disks) await fs.unlink(d.destPath).catch(() => {});
+      // Ended first, as what it was writing to goes next.
+      const again = await libvirtBackup.canCopyAgain(uuid);
+      if (ran) await libvirtBackup.resumeAfterBackup(uuid);
+      await startOver();
+      // Nothing else can tell what has changed. The caller takes a full backup instead.
+      if (opts.incrementalFrom || !again || outOfRoom(err)) throw err;
+      notes.push(`libvirt could not back it up (${failureOf(err).error}), so it was copied from under a snapshot.`);
     }
   } else if (opts.incrementalFrom) {
-    throw new Error('This host\'s libvirt/qemu does not support incremental backup (domcapabilities reports backup unsupported)');
+    throw new Error('this host\'s libvirt can\'t copy only what has changed');
   } else {
-    notes.push('Host libvirt/qemu does not support push-mode backup; used a snapshot-assisted copy.');
+    notes.push('This host\'s libvirt can\'t back up a running VM, so it was copied from under a snapshot.');
   }
 
-  // ── Tier 2: transient external snapshot ────────────────────────────────────
+  let layers: StartedLayers;
   try {
-    const snapshot = await vmService.createTransientDiskSnapshot(uuid, opts.snapshotLabel, opts.trace);
-    const baseByTarget = new Map(snapshot.disks.map((d) => [d.target, d.base]));
-    try {
-      for (const d of opts.disks) {
-        // Copy the pre-snapshot image, which the guest is no longer writing to.
-        const base = baseByTarget.get(d.target) ?? d.sourcePath;
-        await qemuImg(convertArgs(base, d.destPath, { compress, forceShare: true }), {
-          timeout: timeoutMs,
-          trace: opts.trace,
-        });
-      }
-    } finally {
-      // Non-negotiable: leaving the domain running on the overlay would mean
-      // every subsequent write lands in a file nothing else knows about.
-      await vmService.commitTransientDiskSnapshot(uuid, snapshot, opts.trace);
-    }
-    if (!snapshot.quiesced) {
-      notes.push('Guest agent unavailable - the copy is crash-consistent rather than application-consistent.');
-    }
-    return {
-      method: 'snapshot-convert',
-      consistent: snapshot.quiesced,
-      checkpointCreated: false,
-      compressed: compress,
-      notes,
-    };
+    layers = await startCopyLayers(uuid, opts.label, opts.trace ?? []);
   } catch (err) {
-    notes.push(`Snapshot-assisted copy failed (${String(err)}); fell back to copying the live disk.`);
-    for (const d of opts.disks) await fs.unlink(d.destPath).catch(() => {});
+    notes.push(`It could not be snapshotted (${failureOf(err).error}), so its disks were copied while the guest was writing to them. After a restore they may need a file system check.`);
+    for (const disk of opts.disks) await convert({ file: disk.sourcePath, format: disk.format }, disk.destPath, { compress, inUse: true, trace: opts.trace });
+    return { method: 'direct-convert', consistent: false, checkpointCreated: false, compressed: compress, notes };
   }
-
-  // ── Tier 3: straight copy of the live disk ─────────────────────────────────
-  for (const d of opts.disks) {
-    await qemuImg(convertArgs(d.sourcePath, d.destPath, { compress, forceShare: true }), {
-      timeout: timeoutMs,
-      trace: opts.trace,
-    });
-  }
-  notes.push('The guest was writing during the copy - restore may need a filesystem check.');
-  return { method: 'direct-convert', consistent: false, checkpointCreated: false, compressed: compress, notes };
+  return besideLayers(uuid, layers, opts, compress, notes);
 }

@@ -1,3 +1,4 @@
+import './lib/threadPool.js';
 import http from 'http';
 import https from 'https';
 import fs from 'fs';
@@ -22,20 +23,26 @@ import { sshKeysRouter } from './routes/sshKeys.js';
 import { totpRouter } from './routes/totp.js';
 import { backupsRouter } from './routes/backups.js';
 import { downloadsRouter } from './routes/downloads.js';
-import { requireAuth, verifyWsToken, isIpAllowed } from './middleware/auth.js';
+import { isIpAllowed } from './lib/ipAllowlist.js';
+import { requireAuth, verifyWsToken } from './middleware/auth.js';
 import { asyncHandler, wrapRouterAsync } from './lib/asyncHandler.js';
+import { noteWhatIsAPage } from './lib/page.js';
 import { getUserSettings } from './services/userSettingsService.js';
 import { createConsoleWss } from './console.js';
 import { createSshWss } from './ssh.js';
 import { createVncWss } from './vnc.js';
-import { ensureDirs } from './services/storageService.js';
+import { ensureSystemDirs, sweepArrivals } from './services/storageService.js';
 import { seedDefault as seedDefaultStorageDir } from './services/storageDirService.js';
 import { applyAllRules } from './services/portForwardService.js';
 import { restoreFirewalls, startFirewallSync } from './services/firewallSync.js';
-import { applyBridgeNetworks, applyVxlanNetworks, dropAllocationsOfMissingVms, startNetworkWatch, startPoolWatch } from './services/networkService.js';
+import { applyBridgeNetworks, applyVxlanNetworks, dropAllocationsOfMissingVms, startNetworkWatch, startPoolWatch, updateNetworkDefinitions } from './services/networkService.js';
+import { startLateVms } from './services/lateStart.js';
+import { noteUnfinishedUpgrade, resumeUpgradeRecords } from './services/hostUpgrades.js';
+import { libvirtAnswers } from './services/safeExec.js';
 import { startSampling } from './services/statsService.js';
 import { startVmMetricsSampling } from './services/vmMetricsService.js';
 import { startBackupScheduler } from './services/backupSchedulerService.js';
+import { dropMemoryOfRunningVms } from './services/vmService.js';
 import { getDb } from './services/db.js';
 
 const app = express();
@@ -137,6 +144,7 @@ app.use((req, res, next) => {
     credentials: true,
   })(req, res, next);
 });
+app.use(noteWhatIsAPage);
 app.use(compression());
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -347,12 +355,13 @@ server.on('upgrade', async (req, socket, head) => {
 
 async function main() {
   try {
-    await ensureDirs();
+    await ensureSystemDirs();
   } catch (err) {
     console.warn('Could not initialise storage dirs:', err);
   }
+  // Nothing here waits for libvirt, which at boot can take minutes to answer: see libvirtAnswers.
   // First of all, as VMs may be booting right now, and ahead of the forwards below: an ACCEPT with
-  // no firewall above it is open. This asks nothing of libvirt, which the next step can wait on.
+  // no firewall above it is open.
   try {
     await restoreFirewalls();
   } catch (err) {
@@ -391,17 +400,26 @@ async function main() {
     console.warn('Could not seed default storage directory:', err);
   }
   startSampling();
-  startVmMetricsSampling();
-  startBackupScheduler();
   server.listen(config.port, config.bindAddress, () => {
     // Boot is done — from here on, request-scoped faults are logged and
     // swallowed rather than taking every live console/SSH/VNC session with them.
     ready = true;
     const proto = tlsAvailable ? 'https' : 'http';
     console.log(`VirtPilot backend listening on ${proto}://${config.bindAddress}:${config.port}`);
-    startFirewallSync();
-    startPoolWatch();
-    void dropAllocationsOfMissingVms().catch((err) => console.warn('Could not check IP allocations:', err));
+    void sweepArrivals().catch((err) => console.warn('Could not clear out unfinished uploads:', err));
+    resumeUpgradeRecords();
+    void noteUnfinishedUpgrade().catch((err) => console.warn('Could not check whether the last upgrade was finished:', err));
+    void libvirtAnswers().then(() => {
+      startFirewallSync();
+      startPoolWatch();
+      startVmMetricsSampling();
+      // A backup that fell due while the host was down would fail, and not be tried again until the next one is due.
+      startBackupScheduler();
+      void dropMemoryOfRunningVms().catch((err) => console.warn('Could not look for saved memory of VMs that are running:', err));
+      void startLateVms().catch((err) => console.warn('Could not look for VMs that did not start with this host:', err));
+      void dropAllocationsOfMissingVms().catch((err) => console.warn('Could not check IP allocations:', err));
+      void updateNetworkDefinitions().catch((err) => console.warn('Could not check network definitions:', err));
+    });
   });
 }
 

@@ -15,7 +15,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
 
       # `npm ci` needs the lockfile to be in step with the manifests, which is
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
       # CLAUDE.md requires four locations to move together on every release,
       # one of which is what the dashboard shows the operator.
       - run: ./scripts/check-versions.sh

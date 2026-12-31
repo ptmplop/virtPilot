@@ -14,6 +14,9 @@ import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
 import { Button } from '@/components/ui/Button';
+import { CodeInput } from '@/components/ui/CodeInput';
+import { Dialog } from '@/components/ui/Dialog';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { MetricChart } from '@/components/ui/MetricChart';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { VmLogo } from '@/components/ui/OsLogoPicker';
@@ -24,7 +27,7 @@ import {
   useSystemStats, useSystemInfo, useAptPackages, useInvalidateApt,
   useVirtPilotVersion, useCheckVersionNow,
   useSystemMetricsHistory,
-  type AptPackage, type VirtPilotVersion,
+  type VirtPilotVersion,
   type SystemMetricsRange,
 } from '@/hooks/useSystemStats';
 import { useSettings } from '@/hooks/useSettings';
@@ -37,7 +40,8 @@ import { SectionHeading } from '@/components/ui/SectionHeading';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
 import { RingGauge, type GaugeTone } from '@/components/ui/RingGauge';
 import { StatusGlyph, WarnGlyph } from '@/components/ui/Badge';
-import { streamSse } from '@/lib/sseStream';
+import { api, apiErrorMessage } from '@/lib/api';
+import { useUpgradeRun, type UpgradeLine } from '@/hooks/useUpgradeRun';
 
 // ─── Formatters ────────────────────────────────────────────────────────────────
 
@@ -162,7 +166,7 @@ function AllocationMeter({ label, used, total, value, warn }: {
   );
 }
 
-function VmRoster({ vms, cores, memTotalMb }: { vms: VmSummary[]; cores?: number; memTotalMb?: number }) {
+function VmRoster({ vms, waiting, cores, memTotalMb }: { vms: VmSummary[]; waiting?: string; cores?: number; memTotalMb?: number }) {
   const total = vms.length;
   const live = vms.filter((v) => v.status === 'running');
   const running = live.length;
@@ -183,7 +187,7 @@ function VmRoster({ vms, cores, memTotalMb }: { vms: VmSummary[]; cores?: number
     <Panel className="flex h-full flex-col">
       <PanelHeader
         title="Virtual machines"
-        meta={<><span className="font-medium text-foreground tabular-nums">{running}</span> of {total} running</>}
+        meta={waiting ? undefined : <><span className="font-medium text-foreground tabular-nums">{running}</span> of {total}<span className="max-sm:sr-only"> running</span></>}
         actions={
           <Link
             to="/vms"
@@ -197,7 +201,11 @@ function VmRoster({ vms, cores, memTotalMb }: { vms: VmSummary[]; cores?: number
 
       {/* List */}
       <div className="max-h-[232px] flex-1 overflow-y-auto">
-        {sorted.length === 0 ? (
+        {waiting ? (
+          <div className="flex h-full flex-col items-center justify-center px-6 py-10 text-center">
+            <p className="max-w-[60ch] text-[13px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{waiting}</p>
+          </div>
+        ) : sorted.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-10 text-center">
             <p className="text-[13px] text-muted-foreground">No virtual machines yet.</p>
             <Link to="/vms/new" className="text-[13px] font-medium text-primary hover:underline">Create the first one</Link>
@@ -338,16 +346,22 @@ function NetValue({ rx, tx }: { rx: number; tx: number }) {
   );
 }
 
+// Until the VMs are known the roster says why, as an empty one would say that there are none.
+const whyNoRoster = (error: unknown): string => (error
+  ? `The virtual machines can't be shown right now. ${apiErrorMessage(error, 'The server did not answer.')}`
+  : 'Loading…');
+
 function HostOverview() {
-  const { data: settings } = useSettings();
+  const { data: settings, isLoading: settingsLoading } = useSettings();
   const { data: info, isError: infoFailed } = useSystemInfo();
   // "…" only while the first answer is on its way; a failed one never resolves, so say so.
   const missing = infoFailed ? 'Unknown' : '…';
-  const { data: vms } = useVms();
-  const { data: stats } = useSystemStats();
+  const { data: lastVms, error: vmsError } = useVms();
+  const vms = vmsError ? undefined : lastVms;
+  const { data: stats, isError: statsFailed } = useSystemStats();
   const current = stats?.current;
 
-  if (!settings) {
+  if (settingsLoading) {
     return (
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_1.4fr]">
         <Skeleton className="h-[332px] rounded-lg" />
@@ -356,7 +370,7 @@ function HostOverview() {
     );
   }
 
-  const isKvm = settings.kvmAvailable;
+  const isKvm = settings?.kvmAvailable;
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_1.4fr]">
@@ -371,22 +385,26 @@ function HostOverview() {
             <span title={info?.cpuModel}>{info ? cleanCpuModel(info.cpuModel) : missing}</span>
           </PlateRow>
           <PlateRow label="QEMU">
-            <span title={isKvm ? 'Hardware-accelerated virtualisation (KVM)' : 'Software emulation (TCG): reduced performance'}>
-              {info?.qemuVersion ?? missing} · {isKvm ? 'KVM' : 'TCG'}
-            </span>
+            {isKvm === undefined ? info?.qemuVersion ?? missing : (
+              <span title={isKvm ? 'Hardware-accelerated virtualisation (KVM)' : 'Software emulation (TCG): reduced performance'}>
+                {info?.qemuVersion ?? missing} · {isKvm ? 'KVM' : 'TCG'}
+              </span>
+            )}
           </PlateRow>
           <PlateRow label="Kernel">{info?.kernelVersion ?? missing}</PlateRow>
-          <PlateRow label="Libvirt">{settings.libvirtUri}</PlateRow>
+          <PlateRow label="Libvirt">{settings?.libvirtUri ?? 'Unknown'}</PlateRow>
         </dl>
         <dl className="mt-auto divide-y divide-border border-t border-border bg-surface/60 px-5 py-1">
           <PlateRow label="Load"><LoadValue load={info?.load} cores={info?.cpuCores} missing={missing} /></PlateRow>
-          <PlateRow label="Network"><NetValue rx={current?.netRxBps ?? 0} tx={current?.netTxBps ?? 0} /></PlateRow>
+          <PlateRow label="Network">
+            {current ? <NetValue rx={current.netRxBps} tx={current.netTxBps} /> : statsFailed ? 'Unknown' : '…'}
+          </PlateRow>
         </dl>
       </Panel>
 
       {/* VM roster */}
       <div className="animate-fade-up" style={{ animationDelay: '120ms' }}>
-        <VmRoster vms={vms ?? []} cores={info?.cpuCores} memTotalMb={current?.memTotalMb} />
+        <VmRoster vms={vms ?? []} waiting={vms ? undefined : whyNoRoster(vmsError)} cores={info?.cpuCores} memTotalMb={current?.memTotalMb} />
       </div>
     </div>
   );
@@ -422,6 +440,8 @@ interface HostMetricCardProps {
   /** Plot-area height in px. */
   chartHeight?: number;
   loading?: boolean;
+  /** Said in the chart's place while there is nothing to draw. */
+  waiting?: string;
   delay?: number;
 }
 
@@ -431,7 +451,7 @@ function HostMetricCard({
   data, data2, color, color2,
   timestamps, formatY, formatX, max, minMax, labels, formatTime,
   chartHeight = 200,
-  loading, delay = 0,
+  loading, waiting = 'Waiting for samples…', delay = 0,
 }: HostMetricCardProps) {
   return (
     <Panel className="animate-fade-up" style={{ animationDelay: `${delay}ms` }}>
@@ -460,7 +480,7 @@ function HostMetricCard({
             className="flex items-center justify-center text-[12.5px] text-muted-foreground"
             style={{ height: chartHeight + 18 }}
           >
-            {loading ? 'Loading…' : 'Waiting for samples…'}
+            {loading ? 'Loading…' : waiting}
           </div>
         ) : (
           <MetricChart
@@ -542,107 +562,83 @@ const TERM_LINE: Record<'out' | 'err' | 'meta', string> = {
   meta: 'text-[#8B95A5]',
 };
 
-// ─── APT upgrade terminal ──────────────────────────────────────────────────────
+// ─── An upgrade as it runs ─────────────────────────────────────────────────────
 
-function UpgradeModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const [lines, setLines] = useState<{ type: 'out' | 'err' | 'meta'; text: string }[]>([
-    { type: 'meta', text: 'Starting apt-get upgrade…\n' },
-  ]);
-  const [done, setDone] = useState(false);
-  const [exitCode, setExitCode] = useState<number | null>(null);
+const RUN_STATE = {
+  busy: { icon: <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />, text: 'text-muted-foreground' },
+  waiting: { icon: <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />, text: 'text-amber-300' },
+  good: { icon: <CheckCircle2 className="h-4 w-4 text-emerald-400" />, text: 'text-emerald-300' },
+  bad: { icon: <X className="h-4 w-4 text-red-400" />, text: 'text-red-300' },
+} as const;
+
+function UpgradeWindow({ title, lines, status, says, onClose }: {
+  title: string; lines: readonly UpgradeLine[]; status: keyof typeof RUN_STATE; says: string; onClose: () => void;
+}) {
+  const over = status === 'good' || status === 'bad';
   const outputRef = useRef<HTMLDivElement>(null);
-
   useEffect(() => {
-    const token = localStorage.getItem('virtpilotToken') ?? '';
-    const handle = streamSse(
-      '/api/system/apt/upgrade',
-      token,
-      (msg) => {
-        if (msg.type === 'done') {
-          const code = parseInt(msg.text, 10);
-          setExitCode(code);
-          setDone(true);
-          handle.close();
-          if (code === 0) onDone();
-        } else {
-          setLines((prev) => [...prev, { type: msg.type === 'err' ? 'err' : 'out', text: msg.text }]);
-        }
-      },
-      () => {
-        setLines((prev) => [...prev, { type: 'err', text: '\nConnection lost.\n' }]);
-        setDone(true);
-      },
-    );
-    return () => handle.close();
-  }, []);
-
-  useEffect(() => {
-    if (outputRef.current) {
-      outputRef.current.scrollTop = outputRef.current.scrollHeight;
-    }
+    if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [lines]);
-
-  const success = done && exitCode === 0;
-
   return (
     <TerminalShell
-      title="apt-get upgrade"
-      closable={done}
+      title={title}
+      closable={over}
       onClose={onClose}
       footer={
         <>
-          <div className="flex items-center gap-2 text-[12.5px]">
-            {done ? (
-              success ? (
-                <>
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  <span className="text-emerald-300">Upgrade complete</span>
-                </>
-              ) : (
-                <>
-                  <X className="h-4 w-4 text-red-400" />
-                  <span className="text-red-300">Upgrade failed (exit {exitCode})</span>
-                </>
-              )
-            ) : (
-              <>
-                <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />
-                <span className="text-muted-foreground">Running…</span>
-              </>
-            )}
+          <div role="status" className="flex items-center gap-2 text-[12.5px]">
+            {RUN_STATE[status].icon}
+            <span className={RUN_STATE[status].text}>{says}</span>
           </div>
-          <Button size="sm" variant="secondary" onClick={onClose} disabled={!done}>
+          <Button size="sm" variant="secondary" onClick={onClose} disabled={!over}>
             Close
           </Button>
         </>
       }
     >
-      <div
-        ref={outputRef}
-        className="h-[340px] overflow-y-auto px-4 py-3 font-mono text-[12px] leading-relaxed"
-      >
+      <div ref={outputRef} className="h-[340px] overflow-y-auto px-4 py-3 font-mono text-[12px] leading-relaxed">
         {lines.map((l, i) => (
           <span key={i} className={cn('whitespace-pre-wrap', TERM_LINE[l.type])}>
             {l.text}
           </span>
         ))}
-        {!done && (
-          <span className="inline-block h-3.5 w-1.5 animate-pulse bg-[#86AEDA]/70 align-middle" />
-        )}
+        {!over && <span className="inline-block h-3.5 w-1.5 animate-pulse bg-[#86AEDA]/70 align-middle" />}
       </div>
     </TerminalShell>
   );
 }
 
+const failed = (exitCode: number | null) => `Upgrade failed${exitCode ? ` (exit ${exitCode})` : ''}`;
+
+function PackagesUpgradeModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const { lines, state, exitCode } = useUpgradeRun('/api/system/apt/upgrade', '/api/system/apt/upgrade/follow', 'Starting apt-get upgrade…\n');
+  const complete = state === 'ended' && exitCode === 0;
+  useEffect(() => {
+    if (complete) onDone();
+    // Once, when it has.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [complete]);
+
+  const [status, says] = state === 'running' ? ['busy', 'Running…'] as const
+    : state === 'reconnecting' ? ['waiting', 'Waiting for the server…'] as const
+    : state === 'refused' ? ['bad', 'Not started'] as const
+    : state === 'lost' ? ['bad', 'No answer from the server'] as const
+    : complete ? ['good', 'Upgrade complete'] as const
+    : ['bad', failed(exitCode)] as const;
+  const last: UpgradeLine[] = state === 'lost' ? [{ type: 'err', text: '\nThe upgrade goes on without this page. The Logs page says how it ended.\n' }] : [];
+  return <UpgradeWindow title="apt-get upgrade" lines={[...lines, ...last]} status={status} says={says} onClose={onClose} />;
+}
+
 // ─── APT section ───────────────────────────────────────────────────────────────
 
 function AptSection() {
-  const { data: packages, isLoading } = useAptPackages();
+  const { data: updates, isLoading, error } = useAptPackages();
   const invalidate = useInvalidateApt();
   const [upgrading, setUpgrading] = useState(false);
 
-  const count = packages?.length ?? 0;
-  const upToDate = !isLoading && count === 0;
+  const packages = updates?.packages ?? [];
+  const count = packages.length;
+  const unfinished = updates?.unfinished ?? 0;
 
   const handleUpgradeDone = () => {
     toast.success('System upgraded successfully');
@@ -659,16 +655,22 @@ function AptSection() {
         <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center">
           <div className="min-w-0 flex-1">
             <p className="text-[13.5px] font-semibold leading-5 text-foreground">Host packages</p>
-            <p className="mt-0.5 text-[13px] text-muted-foreground">
+            <p className={cn('mt-0.5 text-[13px]', unfinished > 0 ? 'text-amber-800 dark:text-amber-300' : 'text-muted-foreground')}>
               {isLoading ? 'Checking for updates…'
-                : upToDate ? 'Up to date'
-                : `${count} ${count === 1 ? 'update' : 'updates'} available`}
+                : !updates ? `Could not be checked. ${apiErrorMessage(error, 'The server did not answer.')}`
+                : updates.atWork ? 'Being installed right now'
+                : [
+                  unfinished > 0 && `An earlier upgrade was cut short and left ${unfinished} ${unfinished === 1 ? 'package' : 'packages'} half installed`,
+                  count > 0 ? `${count} ${count === 1 ? 'update' : 'updates'} available` : unfinished === 0 && 'Up to date',
+                  updates.heldBack > 0 && `apt is holding back ${updates.heldBack}${count > 0 ? ' more' : ''} for now`,
+                  updates.restartNeeded && 'This host needs a restart to finish earlier ones',
+                ].filter(Boolean).join('. ')}
             </p>
           </div>
-          {count > 0 && (
+          {(count > 0 || unfinished > 0) && (
             <Button size="sm" variant="secondary" onClick={() => setUpgrading(true)} className="self-start sm:self-auto">
               <RefreshCw className="h-3.5 w-3.5" />
-              Upgrade all
+              {count > 0 ? 'Upgrade all' : 'Finish upgrade'}
             </Button>
           )}
         </div>
@@ -687,7 +689,7 @@ function AptSection() {
               <span>New version</span>
             </div>
             <div className="max-h-[320px] divide-y divide-border overflow-y-auto">
-              {(packages as AptPackage[]).map((pkg) => (
+              {packages.map((pkg) => (
                 <div key={pkg.name} className="table-row grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4 px-5 py-2.5">
                   <span className="min-w-0 truncate font-mono text-[12px] font-medium text-foreground">
                     {pkg.name}
@@ -704,7 +706,7 @@ function AptSection() {
       </Panel>
 
       {upgrading && (
-        <UpgradeModal onClose={() => setUpgrading(false)} onDone={handleUpgradeDone} />
+        <PackagesUpgradeModal onClose={() => setUpgrading(false)} onDone={handleUpgradeDone} />
       )}
     </>
   );
@@ -712,146 +714,90 @@ function AptSection() {
 
 // ─── VirtPilot self-upgrade modal ──────────────────────────────────────────────
 
-function VirtPilotUpgradeModal({
-  targetVersion, onClose,
-}: { targetVersion: string; onClose: () => void }) {
-  const [lines, setLines] = useState<{ type: 'out' | 'err' | 'meta'; text: string }[]>([
-    { type: 'meta', text: `Upgrading VirtPilot to ${targetVersion}…\n` },
-  ]);
-  const [phase, setPhase] = useState<'streaming' | 'restarting' | 'done-success' | 'done-fail'>('streaming');
-  const [exitCode, setExitCode] = useState<number | null>(null);
-  const outputRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const token = localStorage.getItem('virtpilotToken') ?? '';
-    const handle = streamSse(
-      '/api/system/upgrade',
-      token,
-      (msg) => {
-        if (msg.type === 'done') {
-          const code = parseInt(msg.text, 10);
-          setExitCode(code);
-          setPhase(code === 0 ? 'restarting' : 'done-fail');
-          handle.close();
-        } else {
-          setLines((prev) => [...prev, { type: msg.type === 'err' ? 'err' : msg.type === 'meta' ? 'meta' : 'out', text: msg.text }]);
-        }
-      },
-      () => {
-        // Connection dropped — likely because the backend just restarted.
-        // Switch to "restarting" phase and let the version-poll loop confirm.
-        setLines((prev) => [...prev, { type: 'meta', text: '\nBackend restarted. Waiting for new version…\n' }]);
-        setPhase('restarting');
-      },
-    );
-    return () => handle.close();
-  }, []);
-
-  // Once we believe the upgrade has finished, poll /api/system/version until
-  // the reported `current` matches `targetVersion` (or we give up after 90s).
-  useEffect(() => {
-    if (phase !== 'restarting') return;
-    let cancelled = false;
-    // Generous: this only starts once the upgrade unit has genuinely
-    // finished, and a slow host can still take a while to boot the new
-    // backend. It used to start ~60s early because the stream declared
-    // success on the poller's first tick, which is what made a healthy
-    // upgrade look like a hang.
-    const deadline = Date.now() + 180_000;
-
-    const tick = async () => {
-      if (cancelled) return;
-      try {
-        const res = await fetch('/api/system/version', {
-          headers: { Authorization: `Bearer ${localStorage.getItem('virtpilotToken') ?? ''}` },
-        });
-        if (res.ok) {
-          const data = (await res.json()) as VirtPilotVersion;
-          if (data.current === targetVersion) {
-            setPhase('done-success');
-            setLines((prev) => [...prev, { type: 'meta', text: `\nNow running ${targetVersion}. Reloading…\n` }]);
-            setTimeout(() => window.location.reload(), 1500);
-            return;
-          }
-        }
-      } catch { /* backend probably still restarting */ }
-      if (Date.now() > deadline) {
-        setPhase('done-fail');
-        setLines((prev) => [...prev, { type: 'err', text: '\nTimed out waiting for backend to come back. Check `journalctl -u virtpilot` on the host.\n' }]);
-        return;
-      }
-      setTimeout(tick, 2000);
-    };
-
-    void tick();
-    return () => { cancelled = true; };
-  }, [phase, targetVersion]);
-
-  useEffect(() => {
-    if (outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
-  }, [lines]);
-
-  const done = phase === 'done-success' || phase === 'done-fail';
-  const success = phase === 'done-success' || (phase === 'restarting' && exitCode === 0);
-
+/** With two-factor authentication on, an upgrade takes a code of its own. */
+function UpgradeCodeDialog({
+  targetVersion, onClose, onCode,
+}: { targetVersion: string; onClose: () => void; onCode: (code: string) => void }) {
+  const [code, setCode] = useState('');
   return (
-    <TerminalShell
-      title={`virtpilot upgrade → ${targetVersion}`}
-      closable={done}
+    <Dialog
+      open
       onClose={onClose}
+      title={`Upgrade to v${targetVersion}`}
+      size="sm"
+      note={code.length !== 6 ? 'Enter the code.' : undefined}
       footer={
         <>
-          <div className="flex items-center gap-2 text-[12.5px]">
-            {phase === 'streaming' && (
-              <>
-                <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />
-                <span className="text-muted-foreground">Building…</span>
-              </>
-            )}
-            {phase === 'restarting' && (
-              <>
-                <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
-                <span className="text-amber-300">Restarting service…</span>
-              </>
-            )}
-            {phase === 'done-success' && (
-              <>
-                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                <span className="text-emerald-300">Upgrade complete</span>
-              </>
-            )}
-            {phase === 'done-fail' && (
-              <>
-                <X className="h-4 w-4 text-red-400" />
-                <span className="text-red-300">
-                  Upgrade failed{exitCode !== null ? ` (exit ${exitCode})` : ''}
-                </span>
-              </>
-            )}
-          </div>
-          <Button size="sm" variant="secondary" onClick={onClose} disabled={!done && !success}>
-            Close
-          </Button>
+          <Button variant="secondary" size="sm" onClick={onClose}>Cancel</Button>
+          <Button size="sm" onClick={() => onCode(code)} disabled={code.length !== 6}>Upgrade</Button>
         </>
       }
     >
-      <div ref={outputRef} className="h-[340px] overflow-y-auto px-4 py-3 font-mono text-[12px] leading-relaxed">
-        {lines.map((l, i) => (
-          <span key={i} className={cn('whitespace-pre-wrap', TERM_LINE[l.type])}>
-            {l.text}
-          </span>
-        ))}
-        {!done && <span className="inline-block h-3.5 w-1.5 animate-pulse bg-[#86AEDA]/70 align-middle" />}
+      <p className="text-[13.5px] leading-6 text-muted-foreground">
+        Two-factor authentication is on, so an upgrade needs a code from your authenticator too.
+      </p>
+      <div className="mt-4 w-40">
+        <CodeInput label="Authenticator code" value={code} onChange={setCode} onEnter={() => onCode(code)} />
       </div>
-    </TerminalShell>
+    </Dialog>
+  );
+}
+
+// Generous: a slow host takes a while to start the new version.
+const NEW_VERSION_MS = 90_000;
+
+function VirtPilotUpgradeModal({
+  currentVersion, targetVersion, code, onClose,
+}: { currentVersion: string; targetVersion: string; code?: string; onClose: () => void }) {
+  const { lines, state, exitCode } = useUpgradeRun(
+    code ? `/api/system/upgrade?totp=${code}` : '/api/system/upgrade', '/api/system/upgrade/follow', `Upgrading VirtPilot to ${targetVersion}…\n`,
+  );
+  // It is done once the new version answers, and not before. That can be a later one than was offered.
+  const [answered, setAnswered] = useState<{ version: string | null; isNew: boolean } | null>(null);
+  const finished = state === 'ended' && exitCode === 0;
+  useEffect(() => {
+    if (!finished) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = Date.now() + NEW_VERSION_MS;
+    const ask = async () => {
+      const runs = await api.get<VirtPilotVersion>('/api/system/version').then((r) => r.data.current, () => null);
+      if (runs && (runs === targetVersion || runs !== currentVersion)) {
+        setAnswered({ version: runs, isNew: true });
+        timer = setTimeout(() => window.location.reload(), 1500);
+      } else if (Date.now() > deadline) {
+        setAnswered({ version: runs, isNew: false });
+      } else {
+        timer = setTimeout(() => void ask(), 2000);
+      }
+    };
+    void ask();
+    return () => clearTimeout(timer);
+  }, [finished, currentVersion, targetVersion]);
+
+  const [status, says, last] = state === 'running' ? ['busy', 'Building…', ''] as const
+    : state === 'reconnecting' || (finished && !answered) ? ['waiting', 'Restarting service…', ''] as const
+    : state === 'refused' ? ['bad', 'Not started', ''] as const
+    : state === 'lost' ? ['bad', 'No answer from the server', '\nVirtPilot has not come back. `journalctl -u virtpilot` on the host says why.\n'] as const
+    : !finished ? ['bad', failed(exitCode), ''] as const
+    : answered?.isNew ? ['good', 'Upgrade complete', `\nNow running ${answered.version}. Reloading…\n`] as const
+    : ['bad', 'Upgrade failed', `\nIt ran to its end, but ${targetVersion} is not what is running now. \`journalctl -u virtpilot\` on the host says more.\n`] as const;
+  return (
+    <UpgradeWindow
+      title={`virtpilot upgrade → ${targetVersion}`}
+      lines={last ? [...lines, { type: status === 'good' ? 'meta' : 'err', text: last }] : lines}
+      status={status}
+      says={says}
+      onClose={onClose}
+    />
   );
 }
 
 // ─── VirtPilot update card (Overview section) ──────────────────────────────────
 
 function VirtPilotUpdateCard() {
-  const { data, isLoading } = useVirtPilotVersion();
-  const [upgrading, setUpgrading] = useState(false);
+  const { data, isLoading, error } = useVirtPilotVersion();
+  const { data: settings } = useSettings();
+  const [upgrading, setUpgrading] = useState<'asking' | { code?: string } | null>(null);
   const checkNow = useCheckVersionNow();
 
   const handleCheck = () => {
@@ -859,13 +805,15 @@ function VirtPilotUpdateCard() {
       onSuccess: (latest) => {
         if (latest.updateAvailable) {
           toast.success(`Update v${latest.latest} available`);
+        } else if (latest.unfinished) {
+          toast.error(`The upgrade to v${latest.current} isn't finished`);
+        } else if (latest.checkProblem) {
+          toast.error(`Could not check for a newer release. ${latest.checkProblem}`, { duration: 10_000 });
         } else {
           toast.success(`Up to date - v${latest.current}`);
         }
       },
-      onError: () => {
-        toast.error('Failed to check for updates');
-      },
+      onError: (err) => toast.error(apiErrorMessage(err, 'Failed to check for updates')),
     });
   };
 
@@ -887,9 +835,8 @@ function VirtPilotUpdateCard() {
       </a>
     ) : null;
 
-  if (isLoading || !data) return null;
+  if (isLoading) return null;
 
-  const targetVersion = data.latest ?? '';
   const published = (iso?: string | null) =>
     iso ? new Date(iso).toLocaleDateString('en-GB', { year: 'numeric', month: 'short', day: 'numeric' }) : null;
 
@@ -911,18 +858,30 @@ function VirtPilotUpdateCard() {
     </div>
   );
 
-  // ── Up to date ───────────────────────────────────────────────────────────
-  if (!data.updateAvailable) {
+  if (!data) {
+    return row('VirtPilot', `Its version can't be shown right now. ${apiErrorMessage(error, 'The server did not answer.')}`, null);
+  }
+
+  const installed = <>VirtPilot <span className="font-mono text-[12.5px] font-medium">v{data.current}</span></>;
+  // An update sees to that too.
+  const toFinish = data.unfinished && !data.updateAvailable;
+  const targetVersion = toFinish ? data.current : data.latest ?? '';
+  const notFinished = 'The upgrade to this version isn\'t finished: some of what it sets up on this host is missing.';
+
+  // ── Up to date, or nobody could say ──────────────────────────────────────
+  if (!data.updateAvailable && !toFinish) {
     const broken = !data.repoOk;
     return row(
-      <>VirtPilot <span className="font-mono text-[12.5px] font-medium">v{data.current}</span></>,
+      installed,
       broken ? (
         <span className="text-amber-800 dark:text-amber-300">
           In-app upgrades unavailable. {data.repoReason ?? 'Repository check failed.'}
         </span>
+      ) : data.checkProblem ? (
+        <span>Could not check for a newer release. {data.checkProblem}</span>
       ) : (
         <span>
-          Up to date{published(data.publishedAt) ? ` - the latest release, published ${published(data.publishedAt)}` : ''}
+          Up to date{data.latest === data.current && published(data.publishedAt) ? ` - the latest release, published ${published(data.publishedAt)}` : ''}
         </span>
       ),
       <>
@@ -932,12 +891,12 @@ function VirtPilotUpdateCard() {
     );
   }
 
-  // ── Update available, repo broken (manual upgrade required) ──────────────
+  // ── Something to do, repo broken (manual upgrade required) ───────────────
   if (!data.repoOk) {
     return row(
-      <>VirtPilot <span className="font-mono text-[12.5px] font-medium">v{data.current}</span></>,
+      installed,
       <span className="text-amber-800 dark:text-amber-300">
-        v{targetVersion} is available, but in-app upgrade is unavailable. {data.repoReason ?? 'Repository check failed.'}
+        {toFinish ? notFinished : `v${targetVersion} is available, but in-app upgrade is unavailable.`} {data.repoReason ?? 'Repository check failed.'}
       </span>,
       <>{checkNowButton}{releaseLink('Release notes')}</>,
       <div className="mt-4 rounded-md border border-border bg-surface px-3 py-2.5">
@@ -947,11 +906,11 @@ function VirtPilotUpdateCard() {
     );
   }
 
-  // ── Update available, repo OK ────────────────────────────────────────────
+  // ── Something to do, repo OK ─────────────────────────────────────────────
   return (
     <>
       {row(
-        <>
+        toFinish ? installed : <>
           <span>Update available</span>
           <span className="flex items-baseline gap-1.5 font-mono text-[12.5px] font-medium">
             <span className="text-muted-foreground">v{data.current}</span>
@@ -959,21 +918,30 @@ function VirtPilotUpdateCard() {
             <span className="text-primary">v{targetVersion}</span>
           </span>
         </>,
-        published(data.publishedAt) ? `Released ${published(data.publishedAt)}` : 'A new release is ready to install',
+        toFinish ? <span className="text-amber-800 dark:text-amber-300">{notFinished}</span>
+          : published(data.publishedAt) ? `Released ${published(data.publishedAt)}` : 'A new release is ready to install',
         <>
           {checkNowButton}
           {releaseLink('Release notes')}
-          <Button size="sm" onClick={() => setUpgrading(true)} className="ml-1">
+          <Button size="sm" onClick={() => setUpgrading(settings?.totpEnabled ? 'asking' : {})} className="sm:ml-1">
             <RefreshCw className="h-3.5 w-3.5" />
-            Update now
+            {toFinish ? 'Finish upgrade' : 'Update now'}
           </Button>
         </>,
       )}
 
-      {upgrading && (
-        <VirtPilotUpgradeModal
+      {upgrading === 'asking' ? (
+        <UpgradeCodeDialog
           targetVersion={targetVersion}
-          onClose={() => setUpgrading(false)}
+          onClose={() => setUpgrading(null)}
+          onCode={(code) => setUpgrading({ code })}
+        />
+      ) : upgrading && (
+        <VirtPilotUpgradeModal
+          currentVersion={data.current}
+          targetVersion={targetVersion}
+          code={upgrading.code}
+          onClose={() => setUpgrading(null)}
         />
       )}
     </>
@@ -1037,15 +1005,22 @@ function ofTotal(usedMb: number, totalMb: number): string {
 interface Warning { title: string; detail: string }
 
 function HealthBand({ stale, lastSampleAt }: { stale: boolean; lastSampleAt: number }) {
-  const { data: settings } = useSettings();
+  const { data: settings, error: settingsError, refetch: refetchSettings } = useSettings();
   const { data: info } = useSystemInfo();
-  const { data: vms } = useVms();
-  const { data: stats } = useSystemStats();
-  const { data: version } = useVirtPilotVersion();
+  const { data: lastVms, error: vmsError } = useVms();
+  const vms = vmsError ? undefined : lastVms;
+  const { data: stats, error: statsError, refetch: refetchStats } = useSystemStats();
+  const { data: version, isError: versionFailed } = useVirtPilotVersion();
   const current = stats?.current;
 
   if (!settings || !current) {
-    return <Skeleton className="h-[188px] rounded-lg" />;
+    const error = (settings ? null : settingsError) ?? (current ? null : statsError);
+    if (!error) return <Skeleton className="h-[188px] rounded-lg" />;
+    return (
+      <Panel>
+        <LoadFailed what="host's status" error={error} onRetry={() => Promise.all([refetchSettings(), refetchStats()])} />
+      </Panel>
+    );
   }
 
   const total   = vms?.length ?? 0;
@@ -1061,9 +1036,11 @@ function HealthBand({ stale, lastSampleAt }: { stale: boolean; lastSampleAt: num
   if (diskPct >= 85) warnings.push({ title: 'Disk almost full', detail: `${Math.round(diskPct)}% of ${current.diskTotalGb.toFixed(0)} GB used` });
   if (memPct >= 90) warnings.push({ title: 'Memory pressure', detail: `${Math.round(memPct)}% of ${fmtMb(current.memTotalMb)} in use` });
   if (cpuPct >= 90) warnings.push({ title: 'CPU saturated', detail: `${Math.round(cpuPct)}%${info ? ` across ${info.cpuCores} cores` : ''}` });
+  if (vmsError) warnings.push({ title: "VMs can't be read", detail: 'The list of virtual machines below says why' });
   const healthy = warnings.length === 0;
 
-  const updateAvailable = version?.updateAvailable && version.repoOk;
+  // Also one that can't be installed from here: the Updates section says how.
+  const toUpgrade = version?.updateAvailable ? `v${version.latest} available` : version?.unfinished ? 'Upgrade not finished' : null;
 
   const headline = stale ? 'Status unknown'
     : healthy ? 'Healthy'
@@ -1133,15 +1110,25 @@ function HealthBand({ stale, lastSampleAt }: { stale: boolean; lastSampleAt: num
             sub={`${current.diskUsedGb.toFixed(0)} of ${current.diskTotalGb.toFixed(0)} GB`}
             tone={tone(gaugeTone(diskPct, 85))}
           />
-          <Dial
-            label="VMs running"
-            value={total > 0 ? running / total : 0}
-            reading={<AnimatedNumber value={running} format={(n) => String(Math.round(n))} />}
-            unit={`/${total}`}
-            sub={total - running > 0 ? `${total - running} stopped` : total ? 'all up' : 'none defined'}
-            tone={tone('ok')}
-            ariaValue={`${running} of ${total}`}
-          />
+          {vms ? (
+            <Dial
+              label="VMs running"
+              value={total > 0 ? running / total : 0}
+              reading={<AnimatedNumber value={running} format={(n) => String(Math.round(n))} />}
+              unit={`/${total}`}
+              sub={total - running > 0 ? `${total - running} stopped` : total ? 'all up' : 'none defined'}
+              tone={tone('ok')}
+              ariaValue={`${running} of ${total}`}
+            />
+          ) : (
+            <Dial
+              label="VMs running"
+              value={0}
+              reading={<span className="text-[13px] font-medium tracking-normal text-muted-foreground">{vmsError ? 'Unknown' : '…'}</span>}
+              tone="muted"
+              ariaValue={vmsError ? 'unknown' : 'loading'}
+            />
+          )}
         </div>
 
         {/* Installed version */}
@@ -1159,9 +1146,11 @@ function HealthBand({ stale, lastSampleAt }: { stale: boolean; lastSampleAt: num
           </span>
           <span className={cn(
             'inline-flex items-center gap-1.5 text-[12.5px] leading-5 xl:mt-2',
-            updateAvailable ? 'font-medium text-primary' : 'text-muted-foreground',
+            toUpgrade ? 'font-medium text-primary' : 'text-muted-foreground',
           )}>
-            {updateAvailable ? <>v{version?.latest} available <ArrowRight className="h-3 w-3" /></> : version ? 'Up to date' : 'Checking…'}
+            {toUpgrade ? <>{toUpgrade} <ArrowRight className="h-3 w-3" /></>
+              : version ? (version.checkProblem ? 'Could not check' : 'Up to date')
+              : versionFailed ? 'Unknown' : 'Checking…'}
           </span>
         </a>
       </div>
@@ -1207,7 +1196,7 @@ function useStatsFreshness(dataUpdatedAt: number, isError: boolean): boolean {
 }
 
 export function DashboardPage() {
-  const { data, isLoading, dataUpdatedAt, isError } = useSystemStats();
+  const { data, isLoading, dataUpdatedAt, isError, error, refetch } = useSystemStats();
   const stale = useStatsFreshness(dataUpdatedAt, isError);
   const liveHistory = data?.history ?? [];
   const current = data?.current;
@@ -1220,10 +1209,13 @@ export function DashboardPage() {
     localStorage.setItem('virtpilotHostMetricsCollapsed', metricsCollapsed ? '1' : '0');
   }, [metricsCollapsed]);
   const historyEnabled = range !== 'live';
-  const { data: persisted } = useSystemMetricsHistory(
+  const { data: persisted, isLoading: historyLoading, error: historyError } = useSystemMetricsHistory(
     range === 'live' ? '1h' : range,
     historyEnabled,
   );
+  const waiting = !historyEnabled || persisted ? undefined
+    : historyError ? apiErrorMessage(historyError, "These samples can't be shown right now.")
+    : historyLoading ? 'Loading…' : undefined;
 
   const points: HostMetricsPoint[] = range === 'live'
     ? liveHistory.map((s) => ({
@@ -1301,7 +1293,11 @@ export function DashboardPage() {
             )}
           </div>
 
-          {!metricsCollapsed && (
+          {!metricsCollapsed && !data && error && (
+            <Panel><LoadFailed compact what="host's metrics" error={error} onRetry={refetch} /></Panel>
+          )}
+
+          {!metricsCollapsed && (data || !error) && (
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <HostMetricCard
               formatTime={formatTime}
@@ -1316,6 +1312,7 @@ export function DashboardPage() {
               max={100}
               chartHeight={150}
               loading={isLoading}
+              waiting={waiting}
               delay={240}
             />
             <HostMetricCard
@@ -1332,6 +1329,7 @@ export function DashboardPage() {
               max={100}
               chartHeight={150}
               loading={isLoading}
+              waiting={waiting}
               delay={290}
             />
             <HostMetricCard
@@ -1357,6 +1355,7 @@ export function DashboardPage() {
               formatX={formatX}
               chartHeight={150}
               loading={isLoading}
+              waiting={waiting}
               delay={340}
             />
             <HostMetricCard
@@ -1382,6 +1381,7 @@ export function DashboardPage() {
               formatX={formatX}
               chartHeight={150}
               loading={isLoading}
+              waiting={waiting}
               delay={390}
             />
           </div>

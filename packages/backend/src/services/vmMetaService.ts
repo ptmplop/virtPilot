@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { config } from '../config.js';
+import { writeJsonList } from '../lib/jsonFile.js';
 import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
 
 export interface VmNetworkAlloc {
@@ -101,11 +102,7 @@ async function readAll(): Promise<VmMeta[]> {
 async function writeAll(entries: VmMeta[]): Promise<void> {
   // Encrypt passwords on write.
   const onDisk = entries.map((m) => ({ ...m, password: encryptSecret(m.password) ?? '' }));
-  // Write-then-rename so a crash mid-write leaves the previous file intact
-  // rather than a truncated one that readAllRaw would then refuse to parse.
-  const tmp = `${metaPath()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(onDisk, null, 2), { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmp, metaPath());
+  await writeJsonList(metaPath(), onDisk, 0o600);
 }
 
 export async function saveVmMeta(meta: VmMeta): Promise<void> {

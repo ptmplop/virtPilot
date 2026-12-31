@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
 
 export interface SystemInfo {
   hostname: string;
@@ -31,6 +32,16 @@ export interface AptPackage {
   version: string;
   arch: string;
   currentVersion: string;
+}
+
+export interface AptUpdates {
+  packages: AptPackage[];
+  /** Newer versions that apt leaves alone for now, on hold or not yet due under Ubuntu's phased updates. */
+  heldBack: number;
+  /** Left half installed by an upgrade that was cut short, or by one that is at work. */
+  unfinished: number;
+  atWork: boolean;
+  restartNeeded: boolean;
 }
 
 export function useSystemStats() {
@@ -80,8 +91,7 @@ export function useAptPackages() {
   return useQuery({
     queryKey: ['system', 'apt'],
     queryFn: async () => {
-      const { data } = await api.get<{ packages: AptPackage[] }>('/api/system/apt');
-      return data.packages;
+      return (await api.get<AptUpdates>('/api/system/apt')).data;
     },
     refetchInterval: 60_000,
   });
@@ -130,6 +140,10 @@ export interface VirtPilotVersion {
   releaseNotes: string | null;
   publishedAt: string | null;
   updateAvailable: boolean;
+  /** Some of what this version sets up on the host is missing. Running its upgrade again sees to it. */
+  unfinished: boolean;
+  /** Why GitHub couldn't be asked which release is the latest; null when it could. */
+  checkProblem: string | null;
   repoOk: boolean;
   repoReason: string | null;
   repoPath: string;

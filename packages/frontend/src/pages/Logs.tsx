@@ -18,8 +18,10 @@ import { Layout } from '@/components/layout/Layout';
 import { formatDuration } from '@/lib/format';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { SearchInput } from '@/components/ui/SearchInput';
 import { Skeleton } from '@/components/ui/Skeleton';
+import { apiErrorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { useLogs, useClearLogs } from '@/hooks/useLogs';
 import type { LogEntry } from '@/types';
@@ -39,12 +41,14 @@ const LOG_TYPE_LABELS: Record<string, string> = {
   'vm.reboot': 'Reboot VM',
   'vm.reboot.force': 'Hard reset VM',
   'vm.autostart.set': 'Set autostart',
+  'vm.autostart.late': 'Start with host',
   'vm.resources.update': 'Change resources',
   'vm.disk.attach': 'Attach disk',
   'vm.disk.detach': 'Detach disk',
   'vm.disk.resize': 'Resize disk',
   'vm.disk.move': 'Move disk',
   'vm.disk.download': 'Download disk',
+  'vm.disk.delete': 'Delete disk file',
   'vm.disk.orphan.delete': 'Delete orphaned disk',
   'vm.cdrom.attach': 'Attach ISO',
   'vm.cdrom.detach': 'Eject ISO',
@@ -190,7 +194,7 @@ function LogRow({ entry }: { entry: LogEntry }) {
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function LogsPage() {
-  const { data: logs, isLoading, refetch, isFetching } = useLogs();
+  const { data: logs, isLoading, error, refetch, isFetching } = useLogs();
   const clearLogs = useClearLogs();
 
   const [search, setSearch] = useState('');
@@ -216,7 +220,7 @@ export function LogsPage() {
   function handleClear() {
     clearLogs.mutate(undefined, {
       onSuccess: () => { toast.success('Logs cleared'); setClearOpen(false); },
-      onError: () => toast.error('Failed to clear logs'),
+      onError: (err) => toast.error(apiErrorMessage(err, 'Failed to clear logs')),
     });
   }
 
@@ -315,14 +319,16 @@ export function LogsPage() {
               <Skeleton key={i} className="h-10 rounded-lg" />
             ))}
           </div>
+        ) : !logs ? (
+          <LoadFailed what="logs" error={error} onRetry={refetch} />
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center">
             <Terminal className="mb-3 h-5 w-5 text-muted-foreground" />
             <p className="text-sm font-semibold text-foreground">
-              {logs?.length === 0 ? 'No logs yet' : 'No entries match the filters'}
+              {logs.length === 0 ? 'No logs yet' : 'No entries match the filters'}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              {logs?.length === 0 ? 'Actions will appear here as they run.' : 'Try adjusting or clearing the current filters.'}
+              {logs.length === 0 ? 'Actions will appear here as they run.' : 'Try adjusting or clearing the current filters.'}
             </p>
           </div>
         ) : (

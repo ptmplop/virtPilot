@@ -1,0 +1,75 @@
+// Reads the <disk> elements of a libvirt domain. From the definition rather than
+// from `virsh domblklist`, whose table can't be split: a path may have spaces.
+
+export interface DomainDisk {
+  target: string;
+  device: 'disk' | 'cdrom';
+  bus: string;
+  /** The file or device it reads. Empty for a drive with no disc in it. */
+  source: string;
+  /** What the source is to libvirt: 'file', 'block', 'network'. */
+  sourceType: string;
+  /** How the image is read: 'qcow2', 'raw'. */
+  format: string;
+  bootOrder?: number;
+  /** What a running VM's disk is layered on, nearest first, as far as libvirt has looked. */
+  under: string[];
+  /** What is written to it is being merged into the image underneath. */
+  merging?: true;
+  /** The element itself. */
+  xml: string;
+}
+
+export function unescapeXml(s: string): string {
+  return s.replace(/&(?:amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-f]+));/gi, (entity, dec?: string, hex?: string) => {
+    if (dec) return String.fromCodePoint(Number(dec));
+    if (hex) return String.fromCodePoint(parseInt(hex, 16));
+    return ({ '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" } as Record<string, string>)[entity.toLowerCase()] ?? entity;
+  });
+}
+
+function attribute(tag: string | undefined, name: string): string | undefined {
+  const value = tag?.match(new RegExp(`\\b${name}=(['"])(.*?)\\1`))?.[2];
+  return value === undefined ? undefined : unescapeXml(value);
+}
+
+function sourceOf(tag: string | undefined): string {
+  return attribute(tag, 'file') ?? attribute(tag, 'dev') ?? attribute(tag, 'name') ?? '';
+}
+
+/** Whether it is a disk kept in a file, which is what VirtPilot makes and all it can snapshot, grow or move. */
+export const isImage = (disk: DomainDisk): boolean => disk.device === 'disk' && disk.sourceType === 'file' && disk.source.startsWith('/');
+
+/** What `parseDomainDisks` leaves out. libvirt has to be told to as well, or it takes "every disk" to mean these too. */
+export const otherTargets = (xml: string): string[] =>
+  [...xml.matchAll(/<disk\b[^>]*\bdevice=['"](?:floppy|lun)['"][^>]*>[\s\S]*?<\/disk>/g)].flatMap(([block]) => attribute(block.match(/<target\b[^>]*>/)?.[0], 'dev') ?? []);
+
+/** The disks and drives of a domain, in its own order. Floppies and passed-through LUNs are left out. */
+export function parseDomainDisks(xml: string): DomainDisk[] {
+  const disks: DomainDisk[] = [];
+  for (const [block] of xml.matchAll(/<disk\b[^>]*>[\s\S]*?<\/disk>/g)) {
+    const open = block.match(/^<disk\b[^>]*>/)?.[0];
+    const device = attribute(open, 'device') ?? 'disk';
+    if (device !== 'disk' && device !== 'cdrom') continue;
+    // What it is layered on, and what a running copy job writes to, carry sources of their own.
+    const chain = block.match(/<backingStore\b[^>]*[^/]>[\s\S]*<\/backingStore>/)?.[0] ?? '';
+    const own = block.replace(chain, '').replace(/<mirror\b[^>]*>[\s\S]*?<\/mirror>/g, '');
+    const target = own.match(/<target\b[^>]*>/)?.[0];
+    const name = attribute(target, 'dev');
+    if (!name) continue;
+    const order = Number(attribute(own.match(/<boot\b[^>]*>/)?.[0], 'order'));
+    disks.push({
+      target: name,
+      device,
+      bus: attribute(target, 'bus') ?? '',
+      source: sourceOf(own.match(/<source\b[^>]*>/)?.[0]),
+      sourceType: attribute(open, 'type') ?? 'file',
+      format: attribute(own.match(/<driver\b[^>]*>/)?.[0], 'type') ?? 'raw',
+      ...(order > 0 ? { bootOrder: order } : {}),
+      under: [...chain.matchAll(/<source\b[^>]*>/g)].map(([tag]) => sourceOf(tag)).filter(Boolean),
+      ...(attribute(block.match(/<mirror\b[^>]*>/)?.[0], 'job') === 'active-commit' ? { merging: true } : {}),
+      xml: block,
+    });
+  }
+  return disks;
+}

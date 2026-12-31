@@ -12,21 +12,25 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { Spinner } from '@/components/ui/Spinner';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
 import { WarnGlyph } from '@/components/ui/Badge';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
+import { UnavailableNote } from '@/components/UnavailableNote';
 import { useCreateVm } from '@/hooks/useVms';
 import { useSshKeys } from '@/hooks/useSshKeys';
-import { api } from '@/lib/api';
-import { useTemplates } from '@/hooks/useTemplates';
-import { useIsos } from '@/hooks/useIsos';
+import { api, apiErrorMessage, failureMessage } from '@/lib/api';
+import { useTemplates, useTemplatesUnavailable } from '@/hooks/useTemplates';
+import { useIsos, useIsosUnavailable } from '@/hooks/useIsos';
 import { useNetworks, useNetwork } from '@/hooks/useNetworks';
 import { cn } from '@/lib/cn';
+import { hasNamesake, sourceKey } from '@/lib/sourceFile';
 import { useLogoStore } from '@/store/logoStore';
 import { VmLogo } from '@/components/ui/OsLogoPicker';
 import { osSlugFromImage } from '@/data/templateSets';
 import { formatDisk, networkTypeLabel } from '@/lib/format';
+import type { Iso, Template } from '@/types';
 import { CALLOUT_ATTENTION as CALLOUT_ATTENTION_BASE, CALLOUT_INFO } from '@/components/ui/Callout';
 
 // ─── Types & constants ────────────────────────────────────────────────────────
@@ -60,8 +64,8 @@ interface FormData {
   diskGb: string;
   storageDirId: string;
   sourceType: SourceType;
-  templateFilename: string;
-  isoFilename: string;
+  /** The template or ISO picked, by its sourceKey. */
+  source: string;
   networks: NetworkSelection[];
   hostname: string;
   username: string;
@@ -81,8 +85,7 @@ const defaults: FormData = {
   diskGb: '20',
   storageDirId: '',
   sourceType: 'template',
-  templateFilename: '',
-  isoFilename: '',
+  source: '',
   networks: [],
   hostname: '',
   username: 'virtpilot',
@@ -226,6 +229,35 @@ function EmptySource({ title, children }: { title: string; children: React.React
   );
 }
 
+interface Choices<T> {
+  data: T[] | undefined;
+  isLoading: boolean;
+  error: unknown;
+  refetch: () => Promise<unknown>;
+}
+
+/** What a step lets you choose from. Still loading, could not be read, and none at all are three matters. */
+function Choose<T>({ from, what, none, children }: {
+  from: Choices<T>;
+  what: string;
+  none: React.ReactNode;
+  children: (choices: T[]) => React.ReactNode;
+}) {
+  if (from.data) return <>{from.data.length > 0 ? children(from.data) : none}</>;
+  if (from.isLoading) {
+    return (
+      <div className="flex items-center gap-2 py-2 text-[13px] text-muted-foreground">
+        <Spinner className="h-4 w-4" /> Loading {what}…
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-lg border border-border">
+      <LoadFailed compact what={what} error={from.error} onRetry={from.refetch} />
+    </div>
+  );
+}
+
 // ─── Step indicator ───────────────────────────────────────────────────────────
 
 // Progress speaks steel, the selection colour: the current step wears the chosen-card
@@ -291,7 +323,7 @@ function computeRows(form: FormData, sourceName?: string): SummaryRow[] {
   const disk = Number(form.diskGb);
   return [
     ['Name', form.name || null, 'id'],
-    [isIso ? 'Install ISO' : 'Template', sourceName || (isIso ? form.isoFilename : form.templateFilename) || null, 'id'],
+    [isIso ? 'Install ISO' : 'Template', sourceName || null, 'id'],
     ['vCPUs', form.cpus || null, 'qty'],
     ['Memory', mbToDisplay(form.memoryMb), 'qty'],
     // Only an ISO install starts from a blank disk; a template's disk is the image.
@@ -386,9 +418,10 @@ function SourceDropdown({
   slugs,
   fallbackIcon,
 }: {
-  items: Array<{ filename: string; name: string; sizeGb: number }>;
+  items: Array<Template | Iso>;
+  /** The sourceKey of the one picked. */
   value: string;
-  onChange: (filename: string) => void;
+  onChange: (key: string) => void;
   placeholder: string;
   slugs: Record<string, string>;
   fallbackIcon?: LucideIcon;
@@ -399,7 +432,7 @@ function SourceDropdown({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listId = useId();
-  const selected = items.find((i) => i.filename === value) ?? null;
+  const selected = items.find((i) => sourceKey(i) === value) ?? null;
   // A mark picked for the image wins; otherwise the one its filename implies.
   const slugOf = (filename: string) => slugs[filename] ?? osSlugFromImage(filename);
 
@@ -431,7 +464,11 @@ function SourceDropdown({
     setOpen(true);
   };
   const close = () => { setOpen(false); triggerRef.current?.focus(); };
-  const select = (filename: string) => { onChange(filename); close(); };
+  const select = (item: Template | Iso) => { onChange(sourceKey(item)); close(); };
+  // Two of one name are told apart by where they are.
+  const whereabouts = (item: Template | Iso) => hasNamesake(item, items) && (
+    <span className="max-w-[40%] shrink-0 truncate text-[12.5px] text-muted-foreground">{item.storageDirName}</span>
+  );
 
   // Keyboard as in any listbox: arrows, Home/End, Enter or Space picks, Escape or Tab
   // closes and returns to the field.
@@ -463,15 +500,15 @@ function SourceDropdown({
     >
       <div id={listId} role="listbox" aria-label={placeholder} className="max-h-60 overflow-y-auto p-1">
         {items.map((item) => {
-          const isSel = item.filename === value;
+          const isSel = sourceKey(item) === value;
           return (
             <button
-              key={item.filename}
+              key={sourceKey(item)}
               type="button"
               role="option"
               aria-selected={isSel}
               tabIndex={-1}
-              onClick={() => select(item.filename)}
+              onClick={() => select(item)}
               className={cn(
                 'flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-[13.5px] transition-colors focus-visible:outline-offset-[-2px]',
                 isSel ? 'bg-accent text-accent-foreground' : 'text-foreground hover:bg-muted'
@@ -479,6 +516,7 @@ function SourceDropdown({
             >
               <VmLogo slug={slugOf(item.filename)} size={22} fallbackIcon={fallbackIcon} />
               <span className={cn('flex-1 truncate text-left', isSel && 'font-medium')}>{item.name}</span>
+              {whereabouts(item)}
               <span className="shrink-0 text-[12.5px] tabular-nums text-muted-foreground">{formatDisk(item.sizeGb)}</span>
               {isSel ? <Check size={14} className="shrink-0 text-primary" /> : <span className="w-[14px] shrink-0" />}
             </button>
@@ -512,6 +550,7 @@ function SourceDropdown({
           <>
             <VmLogo slug={slugOf(selected.filename)} size={18} fallbackIcon={fallbackIcon} />
             <span className="flex-1 truncate text-left text-foreground">{selected.name}</span>
+            {whereabouts(selected)}
             <span className="shrink-0 text-[12.5px] tabular-nums text-muted-foreground">{formatDisk(selected.sizeGb)}</span>
           </>
         ) : (
@@ -540,9 +579,11 @@ function ResourcesStep({
 }: {
   form: FormData;
   setForm: React.Dispatch<React.SetStateAction<FormData>>;
-  templates: Array<{ filename: string; name: string; sizeGb: number }>;
-  isos: Array<{ filename: string; name: string; sizeGb: number }>;
+  templates: Choices<Template>;
+  isos: Choices<Iso>;
 }) {
+  const templatesUnavailable = useTemplatesUnavailable();
+  const isosUnavailable = useIsosUnavailable();
   const activePreset  = matchPreset(form.cpus, form.memoryMb);
   const [customSize, setCustomSize] = useState(!activePreset);
   const [customDisk, setCustomDisk] = useState(!DISK_PRESETS.includes(form.diskGb));
@@ -554,7 +595,7 @@ function ResourcesStep({
   };
 
   const switchSource = (type: SourceType) => {
-    setForm((f) => ({ ...f, sourceType: type, templateFilename: '', isoFilename: '' }));
+    setForm((f) => ({ ...f, sourceType: type, source: '' }));
   };
 
   return (
@@ -601,44 +642,60 @@ function ResourcesStep({
 
         {/* Template picker */}
         {form.sourceType === 'template' && (
-          templates.length === 0 ? (
-            <EmptySource title="No templates available">
-              <Link to="/templates" className={LINK}>
-                Upload a qcow2 image
-              </Link>{' '}
-              on the Templates page first.
-            </EmptySource>
-          ) : (
-            <SourceDropdown
-              items={templates}
-              value={form.templateFilename}
-              onChange={(filename) => setForm((f) => ({ ...f, templateFilename: filename }))}
-              placeholder="Select a template…"
-              slugs={templateLogos}
-            />
-          )
+          <>
+            <UnavailableNote reasons={templatesUnavailable} />
+            <Choose
+              from={templates}
+              what="templates"
+              none={templatesUnavailable.length > 0 ? null : (
+                <EmptySource title="No templates available">
+                  <Link to="/templates" className={LINK}>
+                    Upload a qcow2 image
+                  </Link>{' '}
+                  on the Templates page first.
+                </EmptySource>
+              )}
+            >
+              {(items) => (
+                <SourceDropdown
+                  items={items}
+                  value={form.source}
+                  onChange={(source) => setForm((f) => ({ ...f, source }))}
+                  placeholder="Select a template…"
+                  slugs={templateLogos}
+                />
+              )}
+            </Choose>
+          </>
         )}
 
         {/* ISO picker */}
         {form.sourceType === 'iso' && (
           <>
-            {isos.length === 0 ? (
-              <EmptySource title="No ISOs available">
-                <Link to="/isos" className={LINK}>
-                  Upload an ISO
-                </Link>{' '}
-                on the ISOs page first.
-              </EmptySource>
-            ) : (
-              <SourceDropdown
-                items={isos}
-                value={form.isoFilename}
-                onChange={(filename) => setForm((f) => ({ ...f, isoFilename: filename }))}
-                placeholder="Select an ISO…"
-                slugs={isoLogos}
-                fallbackIcon={Disc}
-              />
-            )}
+            <UnavailableNote reasons={isosUnavailable} />
+            <Choose
+              from={isos}
+              what="ISOs"
+              none={isosUnavailable.length > 0 ? null : (
+                <EmptySource title="No ISOs available">
+                  <Link to="/isos" className={LINK}>
+                    Upload an ISO
+                  </Link>{' '}
+                  on the ISOs page first.
+                </EmptySource>
+              )}
+            >
+              {(items) => (
+                <SourceDropdown
+                  items={items}
+                  value={form.source}
+                  onChange={(source) => setForm((f) => ({ ...f, source }))}
+                  placeholder="Select an ISO…"
+                  slugs={isoLogos}
+                  fallbackIcon={Disc}
+                />
+              )}
+            </Choose>
             <p className={CALLOUT_ATTENTION}>
               <WarnGlyph size={10} className="mt-[5px]" />
               <span>
@@ -997,24 +1054,25 @@ function NetworkStep({
   form: FormData;
   setForm: React.Dispatch<React.SetStateAction<FormData>>;
 }) {
-  const { data: networks, isLoading } = useNetworks();
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center gap-2 py-10 text-[13px] text-muted-foreground">
-        <Spinner className="h-4 w-4" /> Loading networks…
-      </div>
-    );
-  }
+  const query = useNetworks();
+  const networks = query.data;
 
   if (!networks?.length) {
     return (
-      <EmptySource title="No networks configured">
-        <Link to="/networks" className={LINK}>
-          Create a network
-        </Link>{' '}
-        before provisioning a VM.
-      </EmptySource>
+      <Choose
+        from={query}
+        what="networks"
+        none={
+          <EmptySource title="No networks configured">
+            <Link to="/networks" className={LINK}>
+              Create a network
+            </Link>{' '}
+            before provisioning a VM.
+          </EmptySource>
+        }
+      >
+        {() => null}
+      </Choose>
     );
   }
 
@@ -1163,7 +1221,8 @@ function SshKeyPicker({
   form: FormData;
   setForm: React.Dispatch<React.SetStateAction<FormData>>;
 }) {
-  const { data: keys = [], isLoading } = useSshKeys();
+  const query = useSshKeys();
+  const keys = query.data ?? [];
   const [dropActive, setDropActive] = useState(false);
   const dragId = useRef<string | null>(null);
 
@@ -1197,17 +1256,21 @@ function SshKeyPicker({
     <div className="space-y-3">
       <FieldLabel hint="Optional">SSH keys</FieldLabel>
 
-      {isLoading ? (
-        <div className="flex items-center gap-2 text-[13px] text-muted-foreground">
-          <Spinner className="h-3.5 w-3.5" /> Loading keys…
-        </div>
-      ) : !keys.length ? (
-        <div className="rounded-lg border border-dashed border-input px-4 py-5 text-center">
-          <p className="text-[12.5px] text-muted-foreground">No SSH keys saved.</p>
-          <Link to="/ssh-keys" className={cn(LINK, 'mt-1 inline-block text-[12.5px]')}>
-            Add keys in SSH Keys settings →
-          </Link>
-        </div>
+      {!keys.length ? (
+        <Choose
+          from={query}
+          what="SSH keys"
+          none={
+            <div className="rounded-lg border border-dashed border-input px-4 py-5 text-center">
+              <p className="text-[12.5px] text-muted-foreground">No SSH keys saved.</p>
+              <Link to="/ssh-keys" className={cn(LINK, 'mt-1 inline-block text-[12.5px]')}>
+                Add keys in SSH Keys settings →
+              </Link>
+            </div>
+          }
+        >
+          {() => null}
+        </Choose>
       ) : (
         <div className="grid grid-cols-2 gap-3">
           {/* Available */}
@@ -1522,8 +1585,8 @@ export function VmCreatePage() {
   const navigate  = useNavigate();
   const createVm  = useCreateVm();
   const { data: savedSshKeys = [] } = useSshKeys();
-  const { data: templates = [] } = useTemplates();
-  const { data: isos = [] }      = useIsos();
+  const templates = useTemplates();
+  const isos      = useIsos();
   const { data: networks }       = useNetworks();
   const { templates: templateLogos, isos: isoLogos, setVmLogo } = useLogoStore();
 
@@ -1538,9 +1601,8 @@ export function VmCreatePage() {
 
   const currentIndex = activeSteps.indexOf(step);
 
-  const selectedTemplate = templates.find((t) => t.filename === form.templateFilename);
-  const selectedIso      = isos.find((i) => i.filename === form.isoFilename);
-  const sourceName       = isIsoInstall ? selectedIso?.name : selectedTemplate?.name;
+  const sources: (Template | Iso)[] = (isIsoInstall ? isos.data : templates.data) ?? [];
+  const source = sources.find((file) => sourceKey(file) === form.source);
 
   const next = () => setStep(activeSteps[currentIndex + 1]);
   const back = () => setStep(activeSteps[currentIndex - 1]);
@@ -1565,13 +1627,13 @@ export function VmCreatePage() {
       ? networkRows[0].name
       : `${networkRows.length} networks`;
 
-  const resourcesStepValid = !!form.name && (isIsoInstall ? !!form.isoFilename : !!form.templateFilename);
+  const resourcesStepValid = !!form.name && !!source;
 
   // What Continue is waiting for, said beside it rather than left to a dead button.
   const missing: string[] = step === 'resources'
     ? [
         ...(!form.name ? ['name the VM'] : []),
-        ...(!(isIsoInstall ? form.isoFilename : form.templateFilename) ? [isIsoInstall ? 'choose an ISO' : 'choose a template'] : []),
+        ...(!source ? [isIsoInstall ? 'choose an ISO' : 'choose a template'] : []),
       ]
     : step === 'network' && !networkStepValid
       ? [form.networks.length === 0 ? 'choose at least one network'
@@ -1583,6 +1645,10 @@ export function VmCreatePage() {
     : null;
 
   const handleCreate = async () => {
+    if (!source) {
+      toast.error(`The ${isIsoInstall ? 'ISO' : 'template'} you chose isn't there any more. Go back to Resources and choose another.`, { duration: 10_000 });
+      return;
+    }
     try {
       let createdUuid: string;
       if (isIsoInstall) {
@@ -1592,7 +1658,8 @@ export function VmCreatePage() {
           memoryMb: parseInt(form.memoryMb, 10),
           diskGb: parseInt(form.diskGb, 10),
           storageDirId: form.storageDirId || undefined,
-          isoFilename: form.isoFilename,
+          isoFilename: source.filename,
+          sourceStorageDirId: source.storageDirId,
           cpuMode: form.cpuMode,
           nicModel: form.nicModel,
           firmware: form.firmware,
@@ -1612,7 +1679,8 @@ export function VmCreatePage() {
           memoryMb: parseInt(form.memoryMb, 10),
           diskGb: parseInt(form.diskGb, 10),
           storageDirId: form.storageDirId || undefined,
-          templateFilename: form.templateFilename,
+          templateFilename: source.filename,
+          sourceStorageDirId: source.storageDirId,
           cpuMode: form.cpuMode,
           nicModel: form.nicModel,
           firmware: form.firmware,
@@ -1637,27 +1705,24 @@ export function VmCreatePage() {
       // An ISO install records no source image, so the mark its ISO implies is kept now;
       // a template's is derived from the image name wherever the VM is shown.
       const inheritedSlug = isIsoInstall
-        ? isoLogos[form.isoFilename] ?? osSlugFromImage(form.isoFilename)
-        : templateLogos[form.templateFilename];
+        ? isoLogos[source.filename] ?? osSlugFromImage(source.filename)
+        : templateLogos[source.filename];
       if (inheritedSlug) setVmLogo(form.name, inheritedSlug);
       if (startAfterCreate) {
         try {
           await api.post(`/api/vms/${createdUuid}/start`);
           toast.success(`VM "${form.name}" created and started`);
-        } catch {
+        } catch (err) {
           toast.success(`VM "${form.name}" created`);
-          toast.warning('VM created but could not be started - start it manually from the VM list.');
+          toast.warning(failureMessage('It did not start', err), { duration: 15_000 });
         }
       } else {
         toast.success(`VM "${form.name}" created`);
       }
       // Straight to the new machine: its page has the console, which an ISO install needs next.
       navigate(`/vms/${createdUuid}`);
-    } catch (err: unknown) {
-      const msg =
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to create VM';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to create VM'), { duration: 12_000 });
     }
   };
 
@@ -1704,7 +1769,7 @@ export function VmCreatePage() {
               {step === 'review'      && (
                 <ReviewStep
                   form={form}
-                  sourceName={sourceName}
+                  sourceName={source?.name}
                   networkRows={networkRows}
                   startAfterCreate={startAfterCreate}
                   onToggleStart={() => setStartAfterCreate((v) => !v)}
@@ -1756,7 +1821,7 @@ export function VmCreatePage() {
         <div className="sticky top-6 hidden xl:block">
           <SummarySidebar
             form={form}
-            sourceName={sourceName}
+            sourceName={source?.name}
             networkSummary={networkSummary}
           />
         </div>

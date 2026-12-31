@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Select } from '@/components/ui/Select';
 import { useStorageDirs } from '@/hooks/useStorageDirs';
 import type { StorageDirPurpose } from '@/types';
@@ -18,8 +19,8 @@ interface Props {
 // the caller hasn't already chosen one — common case is the operator just
 // hits "Upload" without thinking about storage and gets the default location.
 export function StorageDirSelect({ purpose, value, onChange, label = 'Storage', disabled, excludeId }: Props) {
-  const { data: dirs = [] } = useStorageDirs();
-  const eligible = dirs.filter((d) => d.purposes.includes(purpose) && d.id !== excludeId);
+  const { data: dirs, isLoading, error, refetch } = useStorageDirs();
+  const eligible = (dirs ?? []).filter((d) => d.purposes.includes(purpose) && d.id !== excludeId);
 
   useEffect(() => {
     if (value || eligible.length === 0) return;
@@ -29,6 +30,25 @@ export function StorageDirSelect({ purpose, value, onChange, label = 'Storage', 
     const preferred = eligible.find((d) => d[defaultFlag]) ?? eligible[0];
     onChange(preferred.id);
   }, [value, eligible, onChange, purpose]);
+
+  if (isLoading) {
+    return (
+      <Select label={label} value="" disabled>
+        <option value="">Loading…</option>
+      </Select>
+    );
+  }
+
+  if (!dirs) {
+    return (
+      <div className="space-y-1">
+        <p className="text-[13px] font-semibold text-foreground">{label}</p>
+        <div className="rounded-md border border-border">
+          <LoadFailed compact what="storage directories" error={error} onRetry={refetch} />
+        </div>
+      </div>
+    );
+  }
 
   if (eligible.length === 0) {
     return (

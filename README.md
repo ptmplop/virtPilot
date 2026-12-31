@@ -7,21 +7,22 @@
 
 A lightweight, web-based KVM/QEMU management UI that installs on top of a minimal Ubuntu setup, making it easy to create, run and test virtual machines without wrestling with command-line tools. Manage VMs, networks, snapshots, backups and ISOs directly from your browser, powered by libvirt and virsh on the host.
 
-VirtPilot does not run a control plane, an agent, or a database of truth. VM state is read live from libvirt; templates and ISOs sit on disk; the only persisted state is a small SQLite file for things libvirt does not track itself (per-VM metrics history).
+VirtPilot does not run a control plane, an agent, or a database of truth. VM state is read live from libvirt; templates and ISOs sit on disk. What libvirt does not track itself, such as metrics history, storage directories, port forwards and backup schedules, is kept in a small SQLite file and a few JSON files on the host.
 
 ---
 
 ## Features
 
 - **VMs** - create from cloud images with cloud-init, BIOS or UEFI (OVMF + swtpm), a console window with tabs and split panes (serial console, SSH and the VNC display, on the same VM or any other) over WebSockets; clone any VM into an independent copy without shutting it down
-- **Templates & ISOs** - qcow2 backing chain (overlay per VM), upload custom ISOs, convert a running snapshot back into a template
+- **Templates & ISOs** - upload them or fetch them by URL; each VM from a template is a thin qcow2 overlay on it; turn a snapshot, of a running VM too, back into a template
+- **Storage** - keep templates, ISOs, VM disks and backups on any folder the host has mounted: a second disk, an iSCSI or Fibre Channel volume, NFS. VirtPilot notices when one goes away and says so, and never writes into the empty folder under it. See [SAN and NAS storage](#san-and-nas-storage)
 - **Networking** - bridged interfaces, on a bridge of your own or one VirtPilot manages with a dedicated NIC (see [Managed bridges](#managed-bridges)), and managed NAT bridges (`vp0`, `vp1`, …); private VXLAN networks between VMs, on this host or across several, that guests can tag their own VLANs on (see [VXLAN networks](#vxlan-networks)); per-NIC bandwidth shaping via Linux `tc`; a per-VM firewall on every kind of NIC that stays in force by itself, through restarts of the VM and the host and changes of address (see [VM firewall](#vm-firewall))
-- **Snapshots** - internal and external (disk-only and live with RAM); size column shows on-disk cost
+- **Snapshots** - of a running or stopped VM: of its disks with UEFI firmware, and of its memory too on a running BIOS VM. Each shows what it costs on disk
 - **Device passthrough** - give a VM a GPU, a network card, a disk controller or a USB device directly. The Devices page lists only what this host can give away, keeps each IOMMU group together, can keep a card for VMs from boot and split an SR-IOV network card into virtual functions, and says exactly what to change when the host isn't ready. See [Device passthrough](#device-passthrough)
-- **Backups** - full and incremental (libvirt checkpoints + qemu dirty bitmaps), scheduled or on demand, locally or to a configurable `BACKUP_ROOT` (e.g. NFS mount). Restore over the original VM, or rebuild the whole machine as a new one. See [Backups](#backups)
-- **Metrics** - Live / 1h / 24h history per VM; CPU, memory, disk, network; survives backend restarts
-- **Auth** - single-password login + optional TOTP; JWT in `httpOnly` cookie
-- **Self-upgrade** - Dashboard polls GitHub Releases and runs `update.sh` in a transient systemd unit; live build output streamed back to the browser
+- **Backups** - full and incremental (libvirt checkpoints + qemu dirty bitmaps), scheduled or on demand, on the host or on a NAS (`BACKUP_ROOT`). Restore over the original VM, or rebuild the whole machine as a new one. See [Backups](#backups)
+- **Metrics** - CPU, memory, disk and network, for the host and for each VM: live, and the last hour, day, 7 days and 30 days
+- **Auth** - one password, with optional two-factor codes (TOTP) and an IP allowlist. A session lasts 24 hours, and its token is kept in the browser's local storage
+- **Upgrades** - the dashboard upgrades VirtPilot from its GitHub releases, and the host's own packages, in systemd units of their own that go on if the browser or VirtPilot itself goes away, with the output live in a window
 
 ---
 
@@ -43,20 +44,23 @@ curl -fsSL https://raw.githubusercontent.com/ptmplop/virtPilot/main/bootstrap.sh
 
 `install.sh`:
 
-1. Installs APT dependencies - `qemu-kvm`, `libvirt-daemon-system`, `libvirt-clients`, `virtinst`, `ovmf`, `swtpm`, `swtpm-tools`, `genisoimage`, `bridge-utils`, `iptables`, `curl`, `openssl`, `build-essential`, `python3`
-2. Installs Node.js 20 from NodeSource (skipped if already present)
-3. Enables and starts `libvirtd`
-4. `npm install` and `npm run build` for both packages
-5. Creates `/var/lib/virtpilot/{templates,isos,vms,cloud-init,backups}`
-6. Prompts for a web-UI password (8+ chars) and writes `packages/backend/.env` with a fresh JWT secret
-7. Installs and starts the `virtpilot.service` systemd unit
+1. Installs APT dependencies - `qemu-kvm`, `libvirt-daemon-system`, `libvirt-clients`, `virtinst`, `ovmf`, `swtpm`, `swtpm-tools`, `genisoimage`, `bridge-utils`, `iptables`, `nftables`, `conntrack`, `curl`, `openssl`, `build-essential`, `pciutils`, `python3`, `nginx`
+2. Installs Node.js 24 from NodeSource (skipped if 22 or newer is there already)
+3. Makes the system user `virtpilot`, which the service runs as, and starts `libvirtd`
+4. `npm ci` and `npm run build` for both packages
+5. Creates `/var/lib/virtpilot/{templates,isos,vms,cloud-init,backups}` and a self-signed TLS certificate
+6. Prompts for a web-UI password (8+ chars) and writes `packages/backend/.env` with fresh secrets
+7. Puts nginx in front, on port 3001 with TLS
+8. Installs and starts the `virtpilot.service` systemd unit, and makes a first NAT network, `myNet`, on a range the host doesn't use
 
 When it finishes you get:
 
 ```
-Web UI:   http://<host-ip>:3001
-Password: the one you just set
+Web UI:      https://<host-ip>:3001
+Password:    the one you just set
 ```
+
+The certificate is self-signed, so the browser warns on the first visit. To use your own, replace `/var/lib/virtpilot/tls/cert.pem` and `key.pem` and run `sudo systemctl reload nginx`.
 
 ### Manual install
 
@@ -68,13 +72,13 @@ cd /usr/local/virtpilot
 sudo bash install.sh
 ```
 
-`install.sh` insists on being run from inside a git clone - the in-dashboard self-upgrade runs `git pull`, so a tarball install would break updates.
+`install.sh` insists on being run from inside a git clone - upgrades fetch the new version with git, so a tarball install would break them.
 
 ---
 
 ## Updating
 
-From the Dashboard, click **Update** on the version card - it streams build output into a modal and reloads when the backend comes back on the new version.
+On the Dashboard, press **Update now** when Updates shows a new version. The window shows the output as it comes, and the page reloads once the new version is up. Running VMs carry on. With two-factor authentication on, it asks for a code first.
 
 From the shell:
 
@@ -83,6 +87,92 @@ cd /usr/local/virtpilot
 sudo bash update.sh         # no-op if already at HEAD
 sudo bash update.sh --force # rebuild even when up to date
 ```
+
+An upgrade that fails, for want of a connection say, leaves the version before it running. Start it again, either way: it does all of it. If the dashboard says that the upgrade to the version you have isn't finished, press **Finish upgrade**.
+
+An upgrade also moves a host that still has Node.js 20, which gets no security fixes any more, to 24. If it can't be fetched, VirtPilot goes on with 20.
+
+**The host's own packages** are listed under it, with what apt would change and **Upgrade all**. It installs new kernels too, and says when the host needs a restart to use one. After an upgrade that was cut short, by a power cut say, it finishes that first.
+
+---
+
+## Locked out?
+
+**The password is forgotten, or somebody else knows it.** Set another one. Nothing else changes, VMs keep running, and everybody who is signed in with the old one is signed out:
+
+```bash
+cd /usr/local/virtpilot
+sudo VP_RESET_PASSWORD=1 bash install.sh
+```
+
+**The authenticator is lost, or the IP allowlist leaves you out.** This turns off both, at once:
+
+```bash
+sudo node -e 'const fs = require("fs"), f = "/var/lib/virtpilot/user-settings.json", s = JSON.parse(fs.readFileSync(f)); s.totpEnabled = false; s.ipWhitelist = []; fs.writeFileSync(f, JSON.stringify(s, null, 2))'
+```
+
+---
+
+## Uninstalling
+
+```bash
+sudo bash /usr/local/virtpilot/uninstall.sh
+```
+
+It lists what goes and what stays, and then asks.
+
+- **Goes:** every VM made with VirtPilot, running or not, its networks, firewall rules and port forwards, the service with its user, and `/var/lib/virtpilot` with the disks, templates, ISOs and backups in it.
+- **Stays:** storage directories elsewhere and volumes mounted inside `/var/lib/virtpilot`, with everything on them, and the templates in `/var/lib/virtpilot` that disks there are built on; VMs, networks and rules that aren't VirtPilot's; the packages (`--purge-deps` removes them, but not from under other VMs or websites) and the project folder (`--remove-install-dir`).
+
+Backups on a volume that stays can be used again. After a new install, set `BACKUP_ROOT` to their folder, and each can be restored as a new VM.
+
+---
+
+## SAN and NAS storage
+
+VirtPilot keeps templates, ISOs and VM disks in **storage directories**: folders on the host, added on the Storage page. A folder can be on anything Linux can mount, so a volume on a SAN or a NAS works as soon as the host has it mounted. VirtPilot doesn't log in to a SAN or mount anything itself. That stays with the host.
+
+| Volume | Use it for | Good to know |
+|---|---|---|
+| iSCSI or Fibre Channel, with ext4 or XFS on it | anything | One host at a time. Mounted on two hosts at once, ext4 and XFS destroy themselves |
+| NFS, version 3 or 4 | anything | `root_squash`, `no_root_squash` and `all_squash` all work |
+| SMB | templates and ISOs | If the server goes away in the middle of a write, Ubuntu 24.04's SMB client can leave a VM stuck until the host is restarted. For VM disks and backups use NFS or iSCSI |
+
+### Setting one up
+
+1. **Mount it**, in `/etc/fstab` so that it comes back by itself. `_netdev` waits for the network, and `nofail` lets the host start without the volume:
+
+   ```
+   /dev/mapper/mpatha             /mnt/san    ext4   _netdev,nofail   0 0
+   nas.example.com:/virtpilot     /mnt/nas    nfs    _netdev,nofail   0 0
+   //nas.example.com/isos         /mnt/isos   cifs   _netdev,nofail,credentials=/root/.smb-isos,uid=virtpilot,gid=virtpilot,file_mode=0664,dir_mode=0775   0 0
+   ```
+
+   With multipath, name the `/dev/mapper` device rather than the file system's UUID, which every single path shows as well.
+2. **Let VirtPilot write to it.** The service runs as the user `virtpilot`: `sudo chown virtpilot:virtpilot /mnt/san`. On an NFS export with `root_squash`, do that on the NAS, by the user's number (`id virtpilot`).
+3. **Storage → Add directory**, and choose what it is for. It is checked first: that it is mounted, that VirtPilot can write there, and that QEMU can read it.
+
+A VM's definition, UEFI settings and first-boot disc stay on the host. Its backups hold what it takes to make them again.
+
+### When a volume goes away
+
+The Storage page and the pages of the VMs on it say what is wrong: not mounted, not answering, read-only, or shut down after disk errors. VirtPilot refuses what can't work, with the reason, and carries on with everything else. Nothing is ever written into the empty folder under a mount point.
+
+- **VMs set to start with the host** start as soon as their storage is there, even if that is minutes after the host.
+- **A running VM waits.** Its writes stop until the storage answers again, and then it goes on. For that, leave NFS on `hard`, its default: with `soft`, guests get disk errors instead.
+- **iSCSI and Fibre Channel with multipath** give up after a while, about a minute with common settings. Linux then shuts the file system down, and it stays down when the SAN is back: stop the VMs on it, `umount` it and `mount` it again. For VM disks, put `no_path_retry queue` in `/etc/multipath.conf`, so that VMs wait however long it takes.
+- **A full volume** pauses the VMs that write to it. Make room and press **Resume**. Copies that wouldn't fit are refused before they start.
+
+### One share for several hosts
+
+Hosts can have a storage directory on NFS or SMB in common, for one set of templates and ISOs above all. On NFS their VMs can be in it too: each host knows its own and leaves the others' alone.
+
+- **Look on the other hosts before you delete or replace a template or an ISO.** VirtPilot refuses while a VM uses it, but it only sees the VMs of its own host and the disks that are on the share.
+- **The service's user needs the same number on each host** (`id virtpilot`). Otherwise let the NAS map them all to one user, with `all_squash`.
+
+### Backups on a NAS
+
+Set `BACKUP_ROOT` in `packages/backend/.env` to a folder on the mounted share, for example `BACKUP_ROOT=/mnt/nas/backups/host1`, and restart VirtPilot. Give each host a folder of its own there. Backups made before stay in the old folder: move them over to keep using them. If the NAS stops answering in the middle of a backup, the VM being backed up waits for it, as QEMU can't let go of a copy half way.
 
 ---
 
@@ -117,6 +207,8 @@ restore, and every link after a damaged one is lost with it.
   offers to delete the whole subtree instead.
 - Retention obeys the same rule: an expired full backup that still has a live
   incremental on top of it is kept until that incremental expires too.
+- A VM's newest good backup is kept whatever its age, so that a VM whose backups
+  have begun to fail doesn't end up with none.
 - A backup whose ancestors have gone missing is marked **chain broken** and
   cannot be restored - rather than handing back a silently corrupt disk.
 
@@ -127,16 +219,16 @@ copy. Four mechanisms, best first; each backup records which one ran.
 
 | Method | When | Guest impact |
 |---|---|---|
-| `libvirt-backup` | running host with backup support | freeze lasts as long as the job takes to start (ms) |
-| `snapshot-convert` | running, no backup support | pivots onto a throwaway overlay, commits it back |
-| `direct-convert` | running, both of the above failed | none, but crash-consistent |
-| `offline-convert` | VM is off | none |
+| `libvirt-backup` | the VM is running, which is nearly always how it goes | held still for the milliseconds the job takes to start |
+| `snapshot-convert` | running, and libvirt can't back it up | writes to a layer on the side meanwhile, which is merged back afterwards |
+| `direct-convert` | running, and neither of those works | none, but the disk is copied while it is written to, so check the file system after a restore |
+| `offline-convert` | the VM is off | none |
 
-Only `libvirt-backup` can produce incrementals.
+Only `libvirt-backup` can produce incrementals. With the QEMU guest agent in the VM, the guest writes out its file systems first, so the copy is consistent for its applications too.
 
 ### Restoring
 
-- **Roll back** - replaces the source VM's disks. The VM must be stopped.
+- **Roll back** - replaces the source VM's disks. The VM must be stopped, and have no snapshots. The new disks are written beside the old ones and only then take their place, so a restore that fails leaves the VM as it was, and there has to be room for both.
 - **New VM** - rebuilds the entire machine from the backup's stored domain
   definition: new UUID, new MAC addresses, a fresh IP where the original held a
   static one, its own NVRAM, and a regenerated cloud-init seed so the guest
@@ -240,19 +332,22 @@ On the host each VXLAN is a libvirt network with no forwarding (`virsh net-list`
 
 | Variable | Default | Notes |
 |---|---|---|
-| `PORT` | `3001` | HTTP + WebSocket port |
+| `PORT` | `3002` | The backend's own port, on `127.0.0.1` only. nginx serves the dashboard on 3001 with TLS in front of it |
 | `STORAGE_ROOT` | `/var/lib/virtpilot` | Parent directory for everything below |
 | `TEMPLATES_DIR` | `${STORAGE_ROOT}/templates` | qcow2 templates |
 | `ISOS_DIR` | `${STORAGE_ROOT}/isos` | Uploaded ISOs |
-| `VMS_DIR` | `${STORAGE_ROOT}/vms` | Per-VM overlays and seed ISOs |
-| `CLOUD_INIT_DIR` | `${STORAGE_ROOT}/cloud-init` | Generated `meta-data` / `user-data` |
-| `BACKUP_ROOT` | `${STORAGE_ROOT}/backups` | Override to keep backups off the system disk (e.g. `/mnt/nfs/virtpilot-backups`) |
+| `VMS_DIR` | `${STORAGE_ROOT}/vms` | VM disks and UEFI settings |
+| `CLOUD_INIT_DIR` | `${STORAGE_ROOT}/cloud-init` | First-boot discs, and VMs' firewall rules |
+| `BACKUP_ROOT` | `${STORAGE_ROOT}/backups` | Override to keep backups off the system disk. See [Backups on a NAS](#backups-on-a-nas) |
 | `DEFAULT_BRIDGE` | `br0` | Host bridge for bridged interfaces |
 | `LIBVIRT_URI` | `qemu:///system` | Libvirt connection URI |
-| `AUTH_PASSWORD` | _(prompted)_ | Web-UI login password |
-| `JWT_SECRET` | _(generated)_ | 256-bit hex string |
+| `AUTH_PASSWORD_HASH` | _(prompted)_ | The login password, hashed. To set another one see [Locked out?](#locked-out) |
+| `JWT_SECRET` | _(generated)_ | Signs the sessions. A new one signs everybody out |
+| `ENCRYPTION_KEY` | _(generated)_ | Encrypts the VM passwords and the two-factor secret VirtPilot keeps, in backups too. Keep a copy of it somewhere else: without it they can't be read |
 
 Restart after editing: `sudo systemctl restart virtpilot`.
+
+Templates, ISOs and VM disks can also go to folders added on the Storage page, which needs no change here.
 
 ---
 
@@ -275,7 +370,7 @@ packages/frontend/  Vite + React 18 + TypeScript + Tailwind CSS
 ```
 
 - **Live state from libvirt.** `virsh` is the source of truth for VMs, networks, and snapshots. There is no shadow database to fall out of sync.
-- **One small SQLite file** at `${STORAGE_ROOT}/virtpilot.db` for state libvirt doesn't track itself - currently per-VM metrics history. See [DATABASE.md](DATABASE.md) for the schema and migration pattern.
+- **One small SQLite file** at `${STORAGE_ROOT}/virtpilot.db` for state libvirt doesn't track itself: metrics history, storage directories and which disk is on which, and sessions signed out early. See [DATABASE.md](DATABASE.md) for the schema and migration pattern. Networks, port forwards, schedules and settings are JSON files beside it.
 - **Console** - `/ws/console?vm=<uuid>` over WebSocket → one shared `virsh console` per VM through `node-pty` (a VM's serial port takes one reader, so every viewer shares it); `/ws/ssh` → `ssh2` into the guest; `/ws/vnc` → QEMU's VNC socket for noVNC.
 - **Cloud-init** - `meta-data` and `user-data` written under `cloud-init/<vm>/`, packed into `seed.iso` with `genisoimage`, attached as a virtual CD on first boot.
 
@@ -298,7 +393,7 @@ cd packages/frontend
 npx vite
 ```
 
-Node.js 20 is required.
+Node.js 20 or newer is required. Production runs on 24.
 
 See [CLAUDE.md](CLAUDE.md) for project conventions, the version-bump checklist, and notes on adding new features.
 

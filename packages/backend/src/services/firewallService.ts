@@ -13,6 +13,8 @@ import {
   validateIcmpType,
   ValidationError,
 } from '../lib/validate.js';
+import { badRequest, failureOf, HttpError } from '../lib/httpError.js';
+import { replaceFile } from '../lib/jsonFile.js';
 
 export interface FirewallRule {
   id: string;
@@ -65,19 +67,21 @@ function outChain(vmUuid: string): string {
 }
 
 export async function getFirewallConfig(vmUuid: string): Promise<FirewallConfig> {
-  try {
-    const raw = await fs.readFile(firewallPath(vmUuid), 'utf8');
-    const cfg = JSON.parse(raw) as Partial<FirewallConfig>;
-    return {
-      rules: (cfg.rules ?? []).map((r) => ({ ...r, id: r.id || randomUUID() })),
-      defaultInbound: cfg.defaultInbound ?? 'allow',
-      defaultOutbound: cfg.defaultOutbound ?? 'allow',
-      allowEstablishedInbound: cfg.allowEstablishedInbound ?? false,
-      allowEstablishedOutbound: cfg.allowEstablishedOutbound ?? false,
-    };
-  } catch {
-    return { rules: [], defaultInbound: 'allow', defaultOutbound: 'allow', allowEstablishedInbound: false, allowEstablishedOutbound: false };
-  }
+  const cfg = asConfig(await readFirewallFile(vmUuid) ?? {});
+  return { ...cfg, rules: cfg.rules.map((r) => ({ ...r, id: r.id || randomUUID() })) };
+}
+
+/** What a rule can say. */
+const RULE_FIELDS: readonly string[] = ['id', 'direction', 'protocol', 'portRange', 'source', 'destination', 'icmpType', 'action', 'description'] satisfies Array<keyof FirewallRule>;
+
+/** Why something a rule says would have no effect, null if it has one or says nothing. */
+function noEffect(rule: FirewallRule, field: string, value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (!RULE_FIELDS.includes(field)) return `a rule has no such field. It has ${RULE_FIELDS.slice(1).join(', ')}`;
+  if (field === 'source' && rule.direction === 'outbound') return 'an outbound rule goes by its destination, not by a source';
+  if (field === 'destination' && rule.direction === 'inbound') return 'an inbound rule goes by its source, not by a destination';
+  if (field === 'icmpType' && rule.protocol !== 'icmp') return 'an ICMP type only applies to icmp';
+  return null;
 }
 
 /**
@@ -107,12 +111,19 @@ export function validateFirewallConfig(cfg: FirewallConfig): void {
       }
     };
 
+    // Left out without a word, it would make the rule let through more than whoever wrote it meant:
+    // {"port": "22"} opened every TCP port (before 2.18.0).
+    for (const [field, value] of Object.entries(rule)) {
+      const why = noEffect(rule, field, value);
+      if (why) throw new ValidationError(field, value, `${where}: ${why}`);
+    }
+
     const protocol = inRule('protocol', rule.protocol, () => validateProtocol(rule.protocol));
     if (rule.portRange !== undefined && rule.portRange !== '') {
       if (protocol !== 'tcp' && protocol !== 'udp') {
         throw new ValidationError('portRange', rule.portRange, `${where}: ports only apply to tcp or udp`);
       }
-      inRule('portRange', rule.portRange, () => validatePortRange(rule.portRange!));
+      inRule('portRange', rule.portRange, () => portArgs(validatePortRange(rule.portRange!)));
     }
     if (rule.icmpType !== undefined && rule.icmpType !== '') {
       inRule('icmpType', rule.icmpType, () => validateIcmpType(rule.icmpType!));
@@ -174,22 +185,30 @@ function firewallHash(cfg: FirewallConfig): string {
     .digest('hex');
 }
 
+/** Null if the VM has none. One that is there and can't be read is an error, never "no rules". */
 async function readFirewallFile(vmUuid: string): Promise<FirewallFile | null> {
+  const file = firewallPath(vmUuid);
+  let raw: string;
   try {
-    return JSON.parse(await fs.readFile(firewallPath(vmUuid), 'utf8')) as FirewallFile;
-  } catch {
-    return null;
+    raw = await fs.readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
   }
+  let read: FirewallFile;
+  try {
+    read = JSON.parse(raw) as FirewallFile;
+  } catch (err) {
+    throw new HttpError(500, `The firewall rules of this VM can't be read, as ${file} is damaged. Put it back from a backup, or delete it and set the rules again.`, err);
+  }
+  // Without what never had an effect: the page sends the whole set back with every change, and
+  // would be refused over a rule saved before that was checked.
+  const effective = (rule: FirewallRule) => Object.fromEntries(Object.entries(rule).filter(([field, value]) => !noEffect(rule, field, value))) as unknown as FirewallRule;
+  return { ...read, rules: (read.rules ?? []).map(effective) };
 }
 
-// Whole or not at all: this file is now what a restarted host gets its firewall back from.
 async function writeFirewallFile(vmUuid: string, file: FirewallFile): Promise<void> {
-  const tmp = `${firewallPath(vmUuid)}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf8');
-  await fs.rename(tmp, firewallPath(vmUuid)).catch(async (err) => {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  });
+  await replaceFile(firewallPath(vmUuid), JSON.stringify(file, null, 2));
 }
 
 async function updateFirewallFile(vmUuid: string, change: Partial<FirewallFile>): Promise<void> {
@@ -197,17 +216,29 @@ async function updateFirewallFile(vmUuid: string, change: Partial<FirewallFile>)
   if (file) await writeFirewallFile(vmUuid, { ...file, ...change });
 }
 
-/** Every VM with a firewall file, for the passes that look after them. */
-export async function listFirewallFiles(): Promise<Array<{ vmUuid: string; file: FirewallFile }>> {
-  const names = await fs.readdir(config.cloudInitDir).catch(() => [] as string[]);
+/**
+ * Every VM with a firewall file, for the passes that look after them. Nobody can say what the ones
+ * in `unread` should have in force, so nothing of theirs may be taken away. That goes for all of
+ * them if the files can't be listed, so then it throws.
+ */
+export async function listFirewallFiles(): Promise<{ files: Array<{ vmUuid: string; file: FirewallFile }>; unread: Array<{ vmUuid: string; why: string }> }> {
+  const names = await fs.readdir(config.cloudInitDir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return [] as string[];
+    throw err;
+  });
+  const unread: Array<{ vmUuid: string; why: string }> = [];
   const found = await Promise.all(names.flatMap((name) => {
     const vmUuid = name.match(/^([0-9a-f-]{36})-firewall\.json$/)?.[1];
-    return vmUuid ? [readFirewallFile(vmUuid).then((file) => (file ? { vmUuid, file } : null))] : [];
+    if (!vmUuid) return [];
+    return [readFirewallFile(vmUuid).then((file) => (file ? [{ vmUuid, file }] : []), (err: unknown) => {
+      unread.push({ vmUuid, why: failureOf(err).error });
+      return [];
+    })];
   }));
-  return found.flatMap((f) => (f ? [f] : []));
+  return { files: found.flat(), unread };
 }
 
-function asConfig(file: FirewallFile): FirewallConfig {
+function asConfig(file: Partial<FirewallFile>): FirewallConfig {
   return {
     rules: file.rules ?? [],
     defaultInbound: file.defaultInbound ?? 'allow',
@@ -425,9 +456,7 @@ async function writeBootFiles(vmUuid: string): Promise<void> {
       await fs.unlink(bootPath(vmUuid, kind)).catch(() => {});
       return;
     }
-    const tmp = `${bootPath(vmUuid, kind)}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, `${lines.join('\n')}\n`, 'utf8');
-    await fs.rename(tmp, bootPath(vmUuid, kind));
+    await replaceFile(bootPath(vmUuid, kind), `${lines.join('\n')}\n`);
   };
   if (!inForce) {
     await put('ipt', null);
@@ -526,7 +555,7 @@ function portArgs(portRange: string): string[] {
     const parts = portRange.split(',');
     const slots = parts.reduce((n, p) => n + (p.includes('-') || p.includes(':') ? 2 : 1), 0);
     if (slots > MULTIPORT_MAX_ENTRIES) {
-      throw new Error(
+      throw badRequest(
         `Port list "${portRange}" needs ${slots} multiport slots but the kernel allows at most ${MULTIPORT_MAX_ENTRIES} (a range counts as two). Split it across several rules.`
       );
     }
@@ -565,8 +594,10 @@ function nftError(err: { stderr?: unknown; message?: string }): string {
 
 // The lowest number no other VM's file has. Inside the queue, so two Applies can't take one.
 async function freeBridgeMark(): Promise<number> {
-  const taken = new Set((await listFirewallFiles()).map(({ file }) => file.bridgeMark));
-  for (let n = 1; n <= 0xffff; n++) if (!taken.has(n)) return n;
+  const { files, unread } = await listFirewallFiles();
+  const taken = new Set(files.map(({ file }) => file.bridgeMark));
+  // One that can't be read has a number too, and most likely a low one.
+  for (let n = unread.length > 0 ? 0x8000 : 1; n <= 0xffff; n++) if (!taken.has(n)) return n;
   throw new Error('No firewall mark left on this host');
 }
 
@@ -663,7 +694,8 @@ export function sweepBridgeFilter(): Promise<void> {
   return oneAtATime(async () => {
     const state = await readFilterState();
     if (state.chains.size === 0) return;
-    const wanted = new Set((await listFirewallFiles()).filter(({ file }) => file.bridgeLayer && firewallInForce(file)?.cfg).map(({ vmUuid }) => uuidShort(vmUuid)));
+    const { files, unread } = await listFirewallFiles();
+    const wanted = new Set([...files.filter(({ file }) => file.bridgeLayer && firewallInForce(file)?.cfg), ...unread].map(({ vmUuid }) => uuidShort(vmUuid)));
     const shorts = [...state.chains].flatMap((name) => name.match(/^vp-in-([0-9a-f]{8})$/)?.[1] ?? []);
     for (const short of shorts.filter((s) => !wanted.has(s))) await dropFromBridgeFilter(short, state).catch(() => {});
   });
@@ -678,6 +710,21 @@ export async function firewallChainsExist(vmUuid: string): Promise<boolean> {
 async function chainsFingerprint(vmUuid: string): Promise<string | undefined> {
   const [inList, outList] = await Promise.all([iptablesSafe(['-S', inChain(vmUuid)]), iptablesSafe(['-S', outChain(vmUuid)])]);
   return inList === null || outList === null ? undefined : createHash('sha256').update(`${inList}\n${outList}`).digest('hex');
+}
+
+/**
+ * For a VM whose file can't be read, after a restart of the host: puts back what libvirt's hook would
+ * load as the VM starts, a copy of what was in force. True if there was one and it was needed.
+ */
+export function restoreFromBootFiles(vmUuid: string): Promise<boolean> {
+  return oneAtATime(async () => {
+    if (await firewallChainsExist(vmUuid)) return false;
+    const there = (file: string) => fs.access(file).then(() => true, () => false);
+    if (!(await there(bootPath(vmUuid, 'ipt')))) return false;
+    await run('iptables-restore', [...WAIT, '--noflush', bootPath(vmUuid, 'ipt')]);
+    if (await there(bootPath(vmUuid, 'nft'))) await run('nft', ['-f', bootPath(vmUuid, 'nft')]);
+    return true;
+  });
 }
 
 async function rebuildInForce(vmUuid: string, ips: readonly string[], inForce: InForce): Promise<void> {

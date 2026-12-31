@@ -37,6 +37,10 @@ Each section ends with a "Cleanup" so the next section starts from a known state
 18. [Device passthrough](#18-device-passthrough) — host checks, what is offered, groups, GPU end to end, SR-IOV, keep for VMs
 19. [VXLAN networks](#19-vxlan-networks) — IDs, addressing, isolation, MTU, VLANs in the guest, remote hosts, firewall, reboot
 20. [Managed bridges](#20-managed-bridges) — back after a reboot, the NIC and when it is refused, upgrade from a plain bridge, repair, delete
+21. [SAN and NAS storage](#21-san-and-nas-storage) — iSCSI with multipath, NFS, SMB: in use, gone, back, full, at boot
+22. [Host packages](#22-host-packages) — "Upgrade all", and that the host still boots afterwards
+23. [Firewall rules](#23-firewall-rules) — every field and default, with real traffic from outside
+24. [Uninstall and reinstall](#24-uninstall-and-reinstall) — what goes, what stays, backups used again, a lost password
 
 ---
 
@@ -92,6 +96,8 @@ Try each of these; backend should reject with a 400:
 | `/usr/local/virtpilot` | install dir |
 | `/nonexistent/path` | does not exist |
 | `/etc/passwd` | is a file, not a dir |
+| a symbolic link to `Test`'s folder, or a folder inside it | it is in use already, under whatever name |
+| a folder under one that qemu's user can't pass through (`chmod 700`) | registered, with a warning that names the folder |
 
 Operator-supplied paths with `$` (e.g. `/opt/foo$bar`) should work — validation accepts them. We test the `$`-in-path bug specifically in [Section 7](#7-move-flows).
 
@@ -101,7 +107,7 @@ Edit `Test` → tick "Use as default for templates". Expect `Local`'s templates-
 
 ### 2.5 Delete
 
-Delete `Test` while empty: succeeds. Re-add it. Upload a template into it (see Section 3). Try to delete: refused with "still holds N template(s)". Cleanup that template, then delete. Succeeds.
+Delete `Test` while empty: succeeds. Re-add it. Upload a template into it (see Section 3). `DELETE /api/storage/dirs/:id`: 409, "still holds 1 template". The page's dialog says that 1 template is left there, and takes the directory off the list (`?keepFiles=true`): the file is still in the folder, and listed again once that is added again. With a VM's disk in it, it is refused either way.
 
 ---
 
@@ -252,20 +258,17 @@ Stop a VM. As root, manually `mv` its disk file out of the storage dir:
 ssh root@$HOST "mv /opt/virtpilot-test/vms/<uuid>/disk.qcow2 /tmp/"
 ```
 
-Refresh the VM detail page. Expect:
-- Amber "missing" badge next to the disk's `vda` target
-- Source path text turns amber
-- Tooltip explains the VM will fail to start
+Refresh the VM detail page. Under the disk's row: "The file … is missing. The VM can't start until it is back."
 
-Try to start the VM. Should fail with a libvirt error about missing disk file.
+Try to start the VM. Refused with the same words, before libvirt is asked. The same with the disk there and its template gone.
 
 ### 8.2 Restore the file
 
-`mv` it back. Refresh: badge clears.
+`mv` it back. Refresh: the row's problem goes, and the VM starts.
 
 ### 8.3 ISO vanishes
 
-VM with ISO attached → manually delete the ISO file. Attempting to start the VM produces a libvirt error. (We don't currently surface this on the Storage page — this is documented as out-of-scope; ISO listings just stop showing the file.)
+VM with ISO attached → manually delete the ISO file. The drive's row says so, "or ejected" included, and a start is refused. Eject it: the VM starts.
 
 ---
 
@@ -298,7 +301,17 @@ Restore a VM whose disks live on `Test`. Files must land at `/opt/virtpilot-test
 
 ## 10. Snapshots
 
-Create snapshot, take notes inside the VM, revert, verify VM is back to the snapshot state. Delete the snapshot. Snapshot-to-template (writes a new template into the chosen storage dir).
+With a UEFI VM (a layer on every disk per snapshot) and a BIOS VM (inside the image, with the guest's memory), running and off:
+
+1. Write a note in the guest, take a snapshot, change the note, revert: it is as it was. The BIOS VM taken while it ran goes on without booting.
+2. Two or three snapshots, back to the first, then delete them in any order: nothing lost, and at the end one file a disk (`virsh domblklist`), with no `-<target>-` file left in the VM's folder.
+3. Delete one and use its name again. Before 2.18.0 that destroyed the disk.
+4. Add a disk after a snapshot, write to it, take another snapshot, write again, and go back to the first: it says that the disk is not attached any more and which file it is in, and attached again it holds what was written last.
+5. BIOS, running: put a disc in, take it out, or detach a disk, and then delete a snapshot from before that. libvirt 10.0 refuses the first two and crashes on the last, so QEMU is asked instead: `systemctl show libvirtd -p NRestarts` stays as it was.
+6. A merge that fails (`chattr +i` on the lower file): the snapshot is deleted, the answer says that its space isn't free yet, and the next snapshot or backup makes up for it.
+7. Snapshot-to-template (writes a new template into the chosen storage dir), running and off. A VM made from it boots and holds what the snapshot did.
+8. `virsh managedsave` the VM, the UEFI one with a snapshot taken while it ran. Its page says so. Start goes on from there (same `/proc/sys/kernel/random/boot_id`) and leaves nothing in `/var/lib/libvirt/qemu/save`. Save it again: a snapshot, a move, growing a disk and a new name are refused in words, and going back to a snapshot or restoring a backup drops the memory.
+9. Detach a disk and give its file to another VM with `virsh attach-disk`: attaching, moving, downloading and deleting it are refused naming that VM, and so is deleting the first VM with its disks.
 
 ---
 
@@ -333,7 +346,11 @@ The NAT and bridge table fits at 1024 px with the sidebar open (`scrollWidth` of
 | Move template to a dir not flagged for templates | 400 |
 | Path containing `..` in storage dir registration | 400 |
 | Upload template with `../../etc/cron.d/x` filename | rejected by FILENAME_RE |
-| Stop the libvirt service then refresh VM list | UI degrades gracefully (empty list, no crash) |
+| Stop the libvirt service (and its sockets) then refresh VM list | "The virtual machines can't be shown right now", why, and Try again. Never an empty list |
+| Make `networks.json` unreadable (`echo x >`), open Networks, then create a network | The page says it can't be read; the create is refused, and the file is as it was |
+| Stop VirtPilot, write garbage over `virtpilot.db`, start it | VMs, networks, logs and firewalls work. Storage, Templates and Backups name the file and say what to do. With it moved away and another start they work again, with `Local` alone and every disk on it listed, and those on another directory once it has been added again. A folder there of a VM this host doesn't know isn't listed |
+| A port forward for a host port the host listens on, 22 and 3001 included | 409 naming the service. **Try it with a listener on 5998, never on 22**: before 2.18.0 it was accepted and SSH was gone |
+| `{"port": "22"}` instead of `portRange` in a firewall rule | 400 naming the field |
 
 ---
 
@@ -341,11 +358,24 @@ The NAT and bridge table fits at 1024 px with the sidebar open (`scrollWidth` of
 
 Optional — only run when there's a newer release tag.
 
-Settings → System → Check for updates. Initiate. Watch the SSE stream. Verify:
-- `update.sh` runs
-- Service restarts
+Dashboard → Updates → VirtPilot's row. Initiate. Verify:
+- **In a real browser.** curl isn't sent compressed answers unless asked (`--compressed`), and it was in those that nothing arrived before the end
+- `update.sh` runs, in `virtpilot-update.service` (`systemctl status`), not under `virtpilot.service`
+- The first line of output is there within seconds
+- The window says "Waiting for the server…" over the restart and then goes on from where it was, first line included
+- Reload the page in the middle, or stop the backend: the upgrade goes on, and Logs says how it ended
 - New version shows in the sidebar footer
-- VMs are unaffected
+- VMs are unaffected (`ps -o lstart` of a QEMU is what it was)
+- With two-factor on, it asks for a code first
+- A host with Node.js 20 is on 24 afterwards, with one restart of the service, at the end. With `deb.nodesource.com` out of reach (`/etc/hosts`) it stays on 20, says so, and the upgrade completes
+
+Then upgrades that fail, each on a host with VMs: `registry.npmjs.org` out of reach; `systemctl kill virtpilot-update` while it builds, and again once it has built; the host restarted in the middle.
+- The window and Logs say that it failed, and the version before it runs on, **also after `systemctl restart virtpilot`**
+- Where the new version is in place, the dashboard says that its upgrade isn't finished, and **Finish upgrade** finishes it
+- `update.sh` again does all of it, and once more says "Already up to date"
+- `update.sh` twice at once: the second is refused
+
+From 2.7.1 or older, with `/boot/initrd.img-*` without drivers: a minute after the new version runs, the image has them again, and the card offers **Finish upgrade**.
 
 ---
 
@@ -416,9 +446,9 @@ The expired full must **survive**, because the incremental still needs it.
 ### 14.8 Chain-broken detection
 
 Manually `rm -rf` a full backup's directory, then list backups. Its incrementals
-must come back with `chainBroken: true`, the UI must show a "Chain broken" badge,
-and Restore must be disabled. Attempting a restore via the API must 500 with a
-message about a missing ancestor, **not** produce a corrupt disk.
+must come back with `chainBroken: true`, the UI must say "Chain broken",
+and Restore must be disabled. Attempting a restore via the API must be refused
+with 409 and a message about the missing backup, **not** produce a corrupt disk.
 
 ### 14.9 Stale checkpoint sweep
 
@@ -463,6 +493,16 @@ Enable compression in Settings, take a full backup of a running VM. The image
 must be measurably smaller than uncompressed, and `qemu-img info` should not
 error. Incrementals are never compressed by design — confirm an incremental
 taken with compression on still restores.
+
+---
+
+### 15.5 The other tiers
+
+`libvirt-backup` works on every Ubuntu 24.04 host, so the two below it only run if it is made to fail: put a
+`virsh` in front of the real one that fails `backup-begin`, and then `snapshot-create-as` too. Expect
+`snapshot-convert` with the VM's layer merged back afterwards (`virsh domblklist` shows `disk.qcow2` again, no
+`-vpbk-` file left), then `direct-convert` with a note. Restart the backend in the middle of the second tier: the
+next copy, snapshot or start merges what it left.
 
 ---
 
@@ -548,6 +588,14 @@ ISO and gets its **own** seed (or an ejected `sda` if the source had no cloud-in
 
 ---
 
+### 17.7 A clone gets an address of its own
+
+Clone a VM that uses systemd-networkd (Ubuntu's cloud images) on a NAT network, and run both: two leases, two
+addresses. Before 2.18.0 dnsmasq knew them by the machine-id both disks hold and gave them the same one. A network
+made before does it from the next time it starts.
+
+---
+
 ## 18. Device passthrough
 
 Needs bare metal (or a VM with an emulated IOMMU) with VT-x/AMD-V and VT-d/AMD-Vi on. The 2026-10-21 run used an
@@ -586,6 +634,9 @@ detaches at the next start/stop, with Undo for a pending detach; a chipset-integ
 slots" live) joins at the next start. USB attaches and detaches live, and shows as one row (libvirt adds the bus and
 device number to the running copy).
 
+A guest that ignores the unplug (no `acpiphp`, or still in its firmware) keeps the device: the answer says it leaves
+when the guest does, or when the VM next stops, and the row stays until then.
+
 ### 18.6 Before a start
 
 Each refuses with words: a hostdev for an address that doesn't exist (`virsh attach-device --config` accepts one), a
@@ -604,6 +655,9 @@ Keep a device: `driver_override` is `vfio-pci`, `/etc/virtpilot/passthrough.conf
 using it stops it stays on vfio-pci. Set virtual functions on an SR-IOV NIC: they appear as offered network cards in
 their own groups, and one passes through (the guest's mlx5_core binds it). Reboot: `virtpilot-passthrough.service`
 runs before libvirtd and both settings are back.
+
+On a host reached only over SSH, know the uplink and the root disk's controller first and never touch either, and
+arm the BMC's watchdog (`ipmitool mc watchdog`) before a driver change, so that a hang resets the host by itself.
 
 ### Cleanup
 
@@ -763,9 +817,117 @@ A reboot is the only test of the boot path: libvirt autostarts networks once per
 
 ---
 
+## 21. SAN and NAS storage
+
+One host is enough: an LVM volume exported over loopback behaves as a remote one does, and can be cut at will.
+
+```bash
+# iSCSI with two paths (targetcli), on 127.0.0.1 and 127.0.0.2, multipath in front, ext4 on /dev/mapper/mpatha
+# NFS: /etc/exports.d/qa.exports with root_squash; no_root_squash and all_squash as further runs; v3 and v4.2
+# SMB: smbd on loopback, mounted with uid=virtpilot,gid=virtpilot,file_mode=0664,dir_mode=0775
+# Cutting one off, with a timed undo:
+iptables -I INPUT -i lo -p tcp --dport 3260 -j DROP; (sleep 120; iptables -D INPUT -i lo -p tcp --dport 3260 -j DROP) &
+```
+
+1. **In use.** Sections 3 to 10, 14, 16 and 17 with the volume as the storage directory. On NFS no file may end up `root:root` (`no_root_squash` is the export where libvirt can do that), and VMs start under AppArmor.
+2. **One path of two gone.** Guests and pages don't notice.
+3. **The server silent** (dropped, not refused). Every page answers within its 10 seconds, those that need nothing from it at their usual speed, however long it lasts: the Storage page says "Not answering", the VMs on it can't be started and say why, everything else works. A guest's writes stop and go on when it is back, with nothing lost.
+4. **The volume not mounted** (`umount`). "Not mounted". Uploads, new VMs, moves and backups to it are refused, and the empty folder underneath is still empty. A VM with its disk there isn't "missing" its disk. Mount it: all is back without a restart.
+5. **Shut down after errors** (iSCSI, both paths gone past multipath's patience): "Disk error", and mounted again it works.
+6. **Read-only, and full.** Copies that don't fit are refused before they start, and the volume isn't filled. A guest that fills it is paused, its page says why, and Resume goes on once there is room.
+7. **At boot, with the server off.** The dashboard answers within seconds and says what is missing. Turn it on minutes later: the VMs set to start with the host start by themselves, once, and one that was shut down by hand meanwhile stays off.
+8. **`BACKUP_ROOT` on the share.** Full, incremental, verify, restore, restore as new and retention. Unmounted, a scheduled backup fails in words and nothing lands underneath; retention deletes nothing.
+9. **A disk moved** between local, iSCSI and NFS, and each way back, with snapshots on it.
+10. **Delete with it away.** Refused, then "Delete anyway" forgets the files; they aren't listed when it is back.
+11. **Two hosts, one NFS folder.** Restart one's VirtPilot while the other is downloading an ISO into it: the download gets done. Kill the service in the middle of one: only its own host sweeps the half file, at its next start. A template that a VM of the other host is built on can't be deleted, and "not a VM of this host" says why. With one `BACKUP_ROOT` between them and the other's backup two months old (`createdAt` in its `manifest.json`), a restart of either leaves it there, and the Backups page says which host it is from.
+
+SMB: kernel 6.8's client can hang for good when the server goes in the middle of a write, with QEMU in state D and a reboot as the only way out. Do that one last.
+
+---
+
+## 22. Host packages
+
+A disposable host or VM whose root disk needs a driver to boot (SATA or NVMe, not virtio), with updates pending.
+
+1. Dashboard → Updates → Host packages: the count is what `apt-get -s upgrade --with-new-pkgs` says. Held, kept-back and phased ones are counted apart.
+2. **Upgrade all.** It runs in `virtpilot-apt.service`. The window follows it through the restart of nginx and of VirtPilot itself.
+3. **`lsinitramfs /boot/initrd.img-<newest> | grep -c '\.ko'` is in the hundreds.** Before 2.18.0 it was 0.
+4. Reboot. It comes back, on the new kernel if there was one, and the "needs a restart" line is gone.
+5. A host broken by an older version: `update.sh` says that the image "holds no drivers" and rebuilds it, and 3 holds afterwards.
+6. While Ubuntu's own `unattended-upgrades` runs: it waits for apt's lock and doesn't fail.
+7. Restart the host while it runs: Logs, and a page that was left open, say that it was cut short, not that it worked.
+8. **Cut its power instead** (`virsh reset` on a nested host), once early in unpacking, where `apt-get -s upgrade` itself then fails with "Unmet dependencies", and once while it is setting up. The card says how many packages are half installed, never "Up to date". Its button, "Finish upgrade" if there is nothing else to upgrade, sees to it: `apt-get check` is quiet, `dpkg -l` lists nothing but `ii`, and 3 holds. So does `update.sh`.
+9. `umount /boot/efi /boot`, then **Upgrade all** with a kernel pending: it says that it mounts them, and the new files are on the partition, not in the folder underneath.
+
+---
+
+## 23. Firewall rules
+
+From outside the host, or from another VM on the network, never from the host itself: its own packets don't pass FORWARD.
+A listener in the guest per port, and one that counts UDP.
+
+Inbound and outbound, each with a default of allow and of drop: one port, a range, a list, no port at all; TCP, UDP, ICMP
+by type; a source address, a source range, a destination; two rules of which the first wins; IPv6 across a bridge, which
+a rule without an address covers too.
+Then the same after a restart of the backend, a restart of the VM and a restart of the host. A field a rule of that kind
+can't use is refused with its name. A rules file that can't be read is an error on the tab, and what was in force stays.
+
+---
+
+## 24. Uninstall and reinstall
+
+On a disposable host with: a running VM, a stopped one, one with snapshots, one with a checkpoint, a vTPM VM, a port
+forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, **a volume mounted at
+`/var/lib/virtpilot/backups`** with backups on it, and a VM, network and iptables rule of somebody else's.
+
+1. `uninstall.sh` names both volumes before it asks, and again at the end. So it does the templates that a disk on one of them, or a disk of somebody else's VM, is built on (`qemu-img create -b`).
+2. Gone: every VirtPilot VM (`virsh list --all`), its networks and bridges, `VP-*` chains, `virtpilot-` rules in `nat` and `filter`, the nftables table, the libvirt hook, the units, the sudoers file, the user, `/var/lib/virtpilot` but for the volume.
+3. **Every file on both volumes is still there** (`find | sort` before and after), and `qemu-img convert` still reads every disk on them. Before 2.18.0 the one inside `/var/lib/virtpilot` was emptied, and the disks on the other lost their template. A volume mounted under a name with a tab or an accent stays too, in any locale.
+4. Somebody else's VM, network and rule are untouched, with `--purge-deps` too, which then leaves QEMU and libvirt.
+5. With libvirt stopped it refuses to begin. So it does, within a minute and naming the VM, while one runs on a share that gives no answer (drop TCP 2049): libvirt waits with such a VM for ever. With that VM off it goes through, and all of `templates` stays, as what the disks on the share are built on can't be told.
+6. Install again, `BACKUP_ROOT` on the volume: its backups are listed, verify, and restore as new VMs that boot.
+7. `VP_RESET_PASSWORD=1 bash install.sh`: the new password works, the old one and every session signed in with it don't, VMs run on.
+8. Once more with `/var/lib/virtpilot` a link to a folder on another disk, and a volume mounted inside that: the volume's files stay.
+
+---
+
 ## Findings log
 
 Append per-run findings here. Format: `### YYYY-MM-DD — vX.Y.Z (host)` then bullet list.
+
+### 2026-12-31 — v2.18.0 (bp7, bare metal, owner's test server)
+
+Ubuntu 24.04.4 (6.8.0-163), 2× Xeon Silver 4114, 251 GB, a BlueField-3 with its SoC management function at `3b:00.1`, reached over SSH only. v2.17.0 was installed with the one-liner and tested first, whole, and everything found on it was then run again on the fix. For storage: LVM volumes exported over loopback, iSCSI with two paths and multipath in front, NFS (v3 and v4.2, `root_squash`, `no_root_squash`, `all_squash`) and SMB 3.1.1, each cut off with a timed firewall rule. No remote array was to hand, and no GPU: section 18.4 wasn't run. Two Ubuntu 24.04 VMs on it, with nested KVM, stood in for hosts that may break.
+
+**What 2.17.0 did.** The basics held: install, lifecycle on UEFI, BIOS and Secure Boot with a vTPM, consoles 25/25, passthrough of `3b:00.1` 22/22 and hot-plug 5/5, VXLAN records 14/14, one path of two lost 6/6, a real in-app upgrade from 2.16.7 11/11. Around them, some 160 findings, those of two review passes on the fix itself included, of which the worst:
+
+- **"Upgrade all" left hosts unable to boot.** apt ran as the service's child, inside its sandbox, where `/lib/modules` is empty: 54 real updates took the initramfs from 295 modules to 0, and the host, booted from SATA, stopped at "Gave up waiting for root file system device". The same host with the image from before boots. In every version from 1.21.0; seen on 2.7.1 too.
+- **`uninstall.sh` emptied a volume mounted at `/var/lib/virtpilot/backups`**, 5 files to 0, then said it had removed the folder.
+- Data lost by ordinary clicks: a disk added after one was detached (wrote over a file in use), a snapshot's name used again, a template deleted under its VMs, a BIOS VM's disk moved from under its snapshots, "keep its disks" with snapshots.
+- A port forward for 22 or 3001 accepted: this run lost the server that way and got back in through a guest.
+- One NFS server not answering stopped the whole dashboard (1/9). A volume not mounted read as empty and healthy (13/16).
+- Deleting a BIOS VM's snapshot after one of its disks had been detached crashed libvirtd.
+- Two hosts with one backup folder: each deleted the other's backups by its own settings, the last good one of a VM too.
+
+**On the fix**, every suite in full: 68 scripts, 1,625 checks, none of them failing. Two real reboots with a device passed through and VMs on iSCSI and NFS, the second with both servers off: listening 2.2 s after its start (33 s before), and the VMs on them started by themselves minutes later, when the servers came back. The fix's own "Upgrade all" on the same kind of host: 60 packages with a new kernel, 295 modules, boots from SATA; with its power cut early and halfway, "Finish upgrade" and `update.sh` each repair it. `update.sh` finds and repairs an image broken by 2.17.0. From 2.7.1 with 2.7.1's own button: its page gives up after 90 s while SQLite is being compiled for Node.js 20, the upgrade is done after 2 min 52 s, the new version then repairs the image by itself and "Finish upgrade" does the rest. Uninstalled five times (a volume inside the data folder, that folder a link, names with a tab and accents, a share that doesn't answer) and installed again: nothing of VirtPilot's left, nothing else touched, backups on the kept volume restored to VMs that start. Node.js 20 to 24 with one restart, and staying on 20 with NodeSource out of reach. With `virtpilot.db` damaged and moved away, all six disks on two directories are found again (none of five before), and another host's VM on the same volume isn't. Two hosts with one NFS folder between them: a download survives the other's restart, each sweeps up only after itself, and neither clears out the other's backups. The production build in a browser at 390 to 1440 px: 80 pages, 240 dialog flows, 23 actions and 27 console checks with nothing to report.
+
+Measured on the way, and worth knowing:
+
+- An iSCSI volume that loses every path for longer than multipath waits (75 s with LIO's defaults) has its file system shut down, and `/proc/mounts` goes on saying `rw`. Only a file opened past the cache tells.
+- libvirt keeps a file's former owner in a `trusted.*` attribute, which NFS can't hold, so with `no_root_squash` a stopped VM's disks end up `root:root`.
+- libvirt runs `qemu-img` as root for a stopped VM's internal snapshots: on `root_squash` it says "deleted" and the snapshot stays.
+- libvirt answers nobody at boot until every autostart VM has been tried: a minute with a device passed through, two with an iSCSI server that isn't there.
+- `virsh blockcommit` and `snapshot-delete` rewrite the parents of later snapshots wrongly; the records have to be redefined.
+- libvirt 10.0, `virsh snapshot-delete` of an internal snapshot with the VM running: refuses once the disc in the CD drive is another one, crashes libvirtd (SIGSEGV) once a disk has been detached, and says "deleted" with a raw disk on the VM although QEMU refused.
+- The definition kept with saved memory has a cached backing chain one level deep, so after a snapshot of a running VM a plain `virsh start` fails on the template. `virsh managedsave-define` is broken on 10.0 ("Bad file descriptor"); `virsh restore <the save file> --xml` works.
+- `virsh destroy` of a VM whose disk is on NFS without an answer waits for ever, and `virsh list` with it.
+- After a power cut in the middle of apt, `apt-get -s upgrade` says "0 upgraded ... 55 not fully installed or removed" and exits 0, while apt itself refuses to do anything. The fsck at the next boot can cost `/boot` its mount.
+- The SMB client of 6.8.0-163 never finishes a writeback that a 21 s outage interrupted. QEMU stays in state D until the host restarts.
+- `systemctl is-active` says "activating" (exit 3) for a oneshot unit for as long as it runs, and `--collect` forgets a failed one at once.
+
+Test traps: never test a forward on 22 or 3001. A guest stopped seconds after its first boot loses its SSH host keys: `cloud-init status --wait; sync` first. `GET /api/system/upgrade` starts an upgrade, so a page crawler must refuse it. The field in a firewall rule is `portRange`: a suite that says `port` tests nothing. After a reboot, wait for a new `boot_id`. A process left in the background holds the pipe it was started with: a script that hangs only when piped has one.
+
+Not covered: a GPU, a remote array, Fibre Channel, `arping` on a LAN with a real router (it would have meant putting the only uplink on a bridge).
 
 ### 2026-11-02 — v2.17.0 (the local rig, a disposable QA host, then callisto3-test1)
 

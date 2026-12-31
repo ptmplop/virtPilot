@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { config } from '../config.js';
+import { replaceFile } from '../lib/jsonFile.js';
 import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
 
 export interface BackupSettings {
@@ -24,6 +25,10 @@ export interface UserSettings {
    */
   totpSecretUnreadable?: boolean;
 }
+
+export const MIN_LOGS = 10;
+export const MAX_LOGS = 10_000;
+export const MAX_RETENTION_DAYS = 3650;
 
 const DEFAULT: UserSettings = {
   maxLogs: 500,
@@ -51,8 +56,34 @@ async function readStored(): Promise<Partial<UserSettings> | null> {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
     throw err;
   }
-  // A parse failure is a genuine corruption — propagate it for the same reason.
-  return JSON.parse(raw) as Partial<UserSettings>;
+  // A parse failure is a genuine corruption — propagate it for the same reason. So is a list that
+  // isn't one: read as empty it would let everybody in.
+  const stored = JSON.parse(raw) as Partial<UserSettings> | null;
+  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) throw new Error('user-settings.json does not hold settings');
+  const { ipWhitelist } = stored;
+  if (ipWhitelist !== undefined && !(Array.isArray(ipWhitelist) && ipWhitelist.every((entry) => typeof entry === 'string'))) {
+    throw new Error('ipWhitelist in user-settings.json is not a list of addresses');
+  }
+  return stored;
+}
+
+/**
+ * Only what VirtPilot knows, and with sense in it: until 2.18.0 anything sent was written down. The
+ * allowlist stays as it is, whatever is on it: an entry that matches nobody lets nobody in, and a
+ * list emptied of its bad ones lets in everybody.
+ */
+function sensible(stored: Partial<UserSettings>): UserSettings {
+  const whole = (v: unknown, low: number, high: number, otherwise: number): number => (Number.isInteger(v) ? Math.min(Math.max(v as number, low), high) : otherwise);
+  const backup = (stored.backup ?? {}) as Partial<BackupSettings>;
+  return {
+    maxLogs: whole(stored.maxLogs, MIN_LOGS, MAX_LOGS, DEFAULT.maxLogs),
+    ipWhitelist: stored.ipWhitelist ?? [],
+    totpEnabled: Boolean(stored.totpEnabled),
+    ...(stored.totpSecret ? { totpSecret: stored.totpSecret } : {}),
+    ...(stored.totpPendingSecret ? { totpPendingSecret: stored.totpPendingSecret } : {}),
+    backup: { retentionDays: whole(backup.retentionDays, 0, MAX_RETENTION_DAYS, DEFAULT.backup.retentionDays), compression: Boolean(backup.compression) },
+    templateSetDismissed: Boolean(stored.templateSetDismissed),
+  };
 }
 
 // getUserSettings runs on every authenticated request; log an undecryptable
@@ -72,8 +103,7 @@ function warnUnreadableSecret(field: string, err: unknown): void {
 export async function getUserSettings(): Promise<UserSettings> {
   const stored = await readStored();
   if (!stored) return { ...DEFAULT };
-  const parsed: Partial<UserSettings> = { ...stored };
-  delete parsed.totpSecretUnreadable; // derived here, never trusted from disk
+  const parsed = sensible(stored);
   // Decrypt at-rest secrets transparently. Legacy plaintext values pass
   // through unchanged so existing installs keep working. Each secret is
   // caught on its own: an unreadable secret is dropped (so nothing downstream
@@ -100,28 +130,25 @@ export async function getUserSettings(): Promise<UserSettings> {
       delete parsed.totpPendingSecret;
     }
   }
-  return { ...DEFAULT, ...parsed };
+  return parsed;
 }
 
-export async function saveUserSettings(updates: Partial<UserSettings>): Promise<UserSettings> {
+// Read, changed and written back one at a time, or of two changes at once the first is lost.
+let saving: Promise<unknown> = Promise.resolve();
+
+/** Of the backup settings, only those that change. */
+export type SettingsUpdate = Omit<Partial<UserSettings>, 'backup'> & { backup?: Partial<BackupSettings> };
+
+export function saveUserSettings(updates: SettingsUpdate): Promise<UserSettings> {
+  const run = saving.then(() => save(updates));
+  saving = run.catch(() => {});
+  return run;
+}
+
+async function save(updates: SettingsUpdate): Promise<UserSettings> {
   const stored = await readStored();
   const current = await getUserSettings();
-  const merged = { ...current };
-  if (updates.maxLogs !== undefined) merged.maxLogs = updates.maxLogs;
-  if (updates.ipWhitelist !== undefined) merged.ipWhitelist = updates.ipWhitelist;
-  if (updates.totpEnabled !== undefined) merged.totpEnabled = updates.totpEnabled;
-  if ('totpSecret' in updates) merged.totpSecret = updates.totpSecret;
-  if ('totpPendingSecret' in updates) merged.totpPendingSecret = updates.totpPendingSecret;
-  if (updates.backup !== undefined) {
-    merged.backup = { ...merged.backup, ...updates.backup };
-    if (typeof merged.backup.retentionDays !== 'number' || merged.backup.retentionDays < 0) merged.backup.retentionDays = 0;
-    merged.backup.compression = Boolean(merged.backup.compression);
-  }
-  if (updates.templateSetDismissed !== undefined) merged.templateSetDismissed = Boolean(updates.templateSetDismissed);
-  if (typeof merged.maxLogs !== 'number' || merged.maxLogs < 10) merged.maxLogs = 10;
-  if (merged.maxLogs > 10_000) merged.maxLogs = 10_000;
-  if (!Array.isArray(merged.ipWhitelist)) merged.ipWhitelist = [];
-  merged.ipWhitelist = merged.ipWhitelist.map(s => s.trim()).filter(isValidIpEntry);
+  const merged = sensible({ ...current, ...updates, backup: { ...current.backup, ...updates.backup } });
 
   // Encrypt secrets *just before* writing — keep `merged` in plaintext for
   // the return value so the caller's view is unchanged.
@@ -134,69 +161,8 @@ export async function saveUserSettings(updates: Partial<UserSettings>): Promise<
   // the dropped plaintext (undefined) would erase it, leaving totpEnabled:true
   // with no secret — a permanent lockout. Only an explicit update replaces it.
   if (current.totpSecretUnreadable && !('totpSecret' in updates)) onDisk.totpSecret = stored?.totpSecret;
-  delete onDisk.totpSecretUnreadable;
 
-  // Write-then-rename: a plain writeFile truncates first, so a crash or a full
-  // disk mid-write leaves a half-written user-settings.json that no longer
-  // parses — taking 2FA and the IP allowlist down with it. rename() is atomic
-  // within the same directory, so readers see either the old or the new file.
-  const target = settingsFile();
-  const tmp = `${target}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(onDisk, null, 2), { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmp, target);
+  // Never in place: a half-written one no longer parses, which takes 2FA and the IP allowlist with it.
+  await replaceFile(settingsFile(), JSON.stringify(onDisk, null, 2), 0o600);
   return merged;
-}
-
-function isValidOctets(ip: string): boolean {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return false;
-  for (const p of parts) {
-    if (!/^\d{1,3}$/.test(p)) return false;
-    const n = Number(p);
-    if (n < 0 || n > 255) return false;
-  }
-  return true;
-}
-
-function isValidIpv6(entry: string): boolean {
-  // RFC 4291 — covers full, compressed (::), and IPv4-mapped (::ffff:1.2.3.4) forms.
-  if (!/^[0-9a-fA-F:.]+(?:\/\d{1,3})?$/.test(entry)) return false;
-  const [addr, prefix] = entry.split('/');
-  if (prefix !== undefined) {
-    const n = Number(prefix);
-    if (!Number.isInteger(n) || n < 0 || n > 128) return false;
-  }
-  // Reject more than one "::" (compression marker).
-  const compressedCount = (addr.match(/::/g) ?? []).length;
-  if (compressedCount > 1) return false;
-  // Split on "::" so each side is a list of hex groups (or empty).
-  const halves = addr.split('::');
-  const groups = halves.flatMap(h => (h === '' ? [] : h.split(':')));
-  if (groups.length === 0) return false;
-  for (const g of groups) {
-    // Allow embedded IPv4 in the last group (e.g. ::ffff:1.2.3.4).
-    if (g.includes('.')) {
-      if (!isValidOctets(g)) return false;
-      continue;
-    }
-    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false;
-  }
-  // Without compression, the address must be exactly 8 groups (with embedded
-  // IPv4 counting as 2). With compression, it must be < 8 groups.
-  const ipv4Inflation = groups.some(g => g.includes('.')) ? 1 : 0;
-  const effectiveLen = groups.length + ipv4Inflation;
-  if (compressedCount === 0) return effectiveLen === 8;
-  return effectiveLen < 8;
-}
-
-function isValidIpEntry(entry: string): boolean {
-  if (!entry) return false;
-  // IPv4 single address
-  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(entry)) return isValidOctets(entry);
-  // IPv4 CIDR
-  const cidrMatch = entry.match(/^((?:\d{1,3}\.){3}\d{1,3})\/(\d|[12]\d|3[0-2])$/);
-  if (cidrMatch) return isValidOctets(cidrMatch[1]);
-  // IPv6 (with optional prefix)
-  if (entry.includes(':')) return isValidIpv6(entry);
-  return false;
 }

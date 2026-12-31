@@ -1,5 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
 import type { DeviceChangeResult, DeviceInventory, VmDevicesView } from '@/types';
 
 const KEYS = {
@@ -18,14 +19,15 @@ export function useDeviceInventory(opts: { enabled?: boolean } = {}) {
   });
 }
 
-/** What one VM has been given, from its own definition (pending and missing devices included). */
-export function useVmDevices(uuid: string) {
+/** What one VM has been given, from its own definition (pending and missing devices included). `poll` false reads it once. */
+export function useVmDevices(uuid: string, opts: { enabled?: boolean; poll?: boolean } = {}) {
   return useQuery({
     queryKey: KEYS.vm(uuid),
     queryFn: async () => (await api.get<VmDevicesView>(`/api/vms/${uuid}/devices`)).data,
     // A start or a stop changes what a pending device means.
-    refetchInterval: 10_000,
+    refetchInterval: opts.poll === false ? false : 10_000,
     staleTime: 5_000,
+    enabled: opts.enabled ?? true,
   });
 }
 
@@ -41,7 +43,7 @@ function useInvalidateDevices(uuid?: string) {
 export function useAttachDevice(vmUuid: string) {
   const invalidate = useInvalidateDevices(vmUuid);
   return useMutation({
-    mutationFn: async (deviceId: string) => (await api.post<DeviceChangeResult>(`/api/vms/${vmUuid}/devices`, { deviceId }, { timeout: 120_000 })).data,
+    mutationFn: async (deviceId: string) => (await api.post<DeviceChangeResult>(`/api/vms/${vmUuid}/devices`, { deviceId })).data,
     onSettled: invalidate,
   });
 }
@@ -49,7 +51,7 @@ export function useAttachDevice(vmUuid: string) {
 export function useDetachDevice(vmUuid: string) {
   const invalidate = useInvalidateDevices(vmUuid);
   return useMutation({
-    mutationFn: async (key: string) => (await api.delete<DeviceChangeResult>(`/api/vms/${vmUuid}/devices/${key}`, { timeout: 120_000 })).data,
+    mutationFn: async (key: string) => (await api.delete<DeviceChangeResult>(`/api/vms/${vmUuid}/devices/${key}`)).data,
     onSettled: invalidate,
   });
 }
@@ -58,7 +60,7 @@ export function useDetachDevice(vmUuid: string) {
 export function useKeepAttached(vmUuid: string) {
   const invalidate = useInvalidateDevices(vmUuid);
   return useMutation({
-    mutationFn: async (key: string) => (await api.post<DeviceChangeResult>(`/api/vms/${vmUuid}/devices/${key}/keep`, null, { timeout: 120_000 })).data,
+    mutationFn: async (key: string) => (await api.post<DeviceChangeResult>(`/api/vms/${vmUuid}/devices/${key}/keep`)).data,
     onSettled: invalidate,
   });
 }
@@ -67,7 +69,7 @@ export function useKeepDevice() {
   const invalidate = useInvalidateDevices();
   return useMutation({
     mutationFn: async ({ id, keep }: { id: string; keep: boolean }) => {
-      await api.post(`/api/devices/${id}/keep`, { keep }, { timeout: 150_000 });
+      await api.post(`/api/devices/${id}/keep`, { keep });
     },
     onSettled: invalidate,
   });
@@ -77,7 +79,7 @@ export function useVirtualFunctions() {
   const invalidate = useInvalidateDevices();
   return useMutation({
     mutationFn: async ({ id, count }: { id: string; count: number }) => {
-      await api.post(`/api/devices/${id}/virtual-functions`, { count }, { timeout: 150_000 });
+      await api.post(`/api/devices/${id}/virtual-functions`, { count });
     },
     onSettled: invalidate,
   });

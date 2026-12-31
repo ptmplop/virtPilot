@@ -12,12 +12,14 @@
 // And what a guest says is used only for a NIC nothing better speaks for, never for an address
 // another VM has a claim on: its chain would sit above that VM's.
 
-import { addFirewallAddress, firewallAddresses, firewallChainsExist, firewallInForce, jumpsOutOfPlace, keepInForce, listFirewallFiles, noteRulesAlreadyInForce, raiseFirewallAddresses, removeFirewallAddress, removeVmFirewall, sweepBridgeFilter, syncBridgePorts, type FirewallFile } from './firewallService.js';
+import { addFirewallAddress, firewallAddresses, firewallChainsExist, firewallInForce, jumpsOutOfPlace, keepInForce, listFirewallFiles, noteRulesAlreadyInForce, raiseFirewallAddresses, removeFirewallAddress, removeVmFirewall, restoreFromBootFiles, sweepBridgeFilter, syncBridgePorts, type FirewallFile } from './firewallService.js';
 import * as logService from './logService.js';
+import { failureOf } from '../lib/httpError.js';
 import { ipInCidr, listNetworks, type Network } from './networkService.js';
 import { listPortForwards } from './portForwardService.js';
 import { runSafe, virsh, virshBatch } from './safeExec.js';
-import { findVm, getVmNics, listNicsOf, listVmsWithNics, parseStatus } from './vmService.js';
+import { findVm, parseStatus } from './domain.js';
+import { getVmNics, listNicsOf, listVmsWithNics } from './vmService.js';
 import { getVmMeta, listVmMetas, type VmMeta } from './vmMetaService.js';
 import { parseDhcpLeases, parseDomIfAddr, parseNeighbours, type NicAddress } from '../lib/vmAddresses.js';
 import { validateBridgeName } from '../lib/validate.js';
@@ -210,7 +212,13 @@ function logChange(type: 'vm.firewall.restore' | 'vm.firewall.sync', vmUuid: str
  */
 export async function restoreFirewalls(): Promise<void> {
   const forwards = await listPortForwards();
-  for (const { vmUuid } of await listFirewallFiles()) {
+  const { files, unread } = await listFirewallFiles();
+  for (const { vmUuid, why } of unread) {
+    const back = await restoreFromBootFiles(vmUuid).catch(() => false);
+    console.warn(`[firewall] ${vmUuid}: ${why}${back ? ' What was in force before the restart is back.' : ''}`);
+    logChange('vm.firewall.restore', vmUuid, (await getVmMeta(vmUuid).catch(() => null))?.name ?? vmUuid, `${why}${back ? ' What was in force before the restart has been put back.' : ''}`, 'error');
+  }
+  for (const { vmUuid } of files) {
     try {
       if (await firewallChainsExist(vmUuid)) await noteRulesAlreadyInForce(vmUuid);
       const ips = forwards.filter((f) => f.vmUuid === vmUuid).map((f) => f.vmIp);
@@ -269,8 +277,7 @@ async function syncOne(vmUuid: string, file: FirewallFile, vm: Awaited<ReturnTyp
 }
 
 async function syncOnce(only?: string): Promise<void> {
-  const every = await listFirewallFiles();
-  const files = every.filter(({ vmUuid, file }) => firewallInForce(file) && (!only || vmUuid === only));
+  const files = (await listFirewallFiles()).files.filter(({ vmUuid, file }) => firewallInForce(file) && (!only || vmUuid === only));
   if (!only) await sweepBridgeFilter().catch(() => {});
   if (files.length === 0) return;
   const networks = await listNetworks();
@@ -280,7 +287,7 @@ async function syncOnce(only?: string): Promise<void> {
     try {
       await syncOne(vmUuid, file, vms.find((v) => v.id === vmUuid), readings);
     } catch (err) {
-      console.warn(`[firewall] Could not check the rules of ${vmUuid}:`, err);
+      console.warn(`[firewall] Could not check the rules of ${vmUuid}: ${failureOf(err).error}`);
     }
   }
 }
@@ -289,7 +296,7 @@ async function syncOnce(only?: string): Promise<void> {
 let passes: Promise<unknown> = Promise.resolve();
 function queued(only?: string): Promise<void> {
   const next = passes.then(() => syncOnce(only));
-  passes = next.catch((err) => console.warn('[firewall] Check failed:', err));
+  passes = next.catch((err) => console.warn(`[firewall] Check failed: ${failureOf(err).error}`));
   return next;
 }
 

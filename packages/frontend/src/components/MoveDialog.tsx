@@ -4,6 +4,7 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Callout } from '@/components/ui/Callout';
 import { Button } from '@/components/ui/Button';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
+import { apiErrorMessage } from '@/lib/api';
 import type { StorageDirPurpose } from '@/types';
 
 interface Props {
@@ -15,10 +16,9 @@ interface Props {
   // Storage dir the item lives in today — excluded from the dropdown options
   // so the operator can never "move" the file to where it already lives.
   currentStorageDirId: string;
-  // Caller-supplied notes shown above the picker — context-specific guardrails
-  // (e.g. "VM must be stopped" for VM disks).
+  // Shown above the picker: what the move means for whatever uses the file.
   notes?: React.ReactNode;
-  // Async move action. Throws on failure; the dialog surfaces the error verbatim.
+  // Throws on failure, and the dialog says why.
   onMove: (targetStorageDirId: string) => Promise<void>;
   busy?: boolean;
 }
@@ -39,9 +39,8 @@ export function MoveDialog({ open, onClose, itemLabel, purpose, currentStorageDi
       await onMove(targetId);
       toast.success(`${itemLabel} moved`);
       onClose();
-    } catch (err: unknown) {
-      const apiMsg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      toast.error(apiMsg ?? (err instanceof Error ? err.message : 'Move failed'));
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Move failed'), { duration: 12_000 });
     }
   };
 
@@ -50,7 +49,7 @@ export function MoveDialog({ open, onClose, itemLabel, purpose, currentStorageDi
       open={open}
       onClose={onClose}
       title={`Move ${itemLabel}`}
-      description="Pick a destination storage directory. The file is physically moved on disk; nothing else is rewritten until references are updated automatically."
+      description="The file moves to the storage directory you choose. Between two volumes it is copied, which takes a while for a big one."
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onClose} disabled={busy}>Cancel</Button>

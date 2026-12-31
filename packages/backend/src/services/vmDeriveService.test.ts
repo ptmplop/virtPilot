@@ -87,6 +87,27 @@ describe('deriveDomainXml', () => {
     expect(xml).toContain(`<source file="/var/lib/virtpilot/vms/${NEW_UUID}/extra-disk-1.qcow2"/>`);
   });
 
+  // Two running VMs on one block device ruin its file system.
+  it('leaves out a disk that was not copied, whatever kind it is', () => {
+    const shared = SOURCE_XML.replace('<interface', `<disk type='block' device='disk'>
+      <driver name='qemu' type='raw'/>
+      <source dev='/dev/vg0/data'/>
+      <target dev='vdc' bus='virtio'/>
+    </disk>
+    <interface`);
+    const xml = derive({ sourceXml: shared, diskPathByTarget: new Map([['vda', '/new/disk.qcow2']]) });
+    expect(xml).not.toContain('/dev/vg0/data');
+    expect(xml).not.toContain("dev='vdb'");
+    expect(xml).toContain("dev='vda'");
+    expect(xml).toContain("dev='sdb'");
+    expect(xml.match(/<disk\b/g)).toHaveLength(3);
+  });
+
+  it('says a copy is a qcow2, as every copy is, and no more about it than that', () => {
+    const raw = SOURCE_XML.replace("<disk type='file' device='disk'>\n", "<disk type='file' device='disk'>\n      <driver name='qemu' type='raw' cache='none' io='native'/>\n");
+    expect(derive({ sourceXml: raw })).toContain("<driver name='qemu' type='qcow2' cache='none' io='native'/>");
+  });
+
   it('gives the NIC a fresh MAC and drops the host tap device name', () => {
     const xml = derive();
     expect(xml).toContain('<mac address="52:54:00:11:22:33"/>');
@@ -148,13 +169,6 @@ describe('deriveDomainXml', () => {
     const xml = derive({ newName: 'x</name><name>evil' });
     expect(xml).toContain('&lt;/name&gt;');
     expect(xml.match(/<name>/g)).toHaveLength(1);
-  });
-
-  it('leaves a disk alone when no new path was supplied for its target', () => {
-    const xml = derive({ diskPathByTarget: new Map([['vda', '/new/disk.qcow2']]) });
-    expect(xml).toContain('<source file="/new/disk.qcow2"/>');
-    // vdb keeps whatever it had rather than being silently blanked.
-    expect(xml).toContain('extra-disk-1.qcow2');
   });
 
   it('is idempotent enough to re-derive from its own output', () => {

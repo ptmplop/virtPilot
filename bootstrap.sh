@@ -14,6 +14,24 @@ info() { echo -e "${CYAN}[→]${NC} $*"; }
 warn() { echo -e "${YELLOW}[!]${NC} $*"; }
 die()  { echo -e "${RED}[✗]${NC} $*" >&2; exit 1; }
 
+# Ubuntu upgrades itself in the background, often right after a first boot, and apt gives up at once
+# when it finds that at work.
+apt_install() { apt-get -o DPkg::Lock::Timeout=600 install -y -qq "$@"; }
+# The package lists have a lock of their own, which apt can't be told to wait for.
+apt_update() {
+  local said waited=0
+  until said="$(LC_ALL=C apt-get update -qq 2>&1)"; do
+    if [[ "${said}" != *"Could not get lock"* || "${waited}" -ge 600 ]]; then
+      echo "${said}" >&2
+      return 1
+    fi
+    [[ "${waited}" -gt 0 ]] || info "Another program is using apt. Waiting for it to finish..."
+    sleep 5
+    waited=$((waited + 5))
+  done
+  [[ -z "${said}" ]] || echo "${said}" >&2
+}
+
 REPO_URL="https://github.com/ptmplop/virtPilot.git"
 INSTALL_DIR="/usr/local/virtpilot"
 
@@ -54,8 +72,8 @@ command -v curl >/dev/null 2>&1 || need_install+=(curl)
 command -v jq >/dev/null 2>&1 || need_install+=(jq)
 if [[ ${#need_install[@]} -gt 0 ]]; then
   info "Installing prerequisites: ${need_install[*]}..."
-  apt-get update -qq
-  apt-get install -y -qq "${need_install[@]}"
+  apt_update
+  apt_install "${need_install[@]}"
 fi
 
 # ─── Resolve the ref to deploy ───────────────────────────────────────────────

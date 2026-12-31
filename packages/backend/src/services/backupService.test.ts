@@ -3,7 +3,10 @@ import {
   computeNextRunAt,
   assertSafeBackupDiskFilename,
   countConsecutiveNonChainingFulls,
+  expiredBackups,
+  isBackupId,
   isSuppressedInFlightDir,
+  readImageCheck,
   type BackupSchedule,
 } from './backupService.js';
 
@@ -103,6 +106,52 @@ describe('assertSafeBackupDiskFilename', () => {
   });
 });
 
+describe('expiredBackups', () => {
+  const now = Date.parse('2026-12-31T12:00:00Z');
+  const made = (id: string, daysAgo: number, over: Partial<Parameters<typeof expiredBackups>[0][number]> = {}) => ({
+    id, createdAt: new Date(now - daysAgo * 86_400_000).toISOString(), retentionDays: 7, triggerType: 'scheduled' as const, chainBroken: false, ...over,
+  });
+  const opts = { now, globalDays: 7, schedule: { retentionDays: null }, vmExists: true };
+
+  it('takes those that are older than they were made to last', () => {
+    expect(expiredBackups([made('c', 1), made('b', 6), made('a', 8)], opts)).toEqual(['a']);
+    expect(expiredBackups([made('b', 10, { retentionDays: 14 }), made('a', 11, { retentionDays: 7 })], opts)).toEqual(['a']);
+  });
+
+  it('keeps one that others are built on until they have all gone', () => {
+    const chain = [made('inc2', 1, { parentBackupId: 'inc1' }), made('inc1', 8, { parentBackupId: 'full' }), made('full', 9)];
+    expect(expiredBackups(chain, opts)).toEqual([]);
+    expect(expiredBackups([made('new', 0), ...chain.slice(1)], opts)).toEqual(['inc1', 'full']);
+  });
+
+  it('never takes the newest good one of a VM, however old, nor what it is built on', () => {
+    expect(expiredBackups([made('only', 400, { triggerType: 'manual' })], opts)).toEqual([]);
+    expect(expiredBackups([made('inc', 30, { parentBackupId: 'full' }), made('full', 31), made('old', 40)], opts)).toEqual(['old']);
+    const failed = { checkedAt: '', ok: false, summary: '' };
+    expect(expiredBackups([made('bad', 20, { lastVerify: failed }), made('broken', 21, { chainBroken: true, parentBackupId: 'lost' }), made('good', 22)], opts)).toEqual(['bad', 'broken']);
+    // One on top of a bad one is no better.
+    expect(expiredBackups([made('inc', 20, { parentBackupId: 'bad' }), made('bad', 21, { lastVerify: failed }), made('good', 22)], opts)).toEqual(['inc', 'bad']);
+  });
+
+  it('lets those of a deleted VM have their time and go', () => {
+    expect(expiredBackups([made('b', 8), made('a', 9)], { ...opts, schedule: null, vmExists: false })).toEqual(['b', 'a']);
+  });
+
+  it('keeps for good what a schedule was told to, also once that is gone', () => {
+    const forever = [made('b', 100, { retentionDays: 0 }), made('a', 200, { retentionDays: 0 })];
+    expect(expiredBackups(forever, { ...opts, schedule: { retentionDays: 0 } })).toEqual([]);
+    expect(expiredBackups(forever, { ...opts, schedule: null, vmExists: false })).toEqual([]);
+    // While it is there, it is what it says now that counts.
+    expect(expiredBackups(forever, { ...opts, schedule: { retentionDays: 150 } })).toEqual(['a']);
+  });
+
+  it('goes by the setting for one made by hand while that said to keep them for good', () => {
+    const byHand = [made('b', 1, { triggerType: 'manual', retentionDays: 0 }), made('a', 100, { triggerType: 'manual', retentionDays: 0 })];
+    expect(expiredBackups(byHand, { ...opts, globalDays: 0, schedule: null })).toEqual([]);
+    expect(expiredBackups(byHand, { ...opts, schedule: null })).toEqual(['a']);
+  });
+});
+
 // Drives the "this schedule says incremental but keeps taking fulls" alert.
 // Getting the boundary wrong in either direction is costly: one too eager and
 // every mode switch fires a false alarm on its own bootstrap run; one too lax
@@ -181,5 +230,35 @@ describe('isSuppressedInFlightDir', () => {
 
   it('suppresses nothing when no backup is running', () => {
     expect(isSuppressedInFlightDir({ id: IN_FLIGHT, why: 'incomplete' }, undefined)).toBe(false);
+  });
+});
+
+describe('isBackupId', () => {
+  it('takes what VirtPilot calls a backup and no other folder', () => {
+    expect(isBackupId('20260805T084407Z-7b6b1c')).toBe(true);
+    for (const other of ['lost+found', '@eaDir', '..', '20260805T084407Z-7b6b1c.tmp', '', null, 7]) expect(isBackupId(other)).toBe(false);
+  });
+});
+
+// As `qemu-img check --output=json` prints them: it leaves out what it found none of.
+describe('readImageCheck', () => {
+  const report = (found: object) => JSON.stringify({ 'image-end-offset': 262144, 'total-clusters': 16, 'check-errors': 0, filename: '/b/disk.qcow2', format: 'qcow2', ...found });
+
+  it('passes a good image', () => {
+    expect(readImageCheck(report({}))).toEqual({ ok: true });
+  });
+
+  it('fails a corrupt one, and one it could not read all of', () => {
+    expect(readImageCheck(report({ corruptions: 3, leaks: 2 }))).toEqual({ ok: false, detail: '3 corrupt cluster(s)' });
+    expect(readImageCheck(report({ 'check-errors': 1 }))).toEqual({ ok: false, detail: '1 part(s) of it could not be checked' });
+  });
+
+  it('passes one with leaked clusters, which lose nothing but space, and reads the report between other output', () => {
+    expect(readImageCheck(`Leaked cluster 5 refcount=1 reference=0\n${report({ leaks: 1 })}\n`)).toEqual({ ok: true, detail: '1 leaked cluster(s)' });
+  });
+
+  it('knows when there is no report', () => {
+    expect(readImageCheck('')).toBeNull();
+    expect(readImageCheck('qemu-img: Could not open')).toBeNull();
   });
 });

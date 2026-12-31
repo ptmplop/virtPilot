@@ -19,7 +19,7 @@ import {
 } from '../lib/managedBridge.js';
 import { validateNicName } from '../lib/validate.js';
 import { bridgeExists, defineLibvirtNetwork, plainError, reconnectIfRebuilt, restoreBridge } from './libvirtBridge.js';
-import { run, virsh } from './safeExec.js';
+import { libvirtHasAnswered, run, virsh } from './safeExec.js';
 import type { Network } from './networkService.js';
 
 export function isManagedBridge(n: Network): boolean {
@@ -121,7 +121,7 @@ async function ensureDefinition(n: Network, libvirtName: string): Promise<string
     if (!/^Autostart:\s+yes/im.test(info)) await virsh(['net-autostart', libvirtName]);
     return [];
   } catch (err) {
-    if (!/no network with matching name/i.test(plainError(err))) return [`${wontComeBack} ${plainError(err)}`];
+    if (!/no network with matching name/i.test(plainError(err))) return [`Could not check that its bridge comes back at the next boot: ${plainError(err)}`];
   }
   try {
     await defineLibvirtNetwork(libvirtName, managedBridgeXml({ libvirtName, bridge: n.bridge }), { start: false });
@@ -167,7 +167,8 @@ export async function syncManagedBridges(networks: Network[]): Promise<{ network
     else absent.add(n.id);
   }
 
-  for (const n of managed) {
+  // Asked again shortly: see startNetworkWatch.
+  for (const n of libvirtHasAnswered() ? managed : []) {
     const libvirtName = n.libvirtName ?? libvirtNameFor(n.id);
     if (!confirmed.has(libvirtName) || absent.has(n.id)) {
       const said = await ensureDefinition(n, libvirtName);

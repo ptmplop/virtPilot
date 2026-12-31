@@ -22,7 +22,7 @@ import {
   type VxlanTunnel,
 } from '../lib/vxlan.js';
 import { bridgeExists, plainError, reconnectIfRebuilt, restoreBridge } from './libvirtBridge.js';
-import { run, runSafe } from './safeExec.js';
+import { libvirtHasAnswered, run, runSafe } from './safeExec.js';
 import type { Network } from './networkService.js';
 
 export type VxlanNetwork = Network & Required<Pick<Network, 'vni' | 'vxlanPort' | 'mtu' | 'peers' | 'libvirtName'>>;
@@ -162,7 +162,7 @@ export async function syncVxlanNetworks(networks: readonly Network[]): Promise<M
   for (const n of vxlans) {
     const mine: string[] = [];
     let bridgeUp = await bridgeExists(n.bridge);
-    if (!bridgeUp) {
+    if (!bridgeUp && libvirtHasAnswered()) {
       // Stopped by hand, or autostart failed at boot.
       mine.push(...await restoreBridge(n.libvirtName, n.bridge));
       bridgeUp = await bridgeExists(n.bridge);

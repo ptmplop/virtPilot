@@ -16,6 +16,7 @@ import {
   Keyboard,
   Monitor,
   Palette,
+  Play,
   Plus,
   Power,
   PowerOff,
@@ -27,7 +28,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiErrorMessage } from '@/lib/api';
+import { failureMessage } from '@/lib/api';
 import { Menu, type MenuItem } from '@/components/ui/Menu';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { StatusBadge, StatusGlyph } from '@/components/ui/Badge';
@@ -483,7 +484,7 @@ export function ConsoleWorkspace({ routeVm, isPopup, themeId, onThemeChange, ope
           // so a serial console shows the boot from its first line.
           if (action === 'start') setWake((w) => ({ ...w, [vmId]: (w[vmId] ?? 0) + 1 }));
         },
-        onError: (err: unknown) => toast.error(`${label} failed: ${apiErrorMessage(err, err instanceof Error ? err.message : String(err))}`, { duration: 10_000 }),
+        onError: (err: unknown) => toast.error(failureMessage(`${label} failed`, err), { duration: 10_000 }),
       },
     );
   };
@@ -620,7 +621,10 @@ export function ConsoleWorkspace({ routeVm, isPopup, themeId, onThemeChange, ope
           { label: 'Hard reset', hint: 'immediate', icon: <Zap size={14} />, onSelect: () => fire('reboot', 'Hard reset', true), separated: true },
           { label: 'Force off', hint: 'immediate', icon: <PowerOff size={14} />, onSelect: () => fire('stop', 'Force off', true), danger: true },
         ]
-      : [{ label: 'Force off', hint: 'immediate', icon: <PowerOff size={14} />, onSelect: () => fire('stop', 'Force off', true), danger: true }];
+      : [
+          ...(vmStatus === 'paused' ? [{ label: 'Resume', icon: <Play size={14} />, onSelect: () => fire('start', 'Resume') }] : []),
+          { label: 'Force off', hint: 'immediate', icon: <PowerOff size={14} />, onSelect: () => fire('stop', 'Force off', true), danger: true, separated: vmStatus === 'paused' },
+        ];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

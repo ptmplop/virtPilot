@@ -1,5 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
 import type { StorageDir, StorageDirPurpose, StorageDirWithUsage } from '@/types';
 
 export function useStorageDirs() {
@@ -9,6 +10,8 @@ export function useStorageDirs() {
       const { data } = await api.get<{ dirs: StorageDirWithUsage[] }>('/api/storage/dirs');
       return data.dirs;
     },
+    // A volume can go away, or come back, at any time.
+    refetchInterval: 15_000,
   });
 }
 
@@ -39,7 +42,7 @@ export function useCreateStorageDir() {
 export function useUpdateStorageDir() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ id, ...input }: { id: string; name?: string; purposes?: StorageDirPurpose[]; setDefault?: SetDefault }) => {
+    mutationFn: async ({ id, ...input }: { id: string; name?: string; purposes?: StorageDirPurpose[]; setDefault?: SetDefault; withoutMount?: boolean }) => {
       const { data } = await api.patch<{ dir: StorageDir }>(`/api/storage/dirs/${id}`, input);
       return data.dir;
     },
@@ -54,11 +57,14 @@ export function useUpdateStorageDir() {
 export function useDeleteStorageDir() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (id: string) => {
-      await api.delete(`/api/storage/dirs/${id}`);
+    /** `keepFiles` once the user has been told what is in it. Without, one with templates or ISOs is refused. */
+    mutationFn: async ({ id, keepFiles }: { id: string; keepFiles: boolean }) => {
+      await api.delete(`/api/storage/dirs/${id}`, { params: keepFiles ? { keepFiles } : {} });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['storage-dirs'] });
+      qc.invalidateQueries({ queryKey: ['templates'] });
+      qc.invalidateQueries({ queryKey: ['isos'] });
     },
   });
 }

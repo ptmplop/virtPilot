@@ -46,6 +46,19 @@ export async function defineLibvirtNetwork(libvirtName: string, xml: string, opt
   }
 }
 
+/** Saves a changed definition of a network that exists. The XML has its <uuid>, and a running network keeps the one it started with. */
+export async function redefineLibvirtNetwork(xml: string): Promise<void> {
+  const file = path.join(os.tmpdir(), `vp-net-${randomUUID()}.xml`);
+  await fs.writeFile(file, xml, 'utf8');
+  try {
+    await virsh(['net-define', file]);
+  } catch (err) {
+    throw new Error(plainError(err));
+  } finally {
+    await fs.unlink(file).catch(() => {});
+  }
+}
+
 export async function removeLibvirtNetwork(libvirtName: string): Promise<void> {
   await runSafe('virsh', ['-c', config.libvirtUri, 'net-destroy', libvirtName], { timeout: 30_000 });
   await runSafe('virsh', ['-c', config.libvirtUri, 'net-undefine', libvirtName], { timeout: 30_000 });

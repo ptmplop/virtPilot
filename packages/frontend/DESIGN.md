@@ -49,6 +49,9 @@ ring is the left square of a 90:26 box, because the collapsed sidebar crops to i
 | Several related commands behind one button (a row's power actions) | `<Menu label tooltip icon items>` — portalled, keyboard-complete; graceful commands above forceful ones (`separated`), destructive ones `danger`. Pass `tooltip` to the Menu, never wrap it in `<Tooltip>` (React counts the portal as inside the wrapper) |
 | A quiet action on a table row (detach, rename, delete) | `<RowAction label tooltip danger>` (`components/ui/RowAction.tsx`): a ghost icon button, red only on hover when `danger`; the tooltip may say when or why, the label says what |
 | Tabs/filters with 2–6 options | `.segmented` container, `aria-pressed` on the chosen `<button>` |
+| A list or panel that could not be loaded | `<LoadFailed what error onRetry>` (`components/ui/LoadFailed.tsx`); `compact` is the one-line form for a panel among others or a dialog. Ask with `useQuery` from `lib/query.ts`, which keeps the reason on the page while it is asked again |
+| What is wrong with a table row | `<ProblemRow columns problems>` (`components/ui/ProblemRow.tsx`): a row of its own under it, no rule between the two, with what can be done as its children |
+| A list some storage directories could not be read for | `<UnavailableNote reasons>` above it |
 | A note between fields or above a table | `<Callout tone="info\|warn" lead>` (`components/ui/Callout.tsx`); class strings `CALLOUT_INFO` / `CALLOUT_ATTENTION` for the same recipe. Never a one-off tinted box |
 | Table | panel → `.table-head` row (12px medium muted on `bg-surface`) → rows with `divide-y divide-border`, `.table-row` hover |
 | Fields | `<Input>` / `<Select>`, or `h-9 rounded-md border border-input bg-field px-3 text-[13.5px]` + `focus:border-ring focus:ring-[3px] focus:ring-ring/20` |
@@ -65,6 +68,25 @@ ring is the left square of a 90:26 box, because the collapsed sidebar crops to i
   one, a single action. No icon tile above it — a plain 20px muted icon at most. A secondary panel on
   a tab (port forwards, firewall rules, devices) says it in one left-aligned line (`px-5 py-3.5`)
   instead of reserving a block; a panel with nothing to act on (Boot order with one device) is not drawn.
+- **Empty is not failed is not unknown**: "No templates yet" is only for an answer that said so. A request that
+  failed says "The templates can't be shown right now", the reason, and **Try again**. A list that is only partly
+  known is shown, with what is missing above it. A number nobody could give is "Unknown" or left out, never 0, and a
+  total over it isn't given either. Every `useQuery` needs all three cases.
+- **Storage that is away** (a SAN or NAS): the row keeps its place with one word where its figure was ("Not mounted",
+  "Not answering", "Disk error", "Missing"), and the reason in full in a `ProblemRow` under it. Actions that need it
+  are disabled, saying why; the rest work.
+- **A delete the storage refuses**: the dialog stays, shows what the server said (`<StorageAwayNote>`), and its button
+  becomes the one that forgets the files instead ("Delete anyway"). Never on the first press.
+- **A VM that QEMU paused** says why beside its state ("a disk has no room left"), and its power control is
+  **Resume**, not Power on.
+- **Two files of one name** (templates or ISOs in different directories) show the directory after the name, and only
+  then (`hasNamesake`). Anything that picks one is keyed on `sourceKey`, never on the name.
+- **A disc is taken out with `<Eject>`** (`components/ui/EjectIcon.tsx`), not a bin: nothing is deleted.
+- **The upgrade window** (VirtPilot's and the host packages') follows a run that goes on without it. Its foot is one
+  line: "Running…", "Waiting for the server…" (amber: the server restarts on the way), then "Upgrade complete",
+  "Upgrade failed (exit 100)", "Not started" or "No answer from the server". It can only be closed once it is over.
+- **Panel heads wrap**: where the title and the actions don't fit on one line, the actions take the next. The meta
+  is what gives way (it is cut short), so nothing goes there that the page doesn't say elsewhere.
 - **Tabs** (VM detail): underline tabs — 13.5px medium, muted at rest, ink when active with a 2px
   steel underline (`border-primary`); the bar sits on a full-width hairline.
 - **Row actions**: ghost icon buttons (`h-8 w-8 rounded-md text-muted-foreground hover:bg-muted

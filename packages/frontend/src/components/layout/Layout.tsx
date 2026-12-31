@@ -32,7 +32,7 @@ import { useHostName } from '@/hooks/useSystemStats';
 
 // The version the operator sees. scripts/check-versions.sh checks this literal, and the
 // login screen imports it so the two can never disagree again.
-export const APP_VERSION = 'v2.17.0';
+export const APP_VERSION = 'v2.18.0';
 
 interface LayoutProps {
   children?: ReactNode;
@@ -412,9 +412,9 @@ function FooterItem({
 // ─── Badges & status ──────────────────────────────────────────────────────────
 
 function RunningVmsBadge() {
-  const { data: vms } = useVms();
+  const { data: vms, error } = useVms();
   const running = vms?.filter((v) => v.status === 'running').length ?? 0;
-  if (!running) return null;
+  if (!running || error) return null;
   return (
     <span className="flex items-center gap-1.5 text-[12px] tabular-nums text-muted-foreground" title={`${running} running`}>
       <StatusGlyph status="running" size={6} />
@@ -424,8 +424,8 @@ function RunningVmsBadge() {
 }
 
 function RunningVmsDot() {
-  const { data: vms } = useVms();
+  const { data: vms, error } = useVms();
   const running = vms?.filter((v) => v.status === 'running').length ?? 0;
-  if (!running) return null;
+  if (!running || error) return null;
   return <StatusGlyph status="running" size={6} />;
 }

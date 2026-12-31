@@ -20,6 +20,9 @@ packages/backend/.env
 # the serial console. Ignored files are spared unless someone adds -x.
 .ssh/
 
+# Which version update.sh or install.sh last finished on this host
+.installed-version
+
 # TypeScript incremental build cache
 *.tsbuildinfo
 
@@ -36,3 +39,4 @@ npm-debug.log*
 
 # Misc
 .cache/
+.npm/

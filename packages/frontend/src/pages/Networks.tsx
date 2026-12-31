@@ -7,12 +7,14 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
+import { ProblemRow } from '@/components/ui/ProblemRow';
 import { RowAction } from '@/components/ui/RowAction';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useBridgeStatus, useConnectedVms, useNetworks, useCreateNetwork, useDeleteNetwork, useNetwork, useSystemNics, useVxlanIds } from '@/hooks/useNetworks';
+import { apiErrorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import { networkTypeLabel } from '@/lib/format';
-import { WarnGlyph } from '@/components/ui/Badge';
 import { Callout } from '@/components/ui/Callout';
 import { parseRemoteHosts, RemoteHostsField } from '@/components/networks/RemoteHostsField';
 import { VxlanPanel } from '@/components/networks/VxlanPanel';
@@ -89,18 +91,7 @@ function NetworkRow({ network, status, onDelete }: { network: NetworkType; statu
           </RowAction>
         </td>
       </tr>
-      {/* A row of its own: in the name's cell, a table that has run out of width squeezes it to a word per line. */}
-      {problems.length > 0 && (
-        <tr className="!border-t-0">
-          <td colSpan={5} className="px-5 pb-3">
-            {problems.map((p) => (
-              <p key={p} className="flex max-w-[min(80ch,calc(100vw-5rem))] items-start gap-1.5 text-[12px] leading-[1.45] text-amber-800 dark:text-amber-200">
-                <WarnGlyph className="mt-[3px] shrink-0" />{p}
-              </p>
-            ))}
-          </td>
-        </tr>
-      )}
+      <ProblemRow columns={5} problems={problems} />
     </>
   );
 }
@@ -166,7 +157,7 @@ const defaultForm: CreateForm = {
   ipMode: 'static',
   cidr: '10.0.1.0/24',
   gateway: '',
-  dns: '8.8.8.8, 8.8.4.4',
+  dns: '',
   physicalNic: '',
   existingBridge: '',
   vniMode: 'next',
@@ -175,6 +166,9 @@ const defaultForm: CreateForm = {
   mtu: '',
   port: '',
 };
+
+/** What VMs on a bridge are told to ask, unless something else is typed: cloud-init has to name a server. */
+const BRIDGE_DNS = '8.8.8.8, 8.8.4.4';
 
 const VNI_MAX = 16777215;
 const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -193,7 +187,7 @@ const TYPE_DESCRIPTIONS: Record<string, string> = {
 };
 
 export function NetworksPage() {
-  const { data: networks, isLoading } = useNetworks();
+  const { data: networks, isLoading, error, refetch } = useNetworks();
   const { data: systemNics } = useSystemNics();
   const createNetwork = useCreateNetwork();
   const deleteNetwork = useDeleteNetwork();
@@ -270,7 +264,13 @@ export function NetworksPage() {
   // means nothing on a bridge.
   const setType = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const type = e.target.value as CreateForm['type'];
-    setForm((f) => ({ ...f, type, ipMode: type === 'vxlan' ? 'dhcp' : f.ipMode === 'none' || f.type === 'vxlan' ? 'static' : f.ipMode }));
+    setForm((f) => ({
+      ...f,
+      type,
+      ipMode: type === 'vxlan' ? 'dhcp' : f.ipMode === 'none' || f.type === 'vxlan' ? 'static' : f.ipMode,
+      // Each way round only while it is as it was filled in here.
+      dns: f.dns && f.dns !== BRIDGE_DNS ? f.dns : type === 'bridge' || type === 'existing-bridge' ? BRIDGE_DNS : '',
+    }));
   };
 
   const descKey = form.type === 'nat'
@@ -309,9 +309,8 @@ export function NetworksPage() {
       toast.success(isVxlan ? `VXLAN "${form.name}" created` : `Network "${form.name}" created`);
       setCreateOpen(false);
       setForm(defaultForm);
-    } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Failed to create network';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to create network'), { duration: 12_000 });
     }
   };
 
@@ -320,9 +319,8 @@ export function NetworksPage() {
       await deleteNetwork.mutateAsync(network.id);
       toast.success(`Network "${network.name}" deleted`);
       setDeleteTarget(null);
-    } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? 'Failed to delete network';
-      toast.error(msg);
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to delete network'), { duration: 10_000 });
     }
   };
 
@@ -369,7 +367,9 @@ export function NetworksPage() {
               {[0, 1, 2].map((i) => <Skeleton key={i} className="h-[60px] rounded-lg" />)}
             </div>
           </div>
-        ) : !networks?.length ? (
+        ) : !networks ? (
+          <Panel><LoadFailed what="networks" error={error} onRetry={refetch} /></Panel>
+        ) : !networks.length ? (
           <div className="panel overflow-hidden">
             <div className="flex flex-col items-center justify-center py-20 text-center">
               <Network className="mb-3 h-5 w-5 text-muted-foreground" />
@@ -531,17 +531,17 @@ export function NetworksPage() {
               value={form.gateway}
               onChange={set('gateway')}
               required={form.type === 'bridge'}
-              placeholder={form.type === 'nat' ? '10.0.1.1' : '203.0.113.1'}
+              placeholder={form.type === 'nat' ? firstUsable(form.cidr) ?? '10.0.1.1' : '203.0.113.1'}
               className="font-mono"
             />
           )}
 
           {!isVxlan && (
             <Input
-              label="DNS servers (comma-separated)"
+              label={form.type === 'nat' ? 'DNS servers (optional - comma-separated)' : 'DNS servers (comma-separated)'}
               value={form.dns}
               onChange={set('dns')}
-              placeholder="8.8.8.8, 8.8.4.4"
+              placeholder={form.type === 'nat' ? 'The ones this host uses' : BRIDGE_DNS}
             />
           )}
 

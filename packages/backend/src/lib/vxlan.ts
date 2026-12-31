@@ -15,6 +15,7 @@
 // device down, no socket at all. Remote hosts: the allow-list goes in first, and
 // if it can't, the device stays down.
 
+import { withClientIdsIgnored } from './natNetwork.js';
 import { escapeXml, validateIpv4, validatePort } from './validate.js';
 
 export const VNI_MIN = 1;
@@ -43,6 +44,7 @@ const FLOOD_MAC = '00:00:00:00:00:00';
 
 /** Bad input from whoever is creating or editing a VXLAN, worded for them. */
 export class VxlanInputError extends Error {
+  readonly status = 400;
   constructor(message: string) {
     super(message);
     this.name = 'VxlanInputError';
@@ -162,7 +164,7 @@ export interface VxlanNetworkXmlOptions {
   bridge: string;
   mtu: number;
   /** DHCP mode only: this host's address on the network and the range it hands out. */
-  dhcp?: { address: string; prefix: number; start: string; end: string };
+  dhcp?: { address: string; prefix: number; start: string; end: string; ignoreClientIds?: boolean };
 }
 
 /**
@@ -180,12 +182,13 @@ export function vxlanNetworkXml(opts: VxlanNetworkXmlOptions): string {
     </dhcp>
   </ip>`
     : '';
-  return `<network>
+  const xml = `<network>
   <name>${escapeXml(opts.libvirtName)}</name>
   <bridge name='${escapeXml(opts.bridge)}' stp='off' delay='0'/>
   <mtu size='${Math.trunc(opts.mtu)}'/>
   <dns enable='no'/>${ip}
 </network>`;
+  return opts.dhcp?.ignoreClientIds ? withClientIdsIgnored(xml) ?? xml : xml;
 }
 
 // ─── Firewall ─────────────────────────────────────────────────────────────────

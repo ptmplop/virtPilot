@@ -3,6 +3,95 @@
 All notable changes to VirtPilot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.18.0] - 2026-12-31
+
+All of VirtPilot tested end to end on bare metal, with storage on a SAN and a NAS for the first time, and what that turned up put right.
+
+**Before you next restart a host where you have used "Upgrade all" for its packages, upgrade VirtPilot to this version.** Since 1.21.0 that button could have the host's boot image rebuilt without a single driver, and a host whose system disk needs one (SATA, NVMe, RAID) then stops at "Gave up waiting for root file system device". This upgrade finds such an image and rebuilds it. From a version before 2.8.0 it does so once the new one runs, which takes a few minutes, so its window may give up before. The dashboard then has a **Finish upgrade** button for the rest: press it. To check by hand, `lsinitramfs /boot/initrd.img-$(uname -r) | grep -c '\.ko'` must not say 0, and `sudo update-initramfs -u -k all` puts it right.
+
+**With two-factor authentication on, the dashboard of 2.17.0 can't start this upgrade.** Run `sudo bash /usr/local/virtpilot/update.sh` on the host this once.
+
+### Added
+
+- **Storage on a SAN or a NAS.** A storage directory, or the backup folder, can be on iSCSI, Fibre Channel, NFS or SMB, and VirtPilot now knows when it goes away: not mounted, not answering, read-only, or shut down after disk errors. The Storage page and the VMs on it say which, what can't work is refused with the reason, and everything else carries on. Nothing is written into the empty folder under a mount point. The README has a chapter on setting it up, and on one share for several hosts: [SAN and NAS storage](https://github.com/ptmplop/virtPilot#san-and-nas-storage).
+- **VMs set to start with the host start when their storage arrives.** libvirt tries each of them once, at boot, so a VM whose NAS took longer than the host stayed off until somebody noticed.
+- **What won't fit is refused before it starts**: backups, clones, restores, moves, snapshots saved as templates, uploads and downloads. One that filled a disk paused every running VM on it.
+- **A VM that QEMU paused says why, and has a Resume button.** That is what a full disk does to a VM, and there was no way to let it go on.
+- **What is on storage that never comes back can be forgotten.** Deleting it is refused at first, and can then be done anyway.
+- **The upgrade window follows an upgrade to its end**, VirtPilot's and the host's, through restarts and a reloaded page, and shows what is printed as it comes instead of all at once at the end. Neither needs the page to stay open.
+- **"Upgrade all" installs new kernels too**, and says when the host needs a restart, and what apt is holding back.
+- The README also covers a forgotten password or a lost authenticator, and uninstalling.
+
+### Fixed: data that could be lost
+
+- **A new disk could wipe another.** Its file was named after the number of disks a VM had, so after one had been detached, the next one added was made over a file still in use.
+- **Using a snapshot's name again could destroy a UEFI VM's disk**, as the new file took the place of one still in use. Which files a snapshot needs is now worked out from the images themselves every time. After going back to a snapshot, the others can be deleted again: that was refused for good, which stopped backups from being restored too, and the way around it that the error message gave made later snapshots go back to an older state than their own.
+- **A template or an ISO could be deleted while VMs were using it**, and they no longer started. Refused now, naming the VMs.
+- **"Delete VM, keep its disks" kept the wrong state of a VM with snapshots**: the one from before the first of them. All of it is now in the file that is kept.
+- **A restore could be started twice, or its VM be started in the middle of it**, and with more than one disk it could write under a disk in use. It now has the VM to itself, writes beside the old disks and only then takes their place, so one that fails leaves the VM as it was. **There has to be room for both.**
+- **A clone or a restore whose copy had failed could be reported as done.**
+- **A VM stopped with its memory saved went on from that memory over a restored snapshot or backup**, which wrecks the file system in it. Save in virt-manager does that to a VM, and so does a host set to suspend its VMs when it shuts down. The memory now goes when the disks it belongs to do, and other changes to them wait until the VM has been started.
+- **A disk kept from one VM and given to another by hand could be moved or deleted under it**, and a template could be moved or replaced while a VM was being made from it. Refused now, naming the VM.
+- **A VM's last good backup expired like any other**, however long ago the ones after it had started to fail. The newest good one now stays. "Keep forever" also still counts after the VM has been deleted.
+- **Hosts backing up into the same folder deleted each other's backups**, as each took the others' VMs for deleted ones and went by its own settings. Each now clears out only its own. A folder for each host is still the better way.
+- **Going back to a snapshot from before a disk was added** took that disk away without a word. It now says so, and keeps the disk with what was last written to it.
+- **Moving the disk of a BIOS VM with snapshots made every one of them unusable**, and a disk smaller than its template cut off the end of its file system. Both are refused now.
+- **A backup folder that wasn't mounted read as "no backups"**, and every VM's record for incremental backups was then dropped. New backups went to the disk underneath.
+- **A backup or a clone left out a UEFI VM's variables**, where the firmware keeps its way to the guest's boot loader, so some guests installed from an ISO didn't boot afterwards.
+- **"Download disk" of a VM made from a template gave only what had changed since the template.** It is now a complete disk.
+- **`uninstall.sh` emptied volumes mounted inside `/var/lib/virtpilot`**, such as a NAS share for the backups. It now leaves them alone, together with the templates that disks on them are built on, and names all of it before it asks. It no longer leaves behind VMs with snapshots or backups and port forward rules, removes packages other things on the host use, or stops halfway for good because a VM's storage doesn't answer.
+- **A full disk or a power cut could empty the activity log and VirtPilot's own records.** Every one is now replaced whole.
+
+### Fixed: getting in, and keeping others out
+
+- **A port forward for a port the host itself uses is refused.** One for 22 or 3001 took SSH or the dashboard away, and came back at every start.
+- **A NAT network can't be made over a network the host is on**, which took the host off it. The installer looks for a free range too.
+- **An uploaded or downloaded disk image can no longer name a file of the host's**, which gave whoever could upload a template a way to read it.
+- **Firewall rules with a field that does nothing are refused.** Sent through the API, `{"port": "22"}` instead of `portRange` opened every TCP port. The dashboard always sent the right ones. **If you use the API, look at your rules:** one like that says "any" on the Firewall tab.
+- **A VM's firewall file that can't be read no longer counts as "no rules"**, which took the VM's rules out of force and let the next change replace them.
+- **Setting a new password signs everybody out.** Whoever was signed in with the old one stayed so for up to 24 hours. Two sessions begun in the same second were also one, so signing out of one ended both.
+- **Settings no longer send the two-factor secret to the browser**, and refuse an allowlist entry they can't read instead of dropping it without a word.
+- **Wrong passwords say so.** The login page reloaded without a word instead.
+- **The packages VirtPilot is built on are up to date**, with no known vulnerability left in what runs on a host.
+
+### Fixed: storage, backups and snapshots
+
+- **NFS shares work as they are usually exported.** With `root_squash`, the default, no VM on one could start. With `no_root_squash`, a stopped VM's disks were left to root, and resizing, snapshots and restores were refused.
+- **An NFS server that stopped answering froze the whole dashboard**, login included, until it was back.
+- **A backup target that filled up halfway left the VM being backed up paused.**
+- **Restoring a snapshot of a BIOS VM with the guest agent brought it back with its file systems frozen**, and taking one held it still for as long as that took.
+- **"Boot once" from a CD changed the boot order for good.** It is now for that start alone.
+- **A BIOS VM's snapshot couldn't be deleted while the VM ran** once the disc in its CD drive had been changed or ejected. With one of its disks detached, the attempt made libvirt crash and start again.
+- **A UEFI VM stopped with its memory saved didn't start again** if a snapshot of it had been taken while it ran. It now goes on from where it was.
+- One snapshot with a missing file no longer stops a VM's backups and its other snapshots, and neither does a merge that was cut short.
+- Two storage directories that lead to the same folder, by a link or a second mount, are refused. Each listed and deleted the other's files.
+- A storage directory can be removed with templates and ISOs in it, which stay where they are. It first had to be emptied, and on a share those are other hosts' files too.
+- Two storage directories can each hold a template or an ISO of the same name, and each action is on the one it was meant for. The page says which directory each is in.
+- Compressed backups take a fraction of the time: 5 seconds instead of 80 for 1 GB here.
+- Templates on an NFS share show a real date instead of 1 January 1970.
+- Uploads that are broken off no longer leave their data behind. An archive with no ISO in it, a file that isn't a disk image and a name that is taken are refused in words.
+- A clone, or a VM restored as a new one, gets an address of its own. Its NAT network took it for the original, whose machine ID it shares, and gave both one address. **A network made before this version does so from the next time it starts**, at the host's next restart for one.
+
+### Fixed: everything else
+
+- **A list that can't be read says so, and why, with "Try again".** It looked like an empty one, and on the Firewall tab and in Settings the next change then replaced what was really there. "Up to date" is no longer said of updates that couldn't be checked.
+- **After a host restart the dashboard is there within seconds.** It waited until libvirt had started every VM, a minute with a device passed through.
+- **A VirtPilot upgrade that fails leaves the version before it in working order**, says that it failed, and can be started again. A download that broke off left a VirtPilot that didn't start after its next restart, while the page said the upgrade had timed out and the log that it had worked. A version that runs with some of its upgrade still to do says so on the dashboard, with a **Finish upgrade** button.
+- **"Upgrade all" finishes a package upgrade that was cut short**, by a power cut for one, and so does `update.sh`. The dashboard said "Up to date" of a host with half its packages installed, and apt did nothing more on it until somebody had repaired it from the shell. Both also mount `/boot` first if it isn't: a new kernel went into the empty folder underneath, where the host can't start from it.
+- **A damaged database is named, with what to do about it, and a new one finds the VMs' disks again.** It didn't, and none of them could then be moved, downloaded or deleted with its VM.
+- **Installing and upgrading wait for Ubuntu's own updates to finish** instead of giving up over apt's lock, as a first boot often had them do.
+- DNS servers chosen for a NAT network reach its guests. A network that can't be started leaves nothing behind, which had stopped every later one. Two networks can't have the same name, and deleting one no longer fails because some other VM is being deleted at that moment.
+- An open VM page costs the host half the processor time it did, and the Devices page less than half.
+- A device or a disk detached from a running guest that hasn't let go of it is shown as such, not as gone. A VM with much memory and a device passed through has ten minutes to start, not 30 seconds.
+- Errors are answered in words and with the right status, not with the command that failed.
+- The Backups page names the host that a VM from elsewhere was backed up on, instead of calling it orphaned.
+- On a phone the charts' time labels no longer run into each other, nothing is cut off by buttons beside it, and the Backups page shows a deleted VM's name, not only that it is orphaned.
+
+### Changed
+
+- **Node.js 24.** 20 has had [no security fixes since April 2026](https://github.com/nodejs/release). New installs get 24, and an upgrade moves a host with 20 to it, for other programs that use the same package too. A host that can't fetch it stays on 20 and says so. An install with npm 12 has its database and console again.
+- **For API users:** what isn't there is answered with 404, what can't be done right now with 409, no room with 507 and storage that is away with 503, where most of it was 500. A template or an ISO of a name that is in two directories needs `?storageDirId=`, and removing a storage directory with either in it `?keepFiles=true`.
+
 ## [2.17.0] - 2026-11-02
 
 **After upgrading, press Apply rules on each VM with a firewall when you are ready.** Until then its rules stay exactly as they were: on the one NIC they were applied to, by address. The Firewall tab says so. Check them first, as Apply now puts them on every NIC, where a default of drop does what it says.

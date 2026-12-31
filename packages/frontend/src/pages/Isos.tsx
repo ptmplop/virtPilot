@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useCallback } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { Disc, Download, Pencil, Trash2, Upload, X, FolderInput } from 'lucide-react';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
@@ -9,14 +9,18 @@ import { Input } from '@/components/ui/Input';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { Spinner } from '@/components/ui/Spinner';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
-import { api } from '@/lib/api';
+import { LoadFailed } from '@/components/ui/LoadFailed';
+import { UnavailableNote } from '@/components/UnavailableNote';
+import { apiErrorMessage, failureMessage } from '@/lib/api';
+import { sourceKey } from '@/lib/sourceFile';
+import type { Iso } from '@/types';
 import {
-  useIsos, useDeleteIso, useUploadIso, useRenameIso,
-  useDownloadIsoFromUrl, useCancelIsoDownload, useMoveIso, type DownloadJob,
+  useIsos, useIsosUnavailable, useDeleteIso, useUploadIso, useRenameIso,
+  useDownloadIsoFromUrl, useCancelIsoDownload, useMoveIso,
 } from '@/hooks/useIsos';
+import { useFollowDownload } from '@/hooks/useFollowDownload';
 import { MoveDialog } from '@/components/MoveDialog';
 import { Tooltip } from '@/components/ui/Tooltip';
-import { useQueryClient } from '@tanstack/react-query';
 import { OsLogoPicker, VmLogo } from '@/components/ui/OsLogoPicker';
 import { useLogoStore } from '@/store/logoStore';
 import { osSlugFromImage } from '@/data/templateSets';
@@ -54,13 +58,8 @@ function ProgressBar({ pct, indeterminate = false }: { pct?: number; indetermina
   );
 }
 
-function InlineName({
-  filename,
-  name,
-}: {
-  filename: string;
-  name: string;
-}) {
+function InlineName({ iso }: { iso: Iso }) {
+  const { name } = iso;
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(name);
   const renameIso = useRenameIso();
@@ -73,10 +72,10 @@ function InlineName({
     const trimmed = value.trim();
     if (!trimmed || trimmed === name) { setEditing(false); setValue(name); return; }
     try {
-      await renameIso.mutateAsync({ filename, name: trimmed });
+      await renameIso.mutateAsync({ ...iso, name: trimmed });
       toast.success('Renamed');
-    } catch {
-      toast.error('Failed to rename');
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to rename'), { duration: 10_000 });
       setValue(name);
     }
     setEditing(false);
@@ -108,11 +107,12 @@ function InlineName({
 }
 
 export function IsosPage() {
-  const { data: isos, isLoading } = useIsos();
+  const { data: isos, isLoading, error, refetch } = useIsos();
+  const unavailable = useIsosUnavailable();
   const deleteIso = useDeleteIso();
   const moveIso = useMoveIso();
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [moveTarget, setMoveTarget] = useState<{ filename: string; storageDirId: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Iso | null>(null);
+  const [moveTarget, setMoveTarget] = useState<Iso | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const { isos: isoLogos, setIsoLogo } = useLogoStore();
@@ -125,7 +125,6 @@ export function IsosPage() {
     setIsoUploadPct: setUploadPct,
     setIsoUploadName: setUploadingName,
     setIsoActiveJob: setActiveJob,
-    updateIsoActiveJob: updateActiveJob,
     setIsoUploadAbort: setUploadAbort,
   } = useUploadProgressStore();
 
@@ -160,18 +159,10 @@ export function IsosPage() {
       await uploadIso.mutateAsync({ file, displayName, storageDirId: uploadStorageDirId || undefined, signal: ac.signal });
       if (logoSlug) setIsoLogo(deriveIsoFilename(file.name), logoSlug);
       toast.success(`${displayName || file.name} uploaded`);
-    } catch (err: unknown) {
-      if (ac.signal.aborted) {
-        toast.info('Upload cancelled');
-      } else {
-        // Surface the backend's message verbatim — a 409 names the exact
-        // filename already on disk, which the operator cannot guess from a
-        // generic "Upload failed".
-        toast.error(
-          (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-          'Upload failed'
-        );
-      }
+    } catch (err) {
+      if (ac.signal.aborted) toast.info('Upload cancelled');
+      // The server says why, and which name on disk is taken already.
+      else toast.error(failureMessage(`${file.name} was not uploaded`, err), { duration: 15_000 });
     } finally {
       setUploadPct(null);
       setUploadingName('');
@@ -187,7 +178,6 @@ export function IsosPage() {
   const [downloadStorageDirId, setDownloadStorageDirId] = useState('');
   const downloadFromUrl = useDownloadIsoFromUrl();
   const cancelDownload = useCancelIsoDownload();
-  const qc = useQueryClient();
 
   const resetUrlDialog = () => {
     setUrlDialogOpen(false);
@@ -209,43 +199,16 @@ export function IsosPage() {
       if (downloadLogoSlug) setIsoLogo(result.filename, downloadLogoSlug);
       resetUrlDialog();
       setActiveJob({ jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
-    } catch (err: unknown) {
-      // 409 here means the resolved filename already exists — show which one.
-      toast.error(
-        (err as { response?: { data?: { error?: string } } })?.response?.data?.error ??
-        'Failed to start download'
-      );
+    } catch (err) {
+      toast.error(apiErrorMessage(err, 'Failed to start download'), { duration: 12_000 });
     }
   };
 
-  const pollJob = useCallback(async (jobId: string) => {
-    try {
-      const { data } = await api.get<DownloadJob>(`/api/isos/download/${jobId}`);
-      updateActiveJob((prev) => prev ? { ...prev, job: data } : null);
-      if (data.status === 'done') {
-        toast.success(`${data.filename} downloaded`);
-        qc.invalidateQueries({ queryKey: ['isos'] });
-        setActiveJob(null);
-      } else if (data.status === 'error') {
-        toast.error(`Download failed: ${data.error}`);
-        setActiveJob(null);
-      } else if (data.status === 'cancelled') {
-        toast.info('Download cancelled');
-        setActiveJob(null);
-      }
-    } catch {
-      setActiveJob(null);
-    }
-  }, [qc, updateActiveJob, setActiveJob]);
-
-  useEffect(() => {
-    if (!activeJob || activeJob.job.status !== 'downloading') return;
-    const id = setInterval(() => pollJob(activeJob.jobId), 800);
-    return () => clearInterval(id);
-  }, [activeJob, pollJob]);
+  useFollowDownload('isos', activeJob, setActiveJob);
 
   const totalIsoGb = isos?.reduce((s, i) => s + i.sizeGb, 0) ?? 0;
 
+  const finishing = activeJob?.job.status === 'processing';
   const downloadPct = activeJob?.job.totalBytes
     ? Math.round((activeJob.job.bytesDownloaded / activeJob.job.totalBytes) * 100)
     : undefined;
@@ -298,17 +261,15 @@ export function IsosPage() {
           <div className="mb-2 flex items-center justify-between">
             <span className="flex items-center gap-2 text-xs font-medium text-foreground">
               <Spinner className="h-3 w-3" />
-              {activeJob.job.status === 'processing' ? 'Decompressing' : 'Downloading'} {activeJob.job.filename}
+              {finishing ? `Unpacking ${activeJob.job.filename} and putting it in its place` : `Downloading ${activeJob.job.filename}`}
             </span>
-            <div className="ml-4 flex shrink-0 items-center gap-3">
-              {activeJob.job.status !== 'processing' && (
+            {!finishing && (
+              <div className="ml-4 flex shrink-0 items-center gap-3">
                 <span className="font-mono text-xs text-muted-foreground">
                   {activeJob.job.totalBytes > 0
                     ? `${formatBytes(activeJob.job.bytesDownloaded)} / ${formatBytes(activeJob.job.totalBytes)}`
                     : formatBytes(activeJob.job.bytesDownloaded)}
                 </span>
-              )}
-              {activeJob.job.status === 'downloading' && (
                 <button
                   type="button"
                   onClick={() => cancelDownload.mutate(activeJob.jobId)}
@@ -317,26 +278,26 @@ export function IsosPage() {
                 >
                   <X size={12} />
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
-          <ProgressBar
-            pct={activeJob.job.status === 'processing' ? undefined : downloadPct}
-            indeterminate={activeJob.job.status === 'processing' || downloadPct === undefined}
-          />
+          <ProgressBar pct={downloadPct} indeterminate={finishing || downloadPct === undefined} />
         </div>
       )}
 
       {/* ISO list */}
+      <UnavailableNote reasons={unavailable} />
       <div className="panel overflow-hidden">
         {isLoading ? (
           <div className="space-y-px p-3">
             {[1, 2].map((i) => <Skeleton key={i} className="h-[60px] rounded-lg" />)}
           </div>
-        ) : !isos?.length ? (
+        ) : !isos ? (
+          <LoadFailed what="ISOs" error={error} onRetry={refetch} />
+        ) : !isos.length ? (
           <div className="flex flex-col items-center justify-center py-20 text-center">
             <Disc className="mb-3 h-5 w-5 text-muted-foreground" />
-            <p className="text-sm font-semibold text-foreground">No ISOs yet</p>
+            <p className="text-sm font-semibold text-foreground">{unavailable.length > 0 ? 'No ISOs that can be read right now' : 'No ISOs yet'}</p>
             <p className="mt-1 text-xs text-muted-foreground">
               Upload a .iso, .iso.gz or .iso.tar.gz file, or download one from a URL.
             </p>
@@ -357,11 +318,11 @@ export function IsosPage() {
             </thead>
             <tbody className="divide-y divide-border">
               {isos.map((iso) => (
-                <tr key={iso.filename} className="transition-colors hover:bg-surface/70">
+                <tr key={sourceKey(iso)} className="transition-colors hover:bg-surface/70">
                   <td className="px-5 py-3">
                     <div className="flex items-center gap-3">
                       <VmLogo slug={isoLogos[iso.filename] ?? osSlugFromImage(iso.filename)} size={24} fallbackIcon={Disc} />
-                      <InlineName filename={iso.filename} name={iso.name} />
+                      <InlineName iso={iso} />
                     </div>
                   </td>
                   <td className="hidden px-5 py-3 font-mono text-xs text-muted-foreground xl:table-cell">{iso.filename}</td>
@@ -372,7 +333,7 @@ export function IsosPage() {
                       <Tooltip label="Move to another storage directory">
                         <button
                           type="button"
-                          onClick={() => setMoveTarget({ filename: iso.filename, storageDirId: iso.storageDirId })}
+                          onClick={() => setMoveTarget(iso)}
                           aria-label={`Move ${iso.name} to another storage directory`}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                         >
@@ -382,7 +343,7 @@ export function IsosPage() {
                       <Tooltip label="Delete">
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(iso.filename)}
+                          onClick={() => setDeleteTarget(iso)}
                           aria-label={`Delete ${iso.name}`}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                         >
@@ -503,16 +464,11 @@ export function IsosPage() {
         itemLabel={moveTarget?.filename ?? ''}
         purpose="isos"
         currentStorageDirId={moveTarget?.storageDirId ?? ''}
-        notes={
-          <>
-            ISOs attached as a CDROM to any VM will block the move - the VM's domain XML has the absolute path baked in.
-            Detach the ISO from those VMs first, or leave it where it is.
-          </>
-        }
+        notes="An ISO that is in a VM's CD drive has to stay where it is. Eject it there first."
         busy={moveIso.isPending}
-        onMove={async (storageDirId) => {
+        onMove={async (to) => {
           if (!moveTarget) return;
-          await moveIso.mutateAsync({ filename: moveTarget.filename, storageDirId });
+          await moveIso.mutateAsync({ ...moveTarget, to });
         }}
       />
 
@@ -534,7 +490,7 @@ export function IsosPage() {
                   await deleteIso.mutateAsync(deleteTarget);
                   toast.success('ISO deleted');
                   setDeleteTarget(null);
-                } catch { toast.error('Failed to delete'); }
+                } catch (err) { toast.error(apiErrorMessage(err, 'Failed to delete the ISO'), { duration: 12_000 }); }
               }}
             >
               {deleteIso.isPending ? 'Deleting…' : 'Delete'}
@@ -543,7 +499,9 @@ export function IsosPage() {
         }
       >
         <p className="text-sm text-foreground">
-          Remove <span className="font-mono">{deleteTarget}</span> from the ISOs library?
+          Permanently delete <span className="font-mono">{deleteTarget?.filename}</span> from
+          "{deleteTarget?.storageDirName}"? This cannot be undone. An ISO that is in a VM's CD drive has to be ejected
+          there first.
         </p>
       </Dialog>
     </Layout>

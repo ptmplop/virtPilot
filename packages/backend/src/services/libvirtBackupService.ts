@@ -19,8 +19,12 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { virsh } from './safeExec.js';
+import { conflict } from '../lib/httpError.js';
 import { validateVmUuid, validateSnapshotName, validateDiskTarget, escapeXml } from '../lib/validate.js';
+import { fileExists } from './diskChain.js';
+import { ALL_DAY, findVm, isNoSuchVm } from './domain.js';
+import { qemuImg, virsh } from './safeExec.js';
+import { assertFileReady } from './storageDirService.js';
 import type { TraceEntry } from './traceService.js';
 
 // Checkpoint names are derived from the backup id so the mapping is recoverable
@@ -81,14 +85,16 @@ export function resetBackupSupportCache(): void {
 
 // ─── Checkpoints ──────────────────────────────────────────────────────────────
 
+/** Throws if libvirt can't say: "none" lets a restore go on over checkpoints that then keep the VM from starting. */
 export async function listCheckpointNames(vmUuid: string): Promise<string[]> {
   const uuid = validateVmUuid(vmUuid);
   try {
     const out = await virsh(['checkpoint-list', uuid, '--name'], { timeout: 20_000 });
     return out.split('\n').map((l) => l.trim()).filter(Boolean);
-  } catch {
-    // No checkpoints, or the domain is gone — both read as "none".
-    return [];
+  } catch (err) {
+    // A VM that has been deleted, and a virsh from before there were any.
+    if (isNoSuchVm(err) || /unknown command/i.test(String((err as { stderr?: unknown })?.stderr ?? ''))) return [];
+    throw err;
   }
 }
 
@@ -97,57 +103,63 @@ export async function checkpointExists(vmUuid: string, name: string): Promise<bo
   return names.includes(name);
 }
 
-// Deleting a checkpoint merges its bitmap into the parent's, so the remaining
-// chain stays valid — dropping a mid-chain checkpoint does not invalidate the
-// incrementals either side of it.
+/**
+ * Deletes a checkpoint of a running VM. What it kept track of goes to the one before it, so the
+ * incrementals either side of it stay good. One whose bitmap is gone, after a power cut or with the
+ * image it was in, is no more than a record.
+ */
 export async function deleteCheckpoint(vmUuid: string, name: string, trace?: TraceEntry[]): Promise<void> {
-  const uuid = validateVmUuid(vmUuid);
-  const chk = validateSnapshotName(name);
-  await virsh(['checkpoint-delete', uuid, chk], { timeout: 60_000, trace });
+  const args = ['checkpoint-delete', validateVmUuid(vmUuid), validateSnapshotName(name)];
+  await virsh(args, { timeout: 60_000, trace }).catch(async (err: unknown) => {
+    if (!/bitmap '.*' not found/i.test(String((err as { stderr?: unknown })?.stderr ?? ''))) throw err;
+    await virsh([...args, '--metadata'], { timeout: 30_000, trace });
+  });
 }
 
 /**
- * Removes every checkpoint VirtPilot owns for a VM.
- *
- * Must be called before anything replaces a disk image underneath libvirt.
- * A checkpoint's dirty bitmap lives *inside* the qcow2, so once the image is
- * swapped the bitmap is gone but libvirt still believes in it — after which the
- * checkpoint cannot be deleted and qemu refuses to open the disk at all
- * ("Failed to get write lock"), leaving the VM unbootable.
- *
- * Falls back to dropping just the metadata, which is the only thing that works
- * once the bitmap has already gone missing.
+ * About how much some of a VM's disks have changed by since a checkpoint, in bytes, from what
+ * `virsh checkpoint-dumpxml --size` says of it.
  */
-export async function clearVirtpilotCheckpoints(vmUuid: string): Promise<string[]> {
-  const cleared: string[] = [];
-  for (const name of (await listCheckpointNames(vmUuid)).filter(isVirtpilotCheckpoint)) {
-    try {
-      await deleteCheckpoint(vmUuid, name);
-      cleared.push(name);
-    } catch {
-      try {
-        await deleteCheckpointMetadataOnly(vmUuid, name);
-        cleared.push(name);
-      } catch (err) {
-        console.warn(`[backup] Could not clear checkpoint ${name} for ${vmUuid}: ${String(err)}`);
-      }
+export function bytesChanged(checkpointXml: string, targets: readonly string[]): number {
+  let bytes = 0;
+  for (const [, attributes] of checkpointXml.matchAll(/<disk\b([^>]*)>/g)) {
+    const of = (name: string) => attributes.match(new RegExp(`\\b${name}=['"]([^'"]*)['"]`))?.[1];
+    if (targets.includes(of('name') ?? '')) bytes += Number(of('size')) || 0;
+  }
+  return bytes;
+}
+
+/** The size of an incremental, before it is made. 0 if libvirt can't say: then it is for the backup to find out. */
+export async function changedSince(vmUuid: string, checkpoint: string, targets: readonly string[]): Promise<number> {
+  const args = ['checkpoint-dumpxml', validateVmUuid(vmUuid), validateSnapshotName(checkpoint), '--size', '--no-domain'];
+  return virsh(args, { timeout: 60_000 }).then((xml) => bytesChanged(xml, targets), () => 0);
+}
+
+/** What VirtPilot's backups left in an image to keep track of changes with. */
+async function trackersIn(image: string): Promise<string[]> {
+  const info = JSON.parse(await qemuImg(['info', '-f', 'qcow2', '--output=json', image], { timeout: 60_000 })) as { 'format-specific'?: { data?: { bitmaps?: Array<{ name: string }> } } };
+  return (info['format-specific']?.data?.bitmaps ?? []).map(({ name }) => name).filter(isVirtpilotCheckpoint);
+}
+
+/**
+ * Stops keeping track of what a VM that is off changes in its disks, so that its next backup is a
+ * full one. For what QEMU or libvirt won't do while they are tracked, and for what puts something
+ * else in an image behind their back. Found in the images themselves, as a power cut leaves them
+ * there without a checkpoint. Says whether there was anything to stop.
+ */
+export async function stopTracking(vmUuid: string, images: Iterable<string>): Promise<boolean> {
+  const names = (await listCheckpointNames(vmUuid)).filter(isVirtpilotCheckpoint);
+  for (const name of names) await virsh(['checkpoint-delete', vmUuid, name, '--metadata'], { timeout: 30_000 });
+  let found = names.length > 0;
+  for (const image of new Set(images)) {
+    await assertFileReady(image);
+    if (!await fileExists(image)) continue;
+    for (const name of await trackersIn(image)) {
+      await qemuImg(['bitmap', '--remove', '-f', 'qcow2', image, name], { timeout: 60_000 });
+      found = true;
     }
   }
-  return cleared;
-}
-
-/** True when any checkpoint exists — libvirt blocks all block operations then. */
-export async function hasAnyCheckpoint(vmUuid: string): Promise<boolean> {
-  return (await listCheckpointNames(vmUuid)).length > 0;
-}
-
-// Drops the checkpoint's libvirt record but leaves the qcow2 bitmap in place.
-// The fallback for a domain whose disks libvirt can no longer reach (deleted
-// storage), where a full delete would fail and leave the record orphaned.
-export async function deleteCheckpointMetadataOnly(vmUuid: string, name: string): Promise<void> {
-  const uuid = validateVmUuid(vmUuid);
-  const chk = validateSnapshotName(name);
-  await virsh(['checkpoint-delete', uuid, chk, '--metadata'], { timeout: 30_000 });
+  return found;
 }
 
 // ─── Push-mode backup ─────────────────────────────────────────────────────────
@@ -181,7 +193,6 @@ export interface PushBackupOptions {
    * "Permission denied" on a backup that reported success.
    */
   reuseExternal?: boolean;
-  timeoutMs?: number;
   trace?: TraceEntry[];
 }
 
@@ -224,9 +235,26 @@ async function writeTempXml(content: string, label: string): Promise<string> {
   return file;
 }
 
-function parseJobField(out: string, field: string): string {
-  const line = out.split('\n').find((l) => l.trim().startsWith(`${field}:`));
-  return line?.slice(line.indexOf(':') + 1).trim() ?? '';
+/** One line of `virsh domjobinfo`, such as "Job type:  Completed". */
+const jobField = (out: string, field: string): string => out.split('\n').find((l) => l.trim().startsWith(`${field}:`))?.split(':').slice(1).join(':').trim() ?? '';
+
+/** Whether a VM has a job running, from what `virsh domjobinfo` says of it. */
+export const hasJob = (out: string): boolean => !['', 'none'].includes(jobField(out, 'Job type').toLowerCase());
+
+/**
+ * How a backup job ended, from `virsh domjobinfo --completed`: null if all of it was copied, or what
+ * is wrong. Its files were there before it began, so nothing else can tell. One cancelled half way
+ * looks like a good backup otherwise.
+ */
+export function whyNotCopied(completed: string): string | null {
+  const [operation, type] = [jobField(completed, 'Operation'), jobField(completed, 'Job type')];
+  if (operation === 'Backup' && type === 'Completed') return null;
+  if (operation === 'Backup' && type === 'Cancelled') return 'The backup job was cancelled before it was done.';
+  if (operation === 'Backup' && type === 'Failed') {
+    const why = jobField(completed, 'Error message');
+    return `The backup job failed${why ? `: ${why}` : ', and libvirt did not say why'}.`;
+  }
+  return 'libvirt can no longer say whether the backup job got to its end.';
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -266,54 +294,62 @@ ${diskBackupXml(opts.disks, opts.excludeTargets)}
   }
 }
 
-/**
- * Polls until the domain has no running job, then confirms the completed job
- * was a successful Backup. Aborts the job and throws on timeout, so a wedged
- * block job can never leave a half-written image looking like a good backup.
- */
-export async function waitForBackupJob(vmUuid: string, timeoutMs = 6 * 60 * 60_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  // Ramp the poll interval: backups of a small disk finish in seconds, while a
-  // multi-hundred-GB disk runs for an hour and does not need second-by-second
-  // attention (each poll is a virsh fork).
-  let intervalMs = 1_000;
+/** Ends a VM's job and waits until it has, as what it was writing to is deleted next. */
+async function endJob(vmUuid: string): Promise<void> {
+  await virsh(['domjobabort', vmUuid], { timeout: 30_000 }).catch(() => {});
+  for (let i = 0; i < 10; i++) {
+    const out = await virsh(['domjobinfo', vmUuid], { timeout: 20_000 }).catch(() => '');
+    if (!hasJob(out)) return;
+    await sleep(1_000);
+  }
+}
 
+/** Waits for a backup job, and throws unless every byte was copied. */
+export async function waitForBackupJob(vmUuid: string): Promise<void> {
+  const deadline = Date.now() + ALL_DAY;
+  // A small disk is done in seconds, and one that takes an hour needn't be asked about every second.
+  let pause = 1_000;
+  let silences = 0;
   for (;;) {
-    let out: string;
-    try {
-      out = await virsh(['domjobinfo', vmUuid], { timeout: 20_000 });
-    } catch (err) {
-      // The domain disappearing mid-job (operator destroyed it) is a genuine
-      // backup failure, not something to keep polling through.
-      throw new Error(`Lost track of the backup job: ${String(err)}`);
+    const out = await virsh(['domjobinfo', vmUuid], { timeout: 20_000 }).catch(async (err: unknown) => {
+      const vm = await findVm(vmUuid).catch(() => undefined);
+      if (vm === null || vm?.status === 'stopped') throw conflict('The VM was shut down while its disks were being copied, so the copy was thrown away.', err);
+      // libvirt restarts for an update, and the job goes on without it.
+      if (++silences < 20) return null;
+      throw err;
+    });
+    if (out !== null) {
+      silences = 0;
+      if (!hasJob(out)) break;
     }
-
-    const jobType = parseJobField(out, 'Job type');
-    if (!jobType || jobType.toLowerCase() === 'none') break;
-
     if (Date.now() > deadline) {
-      await virsh(['domjobabort', vmUuid], { timeout: 30_000 }).catch(() => {});
-      throw new Error(`Backup job did not finish within ${Math.round(timeoutMs / 60_000)} minutes - aborted`);
+      await endJob(vmUuid);
+      throw conflict('The backup job was not done after a day, so it was stopped.');
     }
-    await sleep(intervalMs);
-    intervalMs = Math.min(intervalMs * 2, 15_000);
+    await sleep(pause);
+    pause = Math.min(pause * 2, 15_000);
   }
+  // Kept, so that somebody at a terminal can still ask as well.
+  const problem = whyNotCopied(await virsh(['domjobinfo', vmUuid, '--completed', '--keep-completed', '--anystats'], { timeout: 20_000 }));
+  if (problem) throw new Error(problem);
+}
 
-  // `--keep-completed` leaves the stats readable so a retry (or an operator
-  // running virsh by hand) can still see what happened.
-  const completed = await virsh(
-    ['domjobinfo', vmUuid, '--completed', '--keep-completed', '--anystats'],
-    { timeout: 20_000 },
-  ).catch(() => '');
-
-  const operation = parseJobField(completed, 'Operation');
-  const jobType = parseJobField(completed, 'Job type');
-
-  // Only a job we can positively identify as a *failed* Backup is an error.
-  // An empty or unrecognised readout means libvirt discarded the stats (a
-  // concurrent reader, or a restart) — the caller validates the output files
-  // regardless, so guessing "failed" here would reject good backups.
-  if (operation === 'Backup' && /failed/i.test(jobType)) {
-    throw new Error(`libvirt reported the backup job failed (${completed.split('\n')[0] ?? 'no detail'})`);
+/**
+ * Sets a VM going again that a failed backup paused. What the guest is about to overwrite is copied to
+ * the backup first, and if there is no room for it there, QEMU takes the VM's own disk to be full
+ * (measured on 8.2). It does so a moment after the job has ended, so this looks more than once.
+ */
+export async function resumeAfterBackup(vmUuid: string): Promise<void> {
+  for (let looks = 0; looks < 4; looks++) {
+    if (looks > 0) await sleep(500);
+    const state = await virsh(['domstate', vmUuid, '--reason'], { timeout: 20_000 }).catch(() => '');
+    if (/^paused \(I\/O error\)/i.test(state.trim())) await virsh(['resume', vmUuid], { timeout: 30_000 }).catch(() => {});
   }
+}
+
+/** After a job that failed: whether the VM is still there to be copied another way. Ends what is left of the job first. */
+export async function canCopyAgain(vmUuid: string): Promise<boolean> {
+  await endJob(vmUuid);
+  const out = await virsh(['domjobinfo', vmUuid], { timeout: 20_000 }).catch(() => null);
+  return out !== null && !hasJob(out);
 }

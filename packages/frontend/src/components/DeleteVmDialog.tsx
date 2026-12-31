@@ -1,17 +1,42 @@
+import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import { StorageAwayNote } from '@/components/StorageAwayNote';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
+import { useDeleteVm } from '@/hooks/useVms';
+import { apiErrorMessage, isStorageAway } from '@/lib/api';
 
 // Deleting a VM always asks the same question, from the list or from the VM's own page:
 // undefine it, and keep or delete its disk images.
 export function DeleteVmDialog({
-  open, vmName, isPending, onClose, onConfirm,
+  open, vmUuid, vmName, onClose, onDeleted,
 }: {
   open: boolean;
+  vmUuid: string;
   vmName: string;
-  isPending: boolean;
   onClose: () => void;
-  onConfirm: (deleteStorage: boolean) => void;
+  onDeleted?: () => void;
 }) {
+  const deleteVm = useDeleteVm();
+  const isPending = deleteVm.isPending;
+  // What was asked for when the server said that the storage is away, and its words for that.
+  const [away, setAway] = useState<{ reason: string; deleteStorage: boolean } | null>(null);
+  useEffect(() => { if (!open) setAway(null); }, [open]);
+
+  const run = async (deleteStorage: boolean, forget = false) => {
+    try {
+      const { warning } = await deleteVm.mutateAsync({ uuid: vmUuid, deleteStorage, ...(forget ? { forget } : {}) });
+      if (warning) toast.warning(warning, { duration: 15_000 });
+      else toast.success(`${vmName} deleted`);
+      onClose();
+      onDeleted?.();
+    } catch (err) {
+      const reason = apiErrorMessage(err, 'Failed to delete VM');
+      if (isStorageAway(err)) setAway({ reason, deleteStorage });
+      else toast.error(reason, { duration: 10_000 });
+    }
+  };
+
   return (
     <Dialog
       open={open}
@@ -23,18 +48,34 @@ export function DeleteVmDialog({
           <Button variant="secondary" size="sm" onClick={onClose} disabled={isPending}>
             Cancel
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => onConfirm(false)} disabled={isPending}>
-            Delete (keep storage)
-          </Button>
-          <Button variant="danger" size="sm" onClick={() => onConfirm(true)} disabled={isPending}>
-            {isPending ? 'Deleting…' : 'Delete + storage'}
-          </Button>
+          {away ? (
+            <>
+              <Button variant="secondary" size="sm" onClick={() => run(away.deleteStorage)} disabled={isPending}>
+                Try again
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => run(true, true)} disabled={isPending}>
+                {isPending ? 'Deleting…' : 'Delete anyway'}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button variant="secondary" size="sm" onClick={() => run(false)} disabled={isPending}>
+                Delete (keep storage)
+              </Button>
+              <Button variant="danger" size="sm" onClick={() => run(true)} disabled={isPending}>
+                {isPending ? 'Deleting…' : 'Delete + storage'}
+              </Button>
+            </>
+          )}
         </>
       }
     >
-      <p className="text-[13.5px] text-foreground">
-        The VM will be stopped and removed. Choose whether to also delete its disk images.
-      </p>
+      {away ? <StorageAwayNote reason={away.reason} what="the VM" /> : (
+        <p className="text-[13.5px] text-foreground">
+          The VM will be stopped and removed. Choose whether to also delete its disk images. Disks that are kept are
+          listed on the Storage page. Its backups stay on the Backups page until they expire.
+        </p>
+      )}
     </Dialog>
   );
 }

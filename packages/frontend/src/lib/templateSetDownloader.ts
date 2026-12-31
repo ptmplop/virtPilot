@@ -16,28 +16,20 @@
 //      b. Skip if filename already exists on disk (count as succeeded).
 //      c. POST /api/templates/download to start a backend job.
 //      d. Pre-assign the OS logo for the resulting filename.
-//      e. Poll GET /api/templates/download/:jobId until status leaves
-//         'downloading' or the user cancels (in which case DELETE the job).
+//      e. Poll GET /api/templates/download/:jobId until it is done, fails, or
+//         the user cancels (in which case DELETE the job).
 //      f. Update succeeded/failed counters in the store.
 //      g. Invalidate the templates query so the table updates as files land.
 //   3. On finish (natural or cancelled), clear the bulk state and emit a
 //      summary toast.
 
 import { toast } from 'sonner';
-import { api } from '@/lib/api';
+import { api, apiErrorMessage } from '@/lib/api';
 import { queryClient } from '@/main';
 import { TEMPLATE_SET, type TemplateSetItem } from '@/data/templateSets';
 import { useUploadProgressStore } from '@/store/uploadProgressStore';
 import { useLogoStore } from '@/store/logoStore';
-import type { Template } from '@/types';
-
-interface DownloadJobResponse {
-  filename: string;
-  bytesDownloaded: number;
-  totalBytes: number;
-  status: 'downloading' | 'done' | 'error' | 'cancelled';
-  error?: string;
-}
+import type { DownloadJob, Template } from '@/types';
 
 const POLL_INTERVAL_MS = 800;
 // Per-item retry policy for transient failures (TLS handshake blip, mirror
@@ -241,10 +233,10 @@ async function downloadOne(item: TemplateSetItem): Promise<ItemResult> {
     // filename snapshot catches most of these; this covers the cases it
     // can't (listing failed, or a file landed mid-run).
     if (isConflict(err)) return { ok: true };
-    return { ok: false, error: extractApiError(err, 'failed to start download') };
+    return { ok: false, error: apiErrorMessage(err, 'failed to start download') };
   }
 
-  // Poll until this job leaves 'downloading'. Bypasses the single-job
+  // Poll until this job is done with. Bypasses the single-job
   // activeJob store so the existing manual "From URL" UI stays free for
   // an unrelated download started in parallel.
   while (true) {
@@ -253,7 +245,7 @@ async function downloadOne(item: TemplateSetItem): Promise<ItemResult> {
       return { ok: false, error: 'cancelled', cancelled: true };
     }
     try {
-      const { data: job } = await api.get<DownloadJobResponse>(`/api/templates/download/${jobId}`);
+      const { data: job } = await api.get<DownloadJob>(`/api/templates/download/${jobId}`);
       useUploadProgressStore.getState().updateTemplateBulk((b) => b ? { ...b, job } : null);
       if (job.status === 'done') return { ok: true };
       if (job.status === 'error') return { ok: false, error: job.error ?? 'download failed' };
@@ -261,7 +253,7 @@ async function downloadOne(item: TemplateSetItem): Promise<ItemResult> {
     } catch (err: unknown) {
       // Includes 404 if the backend was restarted mid-download and dropped
       // the in-memory job map.
-      return { ok: false, error: extractApiError(err, 'lost contact with backend mid-download') };
+      return { ok: false, error: apiErrorMessage(err, 'lost contact with backend mid-download') };
     }
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
@@ -270,12 +262,4 @@ async function downloadOne(item: TemplateSetItem): Promise<ItemResult> {
 function isConflict(err: unknown): boolean {
   return !!err && typeof err === 'object'
     && (err as { response?: { status?: number } }).response?.status === 409;
-}
-
-function extractApiError(err: unknown, fallback: string): string {
-  if (err && typeof err === 'object') {
-    const e = err as { response?: { data?: { error?: string } }; message?: string };
-    return e.response?.data?.error ?? e.message ?? fallback;
-  }
-  return fallback;
 }

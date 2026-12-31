@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import { natNetworkXml, parseDnsServers, parseHostRoutes, parseNetworkTitle, routeInTheWay, withClientIdsIgnored } from './natNetwork.js';
+
+const base = { libvirtName: 'virtpilot-1a2b3c4d', bridge: 'vp1', gateway: '10.0.2.1', prefix: 24, start: '10.0.2.2', end: '10.0.2.254', dns: [], ignoreClientIds: true };
+
+describe('natNetworkXml', () => {
+  it('tells dnsmasq to know VMs by their NICs', () => {
+    const xml = natNetworkXml(base);
+    expect(xml).toContain("xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'");
+    expect(xml).toContain("<dnsmasq:option value='dhcp-ignore-clid'/>");
+    expect(xml.trim().endsWith('</network>')).toBe(true);
+  });
+
+  it('leaves the option out for a dnsmasq that does not know it', () => {
+    expect(natNetworkXml({ ...base, ignoreClientIds: false })).not.toContain('dnsmasq');
+  });
+
+  it('sends questions to the servers given, and only then', () => {
+    expect(natNetworkXml(base)).not.toContain('<dns>');
+    const xml = natNetworkXml({ ...base, dns: ['9.9.9.9', '2620:fe::fe'] });
+    expect(xml).toContain("<forwarder addr='9.9.9.9'/>");
+    expect(xml).toContain("<forwarder addr='2620:fe::fe'/>");
+    // libvirt's schema wants <dns> ahead of <ip>.
+    expect(xml.indexOf('<dns>')).toBeLessThan(xml.indexOf('<ip '));
+  });
+});
+
+describe('withClientIdsIgnored', () => {
+  const saved = `<network connections='3'>
+  <name>virtpilot-1a2b3c4d</name>
+  <uuid>9d1576f3-ee89-436d-ab1f-6815f23266ab</uuid>
+  <ip address='10.0.1.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='10.0.1.2' end='10.0.1.254'/>
+      <host mac='52:54:00:00:00:01' ip='10.0.1.9'/>
+    </dhcp>
+  </ip>
+</network>
+`;
+  it('changes nothing else about a network that is there already', () => {
+    const next = withClientIdsIgnored(saved)!;
+    expect(next).toContain('<uuid>9d1576f3-ee89-436d-ab1f-6815f23266ab</uuid>');
+    expect(next).toContain("<host mac='52:54:00:00:00:01' ip='10.0.1.9'/>");
+    expect(next).toContain("connections='3'>");
+    expect(next.match(/dhcp-ignore-clid/g)).toHaveLength(1);
+  });
+
+  it('has nothing to do the second time, or without DHCP', () => {
+    expect(withClientIdsIgnored(withClientIdsIgnored(saved)!)).toBeNull();
+    expect(withClientIdsIgnored("<network><name>x</name><bridge name='vpbr7'/></network>")).toBeNull();
+  });
+
+  it('keeps options added by hand', () => {
+    const own = saved
+      .replace("<network connections='3'>", "<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>")
+      .replace('</network>', "  <dnsmasq:options>\n    <dnsmasq:option value='log-dhcp'/>\n  </dnsmasq:options>\n</network>");
+    const next = withClientIdsIgnored(own)!;
+    expect(next).toContain("value='log-dhcp'");
+    expect(next).toContain("value='dhcp-ignore-clid'");
+    expect(next.match(/xmlns:dnsmasq/g)).toHaveLength(1);
+    expect(next.match(/<dnsmasq:options>/g)).toHaveLength(1);
+  });
+});
+
+describe('parseDnsServers', () => {
+  it('takes a list or text, and nothing', () => {
+    expect(parseDnsServers(undefined)).toEqual([]);
+    expect(parseDnsServers('')).toEqual([]);
+    expect(parseDnsServers(['8.8.8.8', ' 8.8.8.8 ', ''])).toEqual(['8.8.8.8']);
+    expect(parseDnsServers('9.9.9.9, 1.1.1.1')).toEqual(['9.9.9.9', '1.1.1.1']);
+  });
+  it('refuses what is no address', () => {
+    expect(() => parseDnsServers(['x'])).toThrow(/must be an IP address/);
+    expect(() => parseDnsServers(['8.8.8.999'])).toThrow();
+    expect(() => parseDnsServers({})).toThrow();
+    expect(() => parseDnsServers([8])).toThrow();
+    expect(() => parseDnsServers(["1.1.1.1'/><x"])).toThrow();
+  });
+});
+
+describe('parseNetworkTitle', () => {
+  it('allows spaces, as names always have', () => {
+    expect(parseNetworkTitle('  Office LAN ')).toBe('Office LAN');
+  });
+  it('refuses nothing, too much and control characters', () => {
+    for (const bad of ['', '   ', 'x'.repeat(64), 'a\nb', 7, undefined]) expect(() => parseNetworkTitle(bad)).toThrow(/network name/);
+  });
+});
+
+const ROUTES = parseHostRoutes(JSON.stringify([
+  { dst: 'default', gateway: '203.0.113.65', dev: 'eth0' },
+  { dst: '10.0.0.0/8', gateway: '10.7.0.1', dev: 'eth1' },
+  { dst: '10.7.0.0/24', dev: 'eth1' },
+  { dst: '10.0.1.0/24', dev: 'vp0' },
+  { dst: '100.64.0.7', dev: 'tailscale0' },
+  { dst: '172.20.0.0/16', nexthops: [{ gateway: '10.7.0.2', dev: 'eth1' }, { gateway: '10.7.0.3', dev: 'eth1' }] },
+  { type: 'blackhole', dst: '192.168.99.0/26' },
+]));
+
+describe('parseHostRoutes', () => {
+  it('reads networks, single hosts and routers', () => {
+    expect(ROUTES).toContainEqual({ cidr: '10.7.0.0/24', dev: 'eth1', direct: true });
+    expect(ROUTES).toContainEqual({ cidr: '100.64.0.7/32', dev: 'tailscale0', direct: true });
+    expect(ROUTES).toContainEqual({ cidr: '10.0.0.0/8', dev: 'eth1', direct: false });
+    expect(ROUTES).toContainEqual({ cidr: '203.0.113.65/32', dev: 'eth0', direct: true });
+    expect(ROUTES).toContainEqual({ cidr: '172.20.0.0/16', dev: '', direct: false });
+    expect(ROUTES).toContainEqual({ cidr: '10.7.0.3/32', dev: '', direct: true });
+  });
+  it('reads junk as nothing', () => {
+    expect(parseHostRoutes('')).toEqual([]);
+    expect(parseHostRoutes('{')).toEqual([]);
+    expect(parseHostRoutes('{}')).toEqual([]);
+  });
+});
+
+describe('routeInTheWay', () => {
+  it('keeps a network off the ones the host is on, whichever is the larger', () => {
+    expect(routeInTheWay('10.7.0.0/24', ROUTES)?.dev).toBe('eth1');
+    expect(routeInTheWay('10.7.0.128/25', ROUTES)?.dev).toBe('eth1');
+    expect(routeInTheWay('10.7.0.0/16', ROUTES)?.dev).toBe('eth1');
+  });
+  it('keeps it off a router and off somewhere the host has a route to', () => {
+    expect(routeInTheWay('203.0.113.64/28', ROUTES)?.cidr).toBe('203.0.113.65/32');
+    expect(routeInTheWay('192.168.99.0/24', ROUTES)?.cidr).toBe('192.168.99.0/26');
+    expect(routeInTheWay('172.16.0.0/12', ROUTES)?.cidr).toBe('172.20.0.0/16');
+  });
+  it('lets one be carved out of a wider network behind a router', () => {
+    expect(routeInTheWay('10.0.2.0/24', ROUTES)).toBeNull();
+    expect(routeInTheWay('172.20.5.0/24', ROUTES)).toBeNull();
+  });
+  it('has nothing against an address range nobody uses', () => {
+    expect(routeInTheWay('192.168.150.0/24', ROUTES)).toBeNull();
+    expect(routeInTheWay('10.0.2.0/24', [])).toBeNull();
+  });
+});

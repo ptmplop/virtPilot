@@ -7,19 +7,12 @@ import { listVmMetas } from '../services/vmMetaService.js';
 import { isManagedBridge, readBridgeRuntime } from '../services/bridgeService.js';
 import { readVxlanRuntime, type VxlanRuntime } from '../services/vxlanService.js';
 import { parseDhcpLeases } from '../lib/vmAddresses.js';
-import { VXLAN_DEFAULT_PORT, VxlanInputError } from '../lib/vxlan.js';
+import { VXLAN_DEFAULT_PORT } from '../lib/vxlan.js';
 import { validateIpv4, ValidationError } from '../lib/validate.js';
 import { virsh } from '../services/safeExec.js';
+import { failureOf, sendFailure } from '../lib/httpError.js';
 
 export const networksRouter = Router();
-
-// A failure worded for the operator goes out as it stands, under its own status.
-function failure(err: unknown): { status: number; error: string } {
-  if (err instanceof networkService.NetworkError) return { status: err.status, error: err.message };
-  if (err instanceof VxlanInputError) return { status: 400, error: err.message };
-  if (err instanceof ValidationError) return { status: 400, error: err.message };
-  return { status: 500, error: String(err) };
-}
 
 // ─── VXLAN ────────────────────────────────────────────────────────────────────
 // Above the /:id routes: "vxlan" is not a network ID.
@@ -30,7 +23,7 @@ networksRouter.get('/vxlan/ids', async (_req, res) => {
   try {
     res.json(await networkService.listVxlanIds());
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -68,7 +61,7 @@ networksRouter.get('/vxlan/status', async (_req, res) => {
     }
     res.json({ status });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -81,7 +74,7 @@ networksRouter.get('/bridge/status', async (_req, res) => {
     const runtime = await readBridgeRuntime((await networkService.listNetworks()).filter(isManagedBridge));
     res.json({ status: Object.fromEntries(runtime) });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -99,7 +92,7 @@ networksRouter.get('/connected', async (_req, res) => {
       })),
     });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -121,7 +114,7 @@ networksRouter.put('/:id/peers', async (req, res) => {
     });
     res.json({ network });
   } catch (err: unknown) {
-    const { status, error } = failure(err);
+    const { status, error } = failureOf(err);
     void logService.appendLog({ type: 'network.vxlan.peers', subject: id, status: 'error', output: error, durationMs: Date.now() - start });
     res.status(status).json({ error });
   }
@@ -132,7 +125,7 @@ networksRouter.get('/', async (_req, res) => {
     const networks = await networkService.listNetworks();
     res.json({ networks });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -143,7 +136,7 @@ networksRouter.get('/:id', async (req, res) => {
     const ips = await networkService.getNetworkIpStatus(req.params.id);
     res.json({ network, ips });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -210,7 +203,7 @@ networksRouter.post('/', async (req, res) => {
 
     res.status(201).json({ network });
   } catch (err: unknown) {
-    const { status, error } = failure(err);
+    const { status, error } = failureOf(err);
     void logService.appendLog({
       type: 'network.create',
       subject: (req.body as { name?: string }).name ?? 'unknown',
@@ -237,7 +230,7 @@ networksRouter.delete('/:id', async (req, res) => {
     });
     res.json({ ok: true });
   } catch (err: unknown) {
-    const { status, error } = failure(err);
+    const { status, error } = failureOf(err);
     void logService.appendLog({ type: 'network.delete', subject: id, status: 'error', output: error, durationMs: Date.now() - start });
     res.status(status).json({ error });
   }
@@ -250,7 +243,7 @@ networksRouter.get('/:id/port-forwards', async (req, res) => {
     const forwards = await portForwardService.listPortForwards(req.params.id);
     res.json({ forwards });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -288,11 +281,10 @@ networksRouter.post('/:id/port-forwards', async (req, res) => {
       type: 'network.port-forward.create',
       subject: (req.body as { vmUuid?: string }).vmUuid ?? 'unknown',
       status: 'error',
-      output: String(err),
+      output: failureOf(err).error,
       durationMs: Date.now() - start,
     });
-    const { status, error } = failure(err);
-    res.status(status).json({ error });
+    sendFailure(res, err);
   }
 });
 
@@ -313,9 +305,8 @@ networksRouter.patch('/:id/port-forwards/:forwardId', async (req, res) => {
     });
     res.json({ forward });
   } catch (err: unknown) {
-    void logService.appendLog({ type: 'network.port-forward.update', subject: forwardId, status: 'error', output: String(err), durationMs: Date.now() - start });
-    const { status, error } = failure(err);
-    res.status(status).json({ error });
+    void logService.appendLog({ type: 'network.port-forward.update', subject: forwardId, status: 'error', output: failureOf(err).error, durationMs: Date.now() - start });
+    sendFailure(res, err);
   }
 });
 
@@ -327,8 +318,8 @@ networksRouter.delete('/:id/port-forwards/:forwardId', async (req, res) => {
     void logService.appendLog({ type: 'network.port-forward.delete', subject: forwardId, status: 'success', durationMs: Date.now() - start });
     res.json({ ok: true });
   } catch (err: unknown) {
-    void logService.appendLog({ type: 'network.port-forward.delete', subject: forwardId, status: 'error', output: String(err), durationMs: Date.now() - start });
-    res.status(500).json({ error: String(err) });
+    void logService.appendLog({ type: 'network.port-forward.delete', subject: forwardId, status: 'error', output: failureOf(err).error, durationMs: Date.now() - start });
+    sendFailure(res, err);
   }
 });
 
@@ -339,7 +330,6 @@ networksRouter.post('/:id/reserve', async (req, res) => {
     const ip = await portForwardService.reserveVmIp(req.params.id, vmUuid, mac);
     res.json({ ip });
   } catch (err: unknown) {
-    const { status, error } = failure(err);
-    res.status(status).json({ error });
+    sendFailure(res, err);
   }
 });

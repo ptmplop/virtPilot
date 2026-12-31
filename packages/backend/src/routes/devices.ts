@@ -1,20 +1,15 @@
-import { Router, type Response } from 'express';
+import { Router } from 'express';
 import { VERSION } from '../config.js';
 import * as deviceService from '../services/deviceService.js';
-import { DeviceError } from '../services/deviceService.js';
 import { getHostFacts } from '../services/hostScan.js';
 import * as logService from '../services/logService.js';
 import { formatTrace, type TraceEntry } from '../services/traceService.js';
 import { buildPassthroughReport } from '../lib/passthroughReport.js';
+import { sendFailure } from '../lib/httpError.js';
 
 export const devicesRouter = Router();
 
 const DEVICE_ID_RE = /^(?:pci_[0-9a-f]{4}_[0-9a-f]{2}_[0-9a-f]{2}_[0-7]|usb_\d{1,3}-\d{1,3}(?:\.\d{1,3}){0,6})$/;
-
-export function sendDeviceError(res: Response, err: unknown) {
-  if (err instanceof DeviceError) return res.status(err.status).json({ error: err.message });
-  return res.status(500).json({ error: String(err) });
-}
 
 // GET /api/devices: what this host can pass through, what it can't and why,
 // and whether passthrough works here at all. ?refresh=1 skips the 3 s cache.
@@ -22,7 +17,7 @@ devicesRouter.get('/', async (req, res) => {
   try {
     res.json(await deviceService.getDeviceInventory(req.query.refresh === '1'));
   } catch (err) {
-    sendDeviceError(res, err);
+    sendFailure(res, err);
   }
 });
 
@@ -33,7 +28,7 @@ devicesRouter.get('/report', async (_req, res) => {
     const [inventory, facts] = await Promise.all([deviceService.getDeviceInventory(true), getHostFacts()]);
     res.type('text/plain').send(buildPassthroughReport(inventory, facts, VERSION));
   } catch (err) {
-    sendDeviceError(res, err);
+    sendFailure(res, err);
   }
 });
 
@@ -51,7 +46,7 @@ devicesRouter.post('/:id/keep', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     void logService.appendLog({ type: keep ? 'host.device.keep' : 'host.device.release', subject: id, status: 'error', output: err instanceof Error ? err.message : String(err), durationMs: Date.now() - start });
-    sendDeviceError(res, err);
+    sendFailure(res, err);
   }
 });
 
@@ -69,6 +64,6 @@ devicesRouter.post('/:id/virtual-functions', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     void logService.appendLog({ type: 'host.device.vfs', subject: id, status: 'error', output: err instanceof Error ? err.message : String(err), durationMs: Date.now() - start });
-    sendDeviceError(res, err);
+    sendFailure(res, err);
   }
 });

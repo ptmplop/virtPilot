@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import * as storageDirService from '../services/storageDirService.js';
-import { ValidationError } from '../lib/validate.js';
+import { sendFailure } from '../lib/httpError.js';
 
 export const storageRouter = Router();
 
@@ -18,7 +18,7 @@ storageRouter.get('/dirs', async (_req, res) => {
     );
     res.json({ dirs: withUsage });
   } catch (err: unknown) {
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
@@ -41,38 +41,30 @@ storageRouter.post('/dirs', async (req, res) => {
     });
     res.json(result);
   } catch (err: unknown) {
-    if (err instanceof ValidationError) {
-      return res.status(400).json({ error: err.message });
-    }
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
 storageRouter.patch('/dirs/:id', async (req, res) => {
   try {
-    const { name, purposes, setDefault } = req.body as {
+    const { name, purposes, setDefault, withoutMount } = req.body as {
       name?: string;
       purposes?: storageDirService.StorageDirPurpose[];
       setDefault?: SetDefaultBody;
+      withoutMount?: boolean;
     };
-    const dir = await storageDirService.updateDir(req.params.id, { name, purposes, setDefault });
+    const dir = await storageDirService.updateDir(req.params.id, { name, purposes, setDefault, withoutMount });
     res.json({ dir });
   } catch (err: unknown) {
-    if (err instanceof ValidationError) {
-      return res.status(400).json({ error: err.message });
-    }
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });
 
 storageRouter.delete('/dirs/:id', async (req, res) => {
   try {
-    await storageDirService.deleteDir(req.params.id);
+    await storageDirService.deleteDir(req.params.id, { keepFiles: req.query.keepFiles === 'true' });
     res.json({ ok: true });
   } catch (err: unknown) {
-    if (err instanceof ValidationError) {
-      return res.status(400).json({ error: err.message });
-    }
-    res.status(500).json({ error: String(err) });
+    sendFailure(res, err);
   }
 });

@@ -8,6 +8,12 @@ export interface VmDisk {
   sizeGb?: number;
   bootOrder?: number;
   fileMissing?: boolean;
+  /** What is wrong with its file or its storage, in words. */
+  problem?: string;
+  /** In only one of a running VM's definitions: 'live' is detached and goes when it stops, 'saved' comes at its next start. */
+  onlyIn?: 'live' | 'saved';
+  /** What moving and downloading it go by. With snapshots that is not the file in `source`, which is a layer on top of it. */
+  file?: string;
   storageDirId?: string;
   storageDirName?: string;
 }
@@ -37,6 +43,10 @@ export interface Vm {
   vncPort?: number;
   guestAgent?: boolean;
   autostart?: boolean;
+  /** Why QEMU paused it by itself, in words. */
+  pausedBecause?: string;
+  /** Stopped with its memory saved, as "Save" in virt-manager does. It goes on from there when it starts. */
+  memorySaved?: boolean;
 }
 
 export interface VmSummary {
@@ -115,7 +125,10 @@ export interface StorageDirUsage {
   totalBytes: number;
   freeBytes: number;
   usedByVirtpilotBytes: number;
+  /** Its files can be read. */
   healthy: boolean;
+  state: 'ok' | 'read-only' | 'not-mounted' | 'not-answering' | 'failed' | 'missing';
+  /** What is wrong, in words, when it isn't healthy. */
   error?: string;
   warnings: string[];
 }
@@ -413,7 +426,8 @@ export interface BackupVerifyResult {
 }
 
 export interface BackupAlert {
-  vmUuid: string;
+  /** Null for what is wrong with all of them, such as a folder that is away. */
+  vmUuid: string | null;
   vmName: string;
   severity: 'error' | 'warning';
   kind:
@@ -424,7 +438,9 @@ export interface BackupAlert {
     /** Scheduled for incrementals, but every recent run degraded to a full. */
     | 'incremental-degraded'
     /** Disk held by backup directories nothing can restore from. */
-    | 'orphaned-data';
+    | 'orphaned-data'
+    | 'folder-unavailable'
+    | 'schedules-unreadable';
   message: string;
 }
 
@@ -445,6 +461,8 @@ export interface BackupVmSummary {
   lastBackupAt: string | null;
   schedule: BackupSchedule | null;
   vmExists: boolean;
+  /** With no such VM here: the other host its backups were made on, by name. */
+  madeOn?: string;
 }
 
 export interface BackupSchedule {
@@ -473,11 +491,29 @@ export interface VmDiskFile {
   vmUuid: string;
   vmName: string;
   filename: string;
-  sizeGb: number;
+  /** Null while its storage can't be read. */
+  sizeGb: number | null;
   vmExists: boolean;
   vmStatus: VmStatus | null;
   storageDirId: string;
   storageDirName: string;
+  /** The disk it is of its VM, or null for one the VM has let go of, or was deleted without. */
+  target: string | null;
+  attached: boolean;
+  /** Other VMs with a disk on one that its own VM doesn't have attached. */
+  usedBy?: string[];
+  /** Why it can't be used right now, in words. */
+  problem?: string;
+}
+
+/** A template or ISO being fetched by the server (GET /api/{templates,isos}/download/:jobId). */
+export interface DownloadJob {
+  filename: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  /** 'processing' is after the last byte: unpacking, checking and putting in place. */
+  status: 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
+  error?: string;
 }
 
 // ─── Passthrough (GET /api/devices, /api/vms/:uuid/devices) ──────────────────

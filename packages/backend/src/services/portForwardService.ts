@@ -16,6 +16,9 @@ import {
   validatePort,
   validateProtocol,
 } from '../lib/validate.js';
+import { badRequest, notFound } from '../lib/httpError.js';
+import { readJsonList, writeJsonList } from '../lib/jsonFile.js';
+import { hostListensOn, parseListeners } from '../lib/listeners.js';
 
 export interface PortForward {
   id: string;
@@ -67,30 +70,20 @@ const forwardsPath = () => path.join(config.storageRoot, 'port-forwards.json');
 const reservationsPath = () => path.join(config.storageRoot, 'dhcp-reservations.json');
 
 async function readForwards(): Promise<PortForward[]> {
-  try {
-    return JSON.parse(await fs.readFile(forwardsPath(), 'utf8'));
-  } catch {
-    return [];
-  }
+  return (await readJsonList(forwardsPath())) as PortForward[];
 }
 
 // Whole or not at all: half a file reads as no forwards, and the firewall's check goes by this list.
-async function writeForwards(forwards: PortForward[]): Promise<void> {
-  const tmp = `${forwardsPath()}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(forwards, null, 2), 'utf8');
-  await fs.rename(tmp, forwardsPath());
+function writeForwards(forwards: PortForward[]): Promise<void> {
+  return writeJsonList(forwardsPath(), forwards);
 }
 
 async function readReservations(): Promise<DhcpReservation[]> {
-  try {
-    return JSON.parse(await fs.readFile(reservationsPath(), 'utf8'));
-  } catch {
-    return [];
-  }
+  return (await readJsonList(reservationsPath())) as DhcpReservation[];
 }
 
-async function writeReservations(reservations: DhcpReservation[]): Promise<void> {
-  await fs.writeFile(reservationsPath(), JSON.stringify(reservations, null, 2), 'utf8');
+function writeReservations(reservations: DhcpReservation[]): Promise<void> {
+  return writeJsonList(reservationsPath(), reservations);
 }
 
 function ipToNum(ip: string): number {
@@ -251,6 +244,23 @@ function resolveWanIface(): Promise<string | null> {
     return null;
   })();
   return wanIface;
+}
+
+/**
+ * A forward catches a connection before the host sees it, so one on a port the host uses takes
+ * that service away, for good, as it is put back at every start. On 22 that is SSH, and on
+ * VirtPilot's own port the dashboard the forward could be deleted in. Refused too if the host's
+ * ports can't be read.
+ */
+async function refuseIfHostListens(protocol: 'tcp' | 'udp', port: number): Promise<void> {
+  const iface = await resolveWanIface();
+  const [sockets, addresses] = await Promise.all([
+    run('ss', ['-H', '-l', '-n', protocol === 'tcp' ? '-t' : '-u'], { timeout: 10_000 }),
+    run('ip', ['-4', '-o', 'addr', 'show', ...(iface ? ['dev', iface] : [])], { timeout: 10_000 }),
+  ]).catch(() => { throw new NetworkError("Could not read which ports this host uses itself, so the forward wasn't made. Try again.", 500); });
+  const own = [...addresses.matchAll(/\binet (\d{1,3}(?:\.\d{1,3}){3})\//g)].map((m) => m[1]).filter((ip) => !ip.startsWith('127.'));
+  if (!hostListensOn(parseListeners(sockets), port, { iface, addresses: own })) return;
+  throw new NetworkError(`${protocol.toUpperCase()} port ${port} is in use by this host itself, and a forward would take it over. Choose another host port.`, 409);
 }
 
 // Restricts a DNAT rule to traffic that did not originate on a guest bridge.
@@ -457,7 +467,7 @@ async function createPortForwardNow(opts: NewForward): Promise<PortForward> {
   const vmUuid = validateVmUuid(opts.vmUuid);
   const mac = validateMac(opts.mac);
   const protocol = validateProtocol(opts.protocol);
-  if (protocol !== 'tcp' && protocol !== 'udp') throw new Error('Only tcp/udp supported');
+  if (protocol !== 'tcp' && protocol !== 'udp') throw badRequest('Only tcp and udp can be forwarded.');
   const hostPort = validatePort(opts.hostPort);
   const vmPort = validatePort(opts.vmPort);
 
@@ -467,6 +477,7 @@ async function createPortForwardNow(opts: NewForward): Promise<PortForward> {
     const conflictName = await lookupVmName(conflict.vmUuid);
     throw new NetworkError(`Host port ${hostPort}/${protocol} is already forwarded to VM "${conflictName}"`, 409);
   }
+  await refuseIfHostListens(protocol, hostPort);
 
   const { ip: vmIp, created: reservationCreated } = await ensureReservation(opts.networkId, vmUuid, mac);
   const sourceNat = typeof opts.sourceNat === 'boolean' ? opts.sourceNat : !(await isFirstNic(vmUuid, mac));
@@ -508,7 +519,7 @@ export function setForwardSourceNat(id: string, sourceNat: boolean): Promise<Por
   return oneChangeAtATime(async () => {
     const forwards = await readForwards();
     const forward = forwards.find((f) => f.id === id);
-    if (!forward) throw new NetworkError(`Port forward ${id} not found`, 404);
+    if (!forward) throw notFound('That port forward is not there any more.');
     forward.sourceNat = sourceNat;
     if (sourceNat) await addSourceNat(forward);
     else await deleteTaggedNatRules(forward.id, ['POSTROUTING']);
@@ -521,7 +532,7 @@ export function deletePortForward(id: string): Promise<void> {
   return oneChangeAtATime(async () => {
     const forwards = await readForwards();
     const forward = forwards.find((f) => f.id === id);
-    if (!forward) throw new Error(`Port forward ${id} not found`);
+    if (!forward) throw notFound('That port forward is not there any more.');
 
     await removeIptablesRules(forward);
     await writeForwards(forwards.filter((f) => f.id !== id));

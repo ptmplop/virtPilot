@@ -47,6 +47,12 @@ describe('validateFirewallConfig', () => {
     ['a malformed source', rule({ source: '999.1.1.1' })],
     ['a malformed destination', rule({ destination: 'not-an-ip' })],
     ['a malformed icmp type', rule({ protocol: 'icmp', portRange: undefined, icmpType: 'echo' })],
+    // Ignored, each of these would let through more than it says.
+    ['a field no rule has', { ...rule({ portRange: undefined }), port: '22' } as FirewallRule],
+    ['a source on an outbound rule', rule({ direction: 'outbound', source: '10.0.0.1' })],
+    ['a destination on an inbound rule', rule({ destination: '10.0.0.1' })],
+    ['an icmp type on tcp', rule({ icmpType: '8' })],
+    ['more ports than one rule can hold', rule({ portRange: Array.from({ length: 16 }, (_, i) => i + 1).join(',') })],
   ])('rejects %s', (_label, r) => {
     expect(() => validateFirewallConfig(cfg([r]))).toThrow(ValidationError);
   });
@@ -70,6 +76,10 @@ describe('validateFirewallConfig', () => {
     expect(() => validateFirewallConfig(cfg([
       rule({ portRange: '', source: '', destination: '', icmpType: '' }),
     ]))).not.toThrow();
+  });
+
+  it('names the field a rule does not have, and the ones it has', () => {
+    expect(() => validateFirewallConfig(cfg([{ ...rule(), port: '22' } as FirewallRule]))).toThrow(/Invalid port: rule 1: a rule has no such field\. It has direction, protocol, portRange/);
   });
 });
 

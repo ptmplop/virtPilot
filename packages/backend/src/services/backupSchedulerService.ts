@@ -1,11 +1,14 @@
 import {
   readSchedules,
-  saveSchedule,
+  amendSchedule,
   createBackup,
   applyRetentionAll,
   computeNextRunAt,
   type BackupSchedule,
 } from './backupService.js';
+import { failureOf } from '../lib/httpError.js';
+import { findVm } from './domain.js';
+import { heldBecause } from './vmHold.js';
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -17,13 +20,12 @@ const HOUSEKEEPING_INTERVAL_MS = 12 * 60 * 60_000;
 
 export function startBackupScheduler(): void {
   if (schedulerTimer) return;
-  applyRetentionAll().catch(() => {});
+  const tidy = () => applyRetentionAll().catch((err: unknown) => {
+    console.error(`[backup-scheduler] Housekeeping pass failed: ${failureOf(err).error}`);
+  });
+  void tidy();
   schedulerTimer = setInterval(tick, 60_000);
-  setInterval(() => {
-    applyRetentionAll().catch((err: unknown) => {
-      console.error('[backup-scheduler] Housekeeping pass failed:', err);
-    });
-  }, HOUSEKEEPING_INTERVAL_MS);
+  setInterval(tidy, HOUSEKEEPING_INTERVAL_MS);
 }
 
 async function tick(): Promise<void> {
@@ -32,16 +34,20 @@ async function tick(): Promise<void> {
   try {
     schedules = await readSchedules();
   } catch {
-    return;
+    return; // the backup alerts say so
   }
 
   for (const [vmUuid, schedule] of Object.entries(schedules)) {
     if (!schedule.enabled) continue;
     if (!schedule.nextRunAt) continue;
     if (new Date(schedule.nextRunAt) > now) continue;
+    // Something has its disks: a move, a restore, a backup by hand. It stays due, and is asked again in a minute.
+    if (heldBecause(vmUuid, 'disks')) continue;
 
     // Due — run in background, don't await
-    runScheduledBackup(vmUuid, schedule);
+    void runScheduledBackup(vmUuid, schedule).catch((err: unknown) => {
+      console.error(`[backup-scheduler] ${vmUuid}: ${failureOf(err).error}`);
+    });
   }
 }
 
@@ -54,22 +60,16 @@ async function runScheduledBackup(vmUuid: string, schedule: BackupSchedule): Pro
   try {
     next = computeNextRunAt(schedule);
   } catch (err) {
-    console.error(`[backup-scheduler] Disabling unusable schedule for ${vmUuid}:`, err);
-    await saveSchedule({ ...schedule, enabled: false, nextRunAt: null });
+    console.error(`[backup-scheduler] Disabling unusable schedule for ${vmUuid}: ${failureOf(err).error}`);
+    await amendSchedule(vmUuid, { enabled: false, nextRunAt: null });
     return;
   }
   if (next.getTime() <= Date.now()) {
     console.error(`[backup-scheduler] Disabling schedule for ${vmUuid}: next run (${next.toISOString()}) is not in the future`);
-    await saveSchedule({ ...schedule, enabled: false, nextRunAt: null });
+    await amendSchedule(vmUuid, { enabled: false, nextRunAt: null });
     return;
   }
-
-  const updated: BackupSchedule = {
-    ...schedule,
-    lastRunAt: new Date().toISOString(),
-    nextRunAt: next.toISOString(),
-  };
-  await saveSchedule(updated);
+  await amendSchedule(vmUuid, { lastRunAt: new Date().toISOString(), nextRunAt: next.toISOString() });
 
   try {
     await createBackup(vmUuid, {
@@ -84,28 +84,20 @@ async function runScheduledBackup(vmUuid: string, schedule: BackupSchedule): Pro
     });
     await recordOutcome(vmUuid, { lastRunStatus: 'success', lastError: undefined });
   } catch (err) {
-    console.error(`[backup-scheduler] Scheduled backup failed for ${vmUuid}:`, err);
+    const { error } = failureOf(err);
+    console.error(`[backup-scheduler] Scheduled backup failed for ${vmUuid}: ${error}`);
     // Recorded on the schedule, not just in the log: a backup that has quietly
     // stopped working is the failure mode that matters, and nobody finds it by
     // reading journalctl.
-    await recordOutcome(vmUuid, {
-      lastRunStatus: 'error',
-      lastError: (err instanceof Error ? err.message : String(err)).slice(0, 500),
-    });
+    const isGone = await findVm(vmUuid).then((vm) => vm === null, () => false);
+    await recordOutcome(vmUuid, isGone
+      // Its UUID never comes back, so this would fail for ever.
+      ? { lastRunStatus: 'error', lastError: 'The VM no longer exists, so its schedule was turned off.', enabled: false, nextRunAt: null }
+      : { lastRunStatus: 'error', lastError: error.slice(0, 500) });
   }
 }
 
-// Re-read before writing: the run may have taken hours, and the operator could
-// have edited the schedule in the meantime.
-async function recordOutcome(
-  vmUuid: string,
-  outcome: { lastRunStatus: 'success' | 'error'; lastError?: string },
-): Promise<void> {
-  try {
-    const current = (await readSchedules())[vmUuid];
-    if (!current) return;
-    await saveSchedule({ ...current, ...outcome });
-  } catch (err) {
-    console.error(`[backup-scheduler] Could not record the run outcome for ${vmUuid}:`, err);
-  }
-}
+/** On the schedule as it is by now: the run may have taken hours, and it could have been edited meanwhile. */
+const recordOutcome = (vmUuid: string, outcome: Partial<BackupSchedule>): Promise<void> => amendSchedule(vmUuid, outcome).catch((err: unknown) => {
+  console.error(`[backup-scheduler] Could not record the run outcome for ${vmUuid}: ${failureOf(err).error}`);
+});

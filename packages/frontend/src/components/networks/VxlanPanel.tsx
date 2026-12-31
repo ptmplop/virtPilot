@@ -2,11 +2,13 @@ import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus, Trash2, Waypoints } from 'lucide-react';
 import { toast } from 'sonner';
-import { StatusGlyph, statusLabels, WarnGlyph } from '@/components/ui/Badge';
+import { StatusGlyph, statusLabels } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Callout } from '@/components/ui/Callout';
 import { Dialog } from '@/components/ui/Dialog';
+import { LoadFailed } from '@/components/ui/LoadFailed';
 import { Panel, PanelHeader } from '@/components/ui/Panel';
+import { ProblemRow } from '@/components/ui/ProblemRow';
 import { RowAction } from '@/components/ui/RowAction';
 import { Select } from '@/components/ui/Select';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -14,16 +16,13 @@ import { NicConfigHelp } from '@/components/networks/NicConfigHelp';
 import { parseRemoteHosts, RemoteHostsField } from '@/components/networks/RemoteHostsField';
 import { useConnectVm, useNetwork, useSetVxlanPeers, useVxlanStatus } from '@/hooks/useNetworks';
 import { useVms } from '@/hooks/useVms';
+import { apiErrorMessage } from '@/lib/api';
 import { formatBytes } from '@/lib/format';
 import type { Network, VxlanStatus } from '@/types';
 
 const COLUMNS = ['Name', 'Connected VMs', 'Addresses', 'Remote hosts', ''];
 /** A VXLAN can hold a lot of VMs: the row stays a row until asked. */
 const VMS_SHOWN = 5;
-
-function errorMessage(err: unknown, fallback: string): string {
-  return (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? fallback;
-}
 
 function StaticPool({ networkId }: { networkId: string }) {
   const { data } = useNetwork(networkId);
@@ -137,7 +136,7 @@ function RemoteHostsDialog({ network, status, onClose }: { network: Network; sta
       toast.success(listed.length ? 'Remote hosts saved' : 'This VXLAN now stays on this host');
       onClose();
     } catch (err) {
-      toast.error(errorMessage(err, 'Failed to save remote hosts'));
+      toast.error(apiErrorMessage(err, 'Failed to save remote hosts'), { duration: 10_000 });
     }
   };
 
@@ -201,7 +200,7 @@ function RemoteHostsDialog({ network, status, onClose }: { network: Network; sta
 }
 
 function ConnectVmDialog({ network, status, onClose }: { network: Network; status?: VxlanStatus; onClose: () => void }) {
-  const { data: vms } = useVms();
+  const { data: vms, isLoading, error, refetch } = useVms();
   const connect = useConnectVm();
   const needsIp = network.ipMode === 'static';
   const { data: detail } = useNetwork(needsIp ? network.id : '');
@@ -221,7 +220,7 @@ function ConnectVmDialog({ network, status, onClose }: { network: Network; statu
       const { mac } = await connect.mutateAsync({ vmId, networkId: network.id, staticIp: needsIp ? ip : undefined });
       setAdded({ mac, staticIp: needsIp ? ip : undefined });
     } catch (err) {
-      toast.error(errorMessage(err, 'Failed to connect the VM'));
+      toast.error(apiErrorMessage(err, 'Failed to connect the VM'), { duration: 10_000 });
     }
   };
 
@@ -249,9 +248,13 @@ function ConnectVmDialog({ network, status, onClose }: { network: Network; statu
     >
       {added ? (
         <NicConfigHelp mac={added.mac} network={network} staticIp={added.staticIp} />
+      ) : isLoading ? (
+        <p className="text-[13.5px] text-muted-foreground">Loading virtual machines…</p>
+      ) : !vms ? (
+        <LoadFailed compact what="virtual machines" error={error} onRetry={refetch} />
       ) : candidates.length === 0 ? (
         <p className="text-[13.5px] text-muted-foreground">
-          {(vms ?? []).length === 0 ? 'There are no VMs on this host yet.' : 'Every VM on this host is already connected.'}
+          {vms.length === 0 ? 'There are no VMs on this host yet.' : 'Every VM on this host is already connected.'}
         </p>
       ) : poolFull ? (
         <p className="text-[13.5px] text-muted-foreground">No available IPs - all addresses are allocated.</p>
@@ -361,18 +364,7 @@ export function VxlanPanel({
                         </div>
                       </td>
                     </tr>
-                    {/* A row of its own, as in the NAT and bridge table: the name's cell would squeeze it to a few words per line. */}
-                    {problems.length > 0 && (
-                      <tr className="!border-t-0">
-                        <td colSpan={COLUMNS.length} className="px-5 pb-3">
-                          {problems.map((p) => (
-                            <p key={p} className="flex max-w-[min(80ch,calc(100vw-5rem))] items-start gap-1.5 text-[12px] leading-[1.45] text-amber-800 dark:text-amber-200">
-                              <WarnGlyph className="mt-[3px] shrink-0" />{p}
-                            </p>
-                          ))}
-                        </td>
-                      </tr>
-                    )}
+                    <ProblemRow columns={COLUMNS.length} problems={problems} />
                   </Fragment>
                 );
               })}

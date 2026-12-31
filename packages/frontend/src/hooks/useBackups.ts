@@ -1,5 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { useQuery } from '@/lib/query';
 import type {
   BackupEntry,
   BackupInProgress,
@@ -62,9 +63,8 @@ export function useVerifyBackup(vmUuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (backupId: string) => {
-      // Reads every image in the chain, so it can take a while on a big backup.
       const { data } = await api.post<{ result: BackupVerifyResult }>(
-        `/api/backups/${vmUuid}/${backupId}/verify`, undefined, { timeout: 0 },
+        `/api/backups/${vmUuid}/${backupId}/verify`,
       );
       return data.result;
     },
@@ -90,7 +90,7 @@ export function useCreateBackup(vmUuid: string, vmName: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (kind: BackupKindRequest = 'full') => {
-      const { data } = await api.post<{ backup: BackupEntry }>(`/api/backups/${vmUuid}`, { kind }, { timeout: 0 });
+      const { data } = await api.post<{ backup: BackupEntry }>(`/api/backups/${vmUuid}`, { kind });
       return data.backup;
     },
     onMutate: () => {
@@ -127,7 +127,8 @@ export function useRestoreBackup(vmUuid: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ backupId, targetVmUuid }: { backupId: string; targetVmUuid?: string }) => {
-      await api.post(`/api/backups/${vmUuid}/${backupId}/restore`, { targetVmUuid }, { timeout: 0 });
+      const { data } = await api.post<{ warnings: string[] }>(`/api/backups/${vmUuid}/${backupId}/restore`, { targetVmUuid });
+      return data;
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['vms'] });
@@ -151,7 +152,6 @@ export function useRestoreBackupAsNewVm(vmUuid: string) {
       const { data } = await api.post<{ uuid: string; name: string; warnings: string[] }>(
         `/api/backups/${vmUuid}/${backupId}/restore-as-new`,
         body,
-        { timeout: 0 },
       );
       return data;
     },

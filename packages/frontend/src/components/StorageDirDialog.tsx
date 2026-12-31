@@ -4,6 +4,7 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { useCreateStorageDir, useUpdateStorageDir } from '@/hooks/useStorageDirs';
+import { apiErrorMessage } from '@/lib/api';
 import { cn } from '@/lib/cn';
 import type { StorageDir, StorageDirPurpose } from '@/types';
 
@@ -89,12 +90,9 @@ export function StorageDirDialog({ open, onClose, editing }: Props) {
         }
       }
       onClose();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Operation failed';
-      // Surface the backend's validation error verbatim — it usually says
-      // exactly what's wrong (path missing, not writable, name in use…).
-      const apiMsg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
-      toast.error(apiMsg ?? msg);
+    } catch (err) {
+      // The server says exactly what's wrong: path missing, not writable, name in use…
+      toast.error(apiErrorMessage(err, editing ? 'Failed to save the storage directory' : 'Failed to add the storage directory'), { duration: 12_000 });
     }
   };
 

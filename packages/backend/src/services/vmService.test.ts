@@ -1,62 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { explainMissingNetwork, isNoSuchVm, mergeNicDefinitions, parseDiskBusesFromXml, parseDomainLists, parseInterfacesFromXml, parseNetInfoBridge, saysNoSuchVm, unplugNicsInXml, withBridgeSources } from './vmService.js';
-import { NetworkError } from './networkService.js';
-
-// `virsh domblklist --details` prints "Type Device Target Source", and its Type is the
-// source kind (file/block/network) — the Disks tab used to show "file" as every
-// disk's bus. The bus lives on each disk's <target> in the domain XML.
-const DOMAIN_XML = `<domain type='kvm'>
-  <name>qa-vm</name>
-  <devices>
-    <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2'/>
-      <source file='/var/lib/virtpilot/vms/x/disk.qcow2'/>
-      <backingStore type='file'>
-        <source file='/var/lib/virtpilot/templates/alpine.qcow2'/>
-      </backingStore>
-      <target dev='vda' bus='virtio'/>
-      <boot order='1'/>
-    </disk>
-    <disk type='block' device='disk'>
-      <source dev='/dev/vg0/data'/>
-      <target bus="scsi" dev="sdc"/>
-    </disk>
-    <disk type='file' device='cdrom'>
-      <source file='/var/lib/virtpilot/cloud-init/x-seed.iso'/>
-      <target dev='sda' bus='sata'/>
-      <readonly/>
-    </disk>
-    <disk type='file' device='cdrom'>
-      <target dev='sdb' bus='sata'/>
-      <readonly/>
-    </disk>
-    <interface type='bridge'>
-      <target dev='vnet3'/>
-      <model type='virtio'/>
-    </interface>
-  </devices>
-</domain>`;
-
-describe('parseDiskBusesFromXml', () => {
-  it('reads each disk bus by target, in either attribute order', () => {
-    const buses = parseDiskBusesFromXml(DOMAIN_XML);
-    expect(buses.get('vda')).toBe('virtio');
-    expect(buses.get('sdc')).toBe('scsi');
-    expect(buses.get('sda')).toBe('sata');
-    expect(buses.get('sdb')).toBe('sata');
-  });
-
-  it('ignores targets outside <disk> (an interface tap device is not a disk)', () => {
-    const buses = parseDiskBusesFromXml(DOMAIN_XML);
-    expect(buses.has('vnet3')).toBe(false);
-    expect(buses.size).toBe(4);
-  });
-
-  it('skips a disk whose target has no bus rather than inventing one', () => {
-    const xml = `<domain><devices><disk type='file' device='disk'><target dev='vdb'/></disk></devices></domain>`;
-    expect(parseDiskBusesFromXml(xml).has('vdb')).toBe(false);
-  });
-});
+import { explainMissingNetwork, mergeNicDefinitions, parseInterfacesFromXml, parseNetInfoBridge, withBridgeSources } from './vmService.js';
 
 describe('withBridgeSources', () => {
   const networks = [{ bridge: 'vpbr100', libvirtName: 'virtpilot-6adce98d' }, { bridge: 'br0' }];
@@ -200,89 +143,9 @@ describe('parseInterfacesFromXml', () => {
   });
 });
 
-describe('saysNoSuchVm', () => {
-  it('knows what virsh prints for a VM it has no record of', () => {
-    expect(saysNoSuchVm("error: failed to get domain 'web-01'\n")).toBe(true);
-    expect(saysNoSuchVm("\nerror: failed to get domain 'web-01'\nerror: Domain not found: no domain with matching name 'web-01'\n")).toBe(true);
-  });
-
-  it('never reads a libvirt that can\'t say as a VM that has gone', () => {
-    expect(saysNoSuchVm('')).toBe(false);
-    expect(saysNoSuchVm("error: failed to connect to the hypervisor\nerror: Failed to connect socket to '/run/libvirt/libvirt-sock': No such file or directory\n")).toBe(false);
-    expect(saysNoSuchVm("error: failed to get domain 'web-01'\nerror: End of file while reading data: Input/output error\n")).toBe(false);
-    expect(saysNoSuchVm('error: Disconnected from qemu:///system due to end of file')).toBe(false);
-  });
-});
-
-describe('isNoSuchVm', () => {
-  it('goes by what virsh printed, and a timeout printed nothing', () => {
-    expect(isNoSuchVm({ stderr: "error: failed to get domain 'web-01'" })).toBe(true);
-    expect(isNoSuchVm({ killed: true, stderr: '' })).toBe(false);
-    expect(isNoSuchVm(new Error('libvirt could not list the NICs of web-01'))).toBe(false);
-    expect(isNoSuchVm(new NetworkError('There is no VM web-01.', 404))).toBe(true);
-  });
-});
-
-describe('parseDomainLists', () => {
-  const table = (...rows: string[]) => [' Id   Name   State', '------------------', ...rows].join('\n');
-
-  it('joins the two listings, running or not', () => {
-    expect(parseDomainLists(table(' 2    db-01          running', ' -    build-runner   shut off', ' 5    held           paused'),
-      '061280f2-abab-454b-b016-b02d42778de2 db-01\n111-222 build-runner\n333-444 held')).toEqual([
-      { id: '061280f2-abab-454b-b016-b02d42778de2', name: 'db-01', status: 'running' },
-      { id: '111-222', name: 'build-runner', status: 'stopped' },
-      { id: '333-444', name: 'held', status: 'paused' },
-    ]);
-  });
-
-  it('keeps names with spaces, however many, apart', () => {
-    expect(parseDomainLists(table(' -    lab      shut off', ' -    lab  a   shut off', ' 7    lab  b   running', ' -    one two  shut off'),
-      'u1 lab\nu2 lab  a\nu3 lab  b\nu4 one two')).toEqual([
-      { id: 'u1', name: 'lab', status: 'stopped' },
-      { id: 'u2', name: 'lab  a', status: 'stopped' },
-      { id: 'u3', name: 'lab  b', status: 'running' },
-      { id: 'u4', name: 'one two', status: 'stopped' },
-    ]);
-  });
-
-  it('has nothing to say of a host with no VMs, whose second listing prints nothing', () => {
-    expect(parseDomainLists(table(), null)).toEqual([]);
-  });
-
-  it('throws where a listing failed or the two don\'t add up, as a VM dropped here would pass a guard', () => {
-    expect(() => parseDomainLists(null, 'u1 db-01')).toThrow('could not list');
-    expect(() => parseDomainLists(table(' 2    db-01   running'), null)).toThrow('could not list');
-    expect(() => parseDomainLists(table(' 2    db-01   running', ' -    b       shut off'), 'u1 db-01')).toThrow('could not list');
-  });
-
-  it('calls a state it doesn\'t know unknown, which counts as not stopped', () => {
-    expect(parseDomainLists(table(' 3    a   in shutdown', ' 4    b   pmsuspended'), 'u1 a\nu2 b').map((v) => v.status)).toEqual(['unknown', 'unknown']);
-  });
-});
-
 describe('parseInterfacesFromXml, a running VM on a libvirt network', () => {
   it('goes by the network, which is what is in the saved definition, and not its bridge', () => {
     const xml = `<interface type='bridge'><mac address='52:54:00:00:00:01'/><source network='lab' portid='x' bridge='virbr7'/><model type='virtio'/></interface>`;
     expect(parseInterfacesFromXml(xml)[0].source).toBe('lab');
-  });
-});
-
-describe('unplugNicsInXml', () => {
-  const xml = `<domainsnapshot><domain>
-    <interface type='bridge'><mac address='52:54:00:00:00:01'/><source bridge='vp3'/><target dev='vnet4'/><model type='virtio'/><address type='pci' bus='0x01'/></interface>
-    <interface type='network'><mac address='52:54:00:00:00:02'/><source network='lab' portid='x' bridge='vp4'/><model type='virtio'/></interface>
-  </domain></domainsnapshot>`;
-
-  it('leaves the guest its device, connected to nothing', () => {
-    const out = unplugNicsInXml(xml, ['52:54:00:00:00:01']);
-    expect(out).toContain("<interface type='ethernet'><mac address='52:54:00:00:00:01'/><model type='virtio'/><address type='pci' bus='0x01'/></interface>");
-  });
-
-  it('touches no other NIC', () => {
-    expect(unplugNicsInXml(xml, ['52:54:00:00:00:01'])).toContain("<source network='lab' portid='x' bridge='vp4'/>");
-  });
-
-  it('does nothing with none to unplug', () => {
-    expect(unplugNicsInXml(xml, [])).toBe(xml);
   });
 });

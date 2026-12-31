@@ -8,7 +8,12 @@ export interface VmDisk {
   sizeGb?: number;
   bootOrder?: number;
   fileMissing?: boolean;   // true when source path no longer exists on disk
-  storageDirId?: string;   // populated for tracked VM-disk files
+  problem?: string;        // what is wrong with its file or its storage, in words
+  /** In only one of a running VM's definitions: 'live' has been detached and goes when it stops, 'saved' comes at its next start. */
+  onlyIn?: 'live' | 'saved';
+  /** What moving and downloading it go by: the name its own file is on record under, which with snapshots is not `source`. */
+  file?: string;
+  storageDirId?: string;   // where that file is
   storageDirName?: string;
 }
 
@@ -39,6 +44,10 @@ export interface Vm {
   vncPort?: number;
   guestAgent?: boolean;
   autostart?: boolean;
+  /** Why QEMU paused it by itself, in words. */
+  pausedBecause?: string;
+  /** Stopped with its memory saved, as "Save" in virt-manager does. It goes on from there when it starts. */
+  memorySaved?: boolean;
 }
 
 export interface VmSummary {
@@ -107,6 +116,7 @@ export interface VmSnapshot {
   createdAt: string;
   vmState: string;
   sizeBytes?: number;
+  description?: string;
 }
 
 export interface CreateVmRequest {

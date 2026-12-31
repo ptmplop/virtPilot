@@ -1,3 +1,13 @@
+/**
+ * A figure on a tile or a dial: "…" while the answer is on its way, "Unknown" when it could not be
+ * had. A nought there would say that there are none.
+ */
+export function figure<T, F extends string | number>(
+  answer: { data: T | undefined; isLoading: boolean }, read: (data: T) => F,
+): F | '…' | 'Unknown' {
+  return answer.data !== undefined ? read(answer.data) : answer.isLoading ? '…' : 'Unknown';
+}
+
 // One way to write a quantity: at most one decimal, no trailing ".0", a space before
 // the unit ("512 MB", "1 GB", "1.5 GB", "200 KB", "237 ms").
 const fixed1 = (n: number) => String(Number(n.toFixed(1)));

@@ -5,6 +5,7 @@ import { type TraceEntry, execTraced } from './traceService.js';
 import { run } from './safeExec.js';
 import { validateVmUuid, validateMac } from '../lib/validate.js';
 import { parseCidr, type Network } from './networkService.js';
+import { badRequest } from '../lib/httpError.js';
 
 export type NicIpConfig =
   | { mode: 'dhcp' }
@@ -48,10 +49,10 @@ interface CloudInitConfig {
 // otherwise allow newline injection — the operator could craft a hostname
 // like `foo\nrunner: rm -rf /` to insert arbitrary cloud-init keys).
 function yamlQuote(value: string): string {
-  if (typeof value !== 'string') throw new Error('YAML value must be a string');
+  if (typeof value !== 'string') throw badRequest('Cloud-init values must be text');
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
-    throw new Error('YAML value contains control characters');
+    throw badRequest('Cloud-init values must not contain control characters');
   }
   // Escape backslashes and double-quotes only — those are the meaningful
   // metacharacters in a YAML double-quoted scalar.
@@ -60,17 +61,17 @@ function yamlQuote(value: string): string {
 
 function validateHostname(s: unknown): string {
   if (typeof s !== 'string' || s.length === 0 || s.length > 253) {
-    throw new Error('Invalid hostname');
+    throw badRequest('Invalid hostname: must be 1 to 253 characters');
   }
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(s)) {
-    throw new Error('Invalid hostname format');
+    throw badRequest('Invalid hostname: use letters, numbers and hyphens, with dots between the parts');
   }
   return s;
 }
 
 function validateLinuxUser(s: unknown): string {
   if (typeof s !== 'string' || !/^[a-z_][a-z0-9_-]{0,31}$/.test(s)) {
-    throw new Error('Invalid username (must match POSIX user name rules)');
+    throw badRequest('Invalid username: start with a lowercase letter or underscore, then lowercase letters, numbers, hyphens and underscores, at most 32 characters');
   }
   return s;
 }
@@ -79,9 +80,9 @@ function validateSshKey(line: string): string {
   // Same anti-injection rules as the dedicated /api/ssh-keys route. Newlines
   // would let an attacker inject `command="..."` lines into authorized_keys.
   // eslint-disable-next-line no-control-regex
-  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(line)) throw new Error('SSH key contains control characters');
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(line)) throw badRequest('An SSH key must be on one line');
   if (!/^(ssh-rsa|ssh-dss|ssh-ed25519|ssh-ed448|ecdsa-sha2-nistp(?:256|384|521)|sk-[a-z0-9-]+@openssh\.com) [A-Za-z0-9+/]+={0,2}( [^\r\n]+)?$/.test(line)) {
-    throw new Error('Invalid SSH public key format');
+    throw badRequest('Invalid SSH public key: paste the whole line from a .pub file');
   }
   return line;
 }
@@ -105,6 +106,9 @@ export function buildNetworkConfig(nics: NicCloudInit[]): string {
 
     if (nic.ipConfig.mode === 'dhcp') {
       lines.push(`    dhcp4: true`);
+      // Not the machine-id systemd-networkd asks with by default: a copy of this VM has the same
+      // one, and the DHCP server would give it this VM's address.
+      lines.push(`    dhcp-identifier: mac`);
       if (!nic.isPrimary) {
         lines.push(`    dhcp4-overrides:`);
         lines.push(`      route-metric: 200`);
@@ -176,7 +180,7 @@ export async function buildCloudInitIso(vmUuidRaw: string, cfg: CloudInitConfig,
   // bleed into adjacent YAML keys.
   // eslint-disable-next-line no-control-regex
   if (typeof cfg.password !== 'string' || /[\x00-\x08\x0a-\x1f\x7f]/.test(cfg.password)) {
-    throw new Error('Invalid password (contains control characters)');
+    throw badRequest('Invalid password: it must not contain control characters');
   }
   const sshKeys = (cfg.sshKeys ?? []).map(validateSshKey);
 
