@@ -118,7 +118,8 @@ flock -n 9 || die "VirtPilot is being upgraded already."
 # in the systemd-run environment.
 # Without its pager, which in a terminal waits for a key when there is much to show.
 GIT_SAFE=(git --no-pager -c "safe.directory=$INSTALL_DIR")
-git config --system --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
+# For whoever uses git on it as root. In place of the ones there are: every upgrade before 2.18.3 added another.
+git config --system --fixed-value --replace-all safe.directory "$INSTALL_DIR" "$INSTALL_DIR" 2>/dev/null || true
 
 # Force the working tree onto origin/main, regardless of how the host got into
 # its current state. The previous `git pull --ff-only` flow assumed the repo

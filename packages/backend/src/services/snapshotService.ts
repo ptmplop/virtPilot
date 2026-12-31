@@ -8,6 +8,10 @@
 // insideSnapshots. A VM never has both kinds: going back to one inside an image
 // rewrites the very image that the other kind's layers stand on.
 //
+// A VM made with another tool can have disks that VirtPilot may not open while it
+// is off. What is root's is handed over first (openDisks), and with the rest the
+// work inside an image is left to libvirt.
+//
 // Whatever could stop a restore is found out while the VM is still as it was.
 // What becomes of the files afterwards is worked out by imageLayers.
 
@@ -18,13 +22,13 @@ import { type TraceEntry, formatTrace } from './traceService.js';
 import { isImage, type DomainDisk } from '../lib/domainDisks.js';
 import { withDiskSource, withoutDiscs } from '../lib/domainEdits.js';
 import { domainFirmware, parseHostdevs, portableHostdevXml, stripHostdevs } from '../lib/hostdevXml.js';
-import { badRequest, conflict, failureOf, HttpError, notFound } from '../lib/httpError.js';
+import { badRequest, conflict, failureOf, HttpError, ifClosed, notFound } from '../lib/httpError.js';
 import { arrivingName } from '../lib/moveFile.js';
 import { hasMemory, insideRecordXml, withParent, type SnapshotRecord } from '../lib/snapshotXml.js';
 import { escapeXml, validateSnapshotName, validateVmUuid } from '../lib/validate.js';
 import { assertCopiesFit } from './copyRoom.js';
 import * as deviceService from './deviceService.js';
-import { chainOf, fileExists } from './diskChain.js';
+import { chainOf, fileExists, openDisks } from './diskChain.js';
 import { assertTemplateFree } from './diskUseService.js';
 import { ALL_DAY, asFile, assertMemoryNotSaved, changeDefinition, defineXml, getVmXml, getWholeXml, isLive, needVm, readDefinitions, virsh, type Definitions } from './domain.js';
 import { thawIfFrozen, whileQuiet } from './guestAgent.js';
@@ -43,8 +47,11 @@ import { nicSourceExists, powerOff, startDomain } from './vmService.js';
 const usesLayers = (snap: SnapshotRecord): boolean => snap.layers.length > 0;
 const isQcow2 = (disk: DomainDisk): boolean => isImage(disk) && disk.format === 'qcow2';
 const qcow2In = (disks: readonly DomainDisk[]): string[] => disks.filter(isQcow2).map((disk) => disk.source);
+/** A qcow2 image that is in no file VirtPilot could work on: on a block device, or named by a pool of libvirt's. Snapshots inside it are left to libvirt. */
+const isElsewhere = (disk: DomainDisk): boolean => disk.device === 'disk' && disk.format === 'qcow2' && !isImage(disk);
 /** With the images under each: a merge brings back one of those, and what it still kept track of with it. */
-const allQcow2In = async (disks: readonly DomainDisk[]): Promise<string[]> => (await Promise.all(disks.filter(isQcow2).map((disk) => chainOf(disk)))).flat();
+const allQcow2In = async (disks: readonly DomainDisk[]): Promise<string[]> =>
+  (await Promise.all(disks.filter(isQcow2).map((disk) => chainOf(disk).catch(ifClosed([disk.source]))))).flat();
 const NEXT_IS_FULL = 'Its next backup will be a full one, as this leaves no record of what has changed since the last.';
 
 // ─── Listing ─────────────────────────────────────────────────────────────────
@@ -96,7 +103,7 @@ async function startLayers(vmUuid: string, name: string, how: readonly string[],
   const all = live ? now : saved;
   const able = all.filter(isQcow2);
   const leftOut = [...all.filter((disk) => disk.device === 'disk' && !able.includes(disk)).map((disk) => disk.target), ...others];
-  if (able.length === 0) throw conflict("None of this VM's disks is a qcow2 image, and nothing else can have a snapshot.");
+  if (able.length === 0) throw conflict("None of this VM's disks is a qcow2 image in a file, which this snapshot needs.");
 
   const disks: StartedLayers['disks'] = [];
   try {
@@ -135,7 +142,7 @@ export const endCopyLayers = async (vmUuid: string, trace: TraceEntry[]): Promis
 async function takesLayers(vmUuid: string, records: readonly SnapshotRecord[], { live, now, saved }: Definitions): Promise<boolean> {
   if (records.some(usesLayers) || domainFirmware(await getVmXml(vmUuid)) === 'uefi') return true;
   const hasPci = await deviceService.hasPciPassthrough(vmUuid);
-  const allQcow2 = (live ? now : saved).filter((disk) => disk.device === 'disk').every(isQcow2);
+  const allQcow2 = (live ? now : saved).filter((disk) => disk.device === 'disk').every((disk) => disk.format === 'qcow2');
   if (allQcow2 && !hasPci) return false;
   if (records.length === 0) return true;
   if (live) {
@@ -155,7 +162,7 @@ function checkDescription(raw: unknown): string {
 async function assertNameFree(images: readonly string[], name: string): Promise<void> {
   if (/^\d+$/.test(name)) throw badRequest("This VM's snapshots are kept inside its disk, where QEMU gives each one a number. Choose a name that is more than a number, so that it can't take one for another.");
   for (const image of images) {
-    if (await keeps(image, name)) throw conflict(`There is a snapshot called "${name}" in ${path.basename(image)} that libvirt has no record of. Choose another name.`);
+    if (await keeps(image, name).catch(ifClosed(false))) throw conflict(`There is a snapshot called "${name}" in ${path.basename(image)} that libvirt has no record of. Choose another name.`);
   }
 }
 
@@ -173,6 +180,7 @@ export async function createSnapshot(vmUuidRaw: string, nameRaw: unknown, descri
   await needVm(vmUuid);
   return whileHolding(vmUuid, 'a snapshot of it is being taken', HOLD_EVERYTHING, async () => {
     const trace: TraceEntry[] = [];
+    await openDisks((await readDefinitions(vmUuid)).saved, trace);
     await settleLayers(vmUuid, trace);
     const records = await readSnapshots(vmUuid);
     if (records.some((snap) => snap.name === name)) throw conflict(`This VM already has a snapshot called "${name}".`);
@@ -188,7 +196,7 @@ export async function createSnapshot(vmUuidRaw: string, nameRaw: unknown, descri
     if (!definitions.live && await stopTracking(vmUuid, await allQcow2In(definitions.saved))) warnings.push(NEXT_IS_FULL);
     if (layered) {
       const { leftOut } = await startLayers(vmUuid, name, how, trace);
-      if (leftOut.length > 0) warnings.push(`${targetList(leftOut)} ${leftOut.length === 1 ? 'is not a qcow2 image, so it is' : 'are not qcow2 images, so they are'} not in this snapshot, and will not change when it is restored.`);
+      if (leftOut.length > 0) warnings.push(`${targetList(leftOut)} ${leftOut.length === 1 ? 'is not a qcow2 image in a file, so it is' : 'are not qcow2 images in files, so they are'} not in this snapshot, and will not change when it is restored.`);
     } else if (definitions.live) {
       // With the memory, and so with nothing left for the guest to flush. A freeze would be saved too,
       // and the guest would come back frozen.
@@ -199,12 +207,13 @@ export async function createSnapshot(vmUuidRaw: string, nameRaw: unknown, descri
         name, description, createdAt: new Date(), parent: await currentSnapshot(vmUuid), domainXml: await getWholeXml(vmUuid),
         targets: inIt.map((disk) => disk.target), others: [...disks.filter((disk) => !inIt.includes(disk)).map((disk) => disk.target), ...definitions.others],
       });
-      await takeInside(qcow2In(disks), name, trace);
-      try {
-        await tellLibvirt(vmUuid, record, trace);
-      } catch (err) {
-        await dropInside(qcow2In(disks), name, trace);
-        throw err;
+      const libvirtDoes = disks.some(isElsewhere) || await takeInside(qcow2In(disks), name, trace).then(() => false, ifClosed(true));
+      if (libvirtDoes) await virsh(['snapshot-create-as', vmUuid, name, ...how, '--atomic'], trace, ALL_DAY);
+      else {
+        await tellLibvirt(vmUuid, record, trace).catch(async (err: unknown) => {
+          await dropInside(qcow2In(disks), name, trace);
+          throw err;
+        });
       }
     }
     return { output: formatTrace(trace), ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}) };
@@ -252,13 +261,19 @@ export async function deleteSnapshot(vmUuidRaw: string, name: string, opts: { me
       return { output: formatTrace(trace), ...(notes.length > 0 ? { note: notes.join(' ') } : {}) };
     }
 
+    await openDisks((await readDefinitions(vmUuid)).saved, trace);
     if (!usesLayers(going)) {
       await settleLayers(vmUuid, trace);
       const { live, now, saved } = await readDefinitions(vmUuid);
-      const images = qcow2In(live ? now : saved);
+      const disks = live ? now : saved;
+      const [images, elsewhere] = [qcow2In(disks), disks.some(isElsewhere)];
       // In none of them it is only a record: its image was moved or replaced since.
-      if (!live) await dropInside(images, name, trace);
-      else if ((await Promise.all(images.map((image) => keeps(image, name)))).includes(true)) await dropInRunning(vmUuid, name, trace);
+      if (live) {
+        if (elsewhere || (await Promise.all(images.map((image) => keeps(image, name).catch(ifClosed(true))))).includes(true)) await dropInRunning(vmUuid, name, trace);
+      } else if (elsewhere || await dropInside(images, name, trace).then(() => false, ifClosed(true))) {
+        await virsh(['snapshot-delete', vmUuid, '--snapshotname', name], trace, ALL_DAY);
+        return { output: formatTrace(trace) };
+      }
       await forget(vmUuid, going, records, trace);
       return { output: formatTrace(trace) };
     }
@@ -336,10 +351,12 @@ async function assertImagesThere(record: SnapshotRecord): Promise<void> {
 /** The same for one kept inside the images. Returns the disks that have been moved since, and where they are. */
 async function findImages(record: SnapshotRecord, current: readonly DomainDisk[]): Promise<Array<{ target: string; file: string }>> {
   const moved: Array<{ target: string; file: string }> = [];
+  // Of a closed one there is only the record to go by.
+  const isIn = (image: string) => keeps(image, record.name).catch(ifClosed(true));
   for (const disk of record.disks.filter(isQcow2)) {
-    if (await keeps(disk.source, record.name)) continue;
+    if (await isIn(disk.source)) continue;
     const now = current.find((d) => d.target === disk.target && isQcow2(d));
-    if (!now || now.source === disk.source || !await keeps(now.source, record.name)) {
+    if (!now || now.source === disk.source || !await isIn(now.source)) {
       throw conflict(`"${record.name}" can't be restored, and the VM was left as it is: the snapshot is not in ${disk.source} any more.`);
     }
     moved.push({ target: disk.target, file: now.source });
@@ -350,7 +367,7 @@ async function findImages(record: SnapshotRecord, current: readonly DomainDisk[]
 /** Refuses if QEMU, asked for this snapshot by name as it is for one with memory, would bring back another. */
 async function assertNotMistaken(images: readonly string[], name: string): Promise<void> {
   for (const image of images) {
-    const other = takenFor(name, await snapshotsInside(image));
+    const other = takenFor(name, await snapshotsInside(image).catch(ifClosed([])));
     if (!other) continue;
     throw conflict(`"${name}" can't be restored while there is also "${other.name}", and the VM was left as it is: that one is number ${name} inside the disk, ` +
       `so QEMU would bring it back in place of this one. Delete "${other.name}" first, or make a template of "${name}".`);
@@ -400,6 +417,8 @@ export async function revertSnapshot(vmUuidRaw: string, name: string): Promise<{
     const record = await asTaken(found.record);
     const { live, now, saved, memorySaved } = await readDefinitions(vmUuid);
     const withMemory = hasMemory(record);
+    const open = () => openDisks([...saved, ...record.disks], trace);
+    await open();
 
     // Everything that could stop it, ahead of anything that stops the VM.
     const moved = usesLayers(record) ? (await assertImagesThere(record), []) : await findImages(record, live ? now : saved);
@@ -417,7 +436,11 @@ export async function revertSnapshot(vmUuidRaw: string, name: string): Promise<{
     const images = [...qcow2In(live ? now : saved), ...qcow2In(record.disks), ...moved.map(({ file }) => file)];
     const lost = (live ? now : saved).filter((disk) => isImage(disk) && !record.disks.some(({ target }) => target === disk.target));
     const were = usesLayers(record) ? await filesOf(vmUuid, await readSnapshots(vmUuid)) : [];
-    const stopTrackingIt = async () => { if (await stopTracking(vmUuid, images)) warnings.push(NEXT_IS_FULL); };
+    const stopTrackingIt = async () => {
+      // Root's again, those of another tool, now that the VM has stopped.
+      await open();
+      if (await stopTracking(vmUuid, images)) warnings.push(NEXT_IS_FULL);
+    };
     // Under the name it has now: libvirt refuses a VM's own UUID under any other, and a rename since
     // the snapshot changes nothing inside it.
     const { name: currentName } = await needVm(vmUuid);
@@ -471,7 +494,13 @@ export async function revertSnapshot(vmUuidRaw: string, name: string): Promise<{
           await stopTrackingIt();
           await defineXml(definitionOn(moved), trace);
           try {
-            await goBackInside(inIt, name, trace);
+            if (record.disks.some(isElsewhere) || await goBackInside(inIt, name, trace).then(() => false, ifClosed(true))) {
+              // By its name, and to the definition in the record.
+              await assertNotMistaken(inIt, name);
+              if (fixed !== xml) await asFile(fixed, (file) => virsh(['snapshot-create', vmUuid, file, '--redefine'], trace));
+              await virsh(['snapshot-revert', vmUuid, '--snapshotname', name, '--force'], trace, ALL_DAY);
+              await defineXml(definitionOn(moved), trace);
+            }
           } catch (err) {
             await defineXml(before, trace);
             throw err;
@@ -533,7 +562,9 @@ export async function exportSnapshotAsTemplate(
   await needVm(vmUuid);
   return whileHolding(vmUuid, 'one of its snapshots is being copied', HOLD_FROM_CHANGE, async () => {
     const trace: TraceEntry[] = [];
-    const record = await asTaken((await readSnapshot(vmUuid, name)).record);
+    const taken = (await readSnapshot(vmUuid, name)).record;
+    await openDisks([...(await readDefinitions(vmUuid)).saved, ...taken.disks], trace);
+    const record = await asTaken(taken);
     const images = record.disks.filter(isQcow2);
     const disk = images.find((d) => d.target === 'vda') ?? images[0];
     if (!disk) throw conflict('This snapshot has no disk image in it to make a template from.');

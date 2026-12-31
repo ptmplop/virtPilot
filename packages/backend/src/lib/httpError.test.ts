@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Response } from 'express';
-import { conflict, failureForLog, failureOf, HttpError, notFound, sendFailure, StorageAway, UnlessAnyway } from './httpError.js';
+import { conflict, failureForLog, failureOf, HttpError, ifClosed, ImageClosed, notFound, sendFailure, StorageAway, UnlessAnyway } from './httpError.js';
 import { validateFilename } from './validate.js';
 
 // What execFile rejects with: the message starts with the whole command line.
@@ -115,5 +115,28 @@ describe('failureForLog', () => {
 
   it('is the words alone where nothing was run', () => {
     expect(failureForLog(conflict('That name is taken.'))).toBe('That name is taken.');
+  });
+});
+
+describe('an image that is closed to VirtPilot', () => {
+  const why = ran('sudo -n -u libvirt-qemu /usr/bin/qemu-img info /srv/a.qcow2', "qemu-img: Could not open '/srv/a.qcow2': Could not open '/srv/a.qcow2': Permission denied");
+  const closed = new ImageClosed('/srv/a.qcow2', why);
+
+  it('is a refusal in words, with the command only in the log', () => {
+    const { status, error } = failureOf(closed);
+    expect(status).toBe(409);
+    expect(error).toMatch(/^\/srv\/a\.qcow2 is closed to libvirt-qemu/);
+    expect(error).not.toContain('qemu-img');
+    expect(failureForLog(closed)).toContain('$ sudo -n -u libvirt-qemu /usr/bin/qemu-img info /srv/a.qcow2');
+  });
+
+  it('is never taken for one that is gone', () => {
+    expect(closed).not.toBeInstanceOf(HttpError);
+  });
+
+  it('is passed over by what can do without looking, and nothing else is', () => {
+    expect(ifClosed('unknown')(closed)).toBe('unknown');
+    const gone = conflict('The disk image /srv/a.qcow2 is not there.');
+    expect(() => ifClosed('unknown')(gone)).toThrow(gone);
   });
 });

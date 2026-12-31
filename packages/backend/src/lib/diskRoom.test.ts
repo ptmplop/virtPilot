@@ -44,6 +44,12 @@ describe('whyNoRoom', () => {
   });
 });
 
+describe('where nobody says how full it is', () => {
+  it('refuses nothing', () => {
+    expect(whyNoRoom('/mnt/sshfs', 500 * GB, { freeBytes: 0, totalBytes: 0 })).toBeNull();
+  });
+});
+
 describe('on a real disk', () => {
   it('refuses what no disk holds, as something the storage has no room for', async () => {
     await expect(assertRoom(os.tmpdir(), 1)).resolves.toBeUndefined();

@@ -3180,7 +3180,9 @@ function MetricsTab({ vmUuid, vmStatus }: { vmUuid: string; vmStatus: VmStatus }
             <p className="mt-1 text-[12.5px] text-muted-foreground">
               {range === 'live'
                 ? 'Waiting for live samples…'
-                : 'Metrics are sampled every 30 seconds. History will appear shortly.'}
+                : range === '7d' || range === '30d'
+                  ? 'This view has one point for each full hour the VM has run. The first ones come within two or three hours.'
+                  : 'Metrics are sampled every 30 seconds. History will appear shortly.'}
             </p>
           </Panel>
         )}

@@ -477,7 +477,7 @@ function HostMetricCard({
       <div className="px-4 pb-3 pt-4">
         {loading || data.length < 2 ? (
           <div
-            className="flex items-center justify-center text-[12.5px] text-muted-foreground"
+            className="flex items-center justify-center text-center text-[12.5px] text-muted-foreground"
             style={{ height: chartHeight + 18 }}
           >
             {loading ? 'Loading…' : waiting}
@@ -1215,7 +1215,8 @@ export function DashboardPage() {
     range === 'live' ? '1h' : range,
     historyEnabled,
   );
-  const waiting = !historyEnabled || persisted ? undefined
+  const waiting = !historyEnabled ? undefined
+    : persisted ? (range === '7d' || range === '30d' ? 'One point for each full hour. The first ones come within two or three hours.' : undefined)
     : historyError ? apiErrorMessage(historyError, "These samples can't be shown right now.")
     : historyLoading ? 'Loading…' : undefined;
 

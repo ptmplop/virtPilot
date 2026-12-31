@@ -8,8 +8,9 @@ import { randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { badRequest, conflict, failureOf } from '../lib/httpError.js';
 import { validateNicModel, validatePositiveInt, validateVmName } from '../lib/validate.js';
-import { buildCloudInitIso, deleteCloudInitArtifacts, getHostSshPublicKey, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
+import { buildCloudInitIso, deleteCloudInitArtifacts, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
 import { findVm, virsh } from './domain.js';
+import { hostKey } from './hostKey.js';
 import * as networkService from './networkService.js';
 import * as storageService from './storageService.js';
 import { type TraceEntry, formatTrace } from './traceService.js';
@@ -106,9 +107,9 @@ export async function createVm(req: CreateVmRequest): Promise<{ uuid: string; na
     let domainXml: string;
     if (templatePath) {
       const diskPath = await storageService.createVmDisk(uuid, templatePath, diskGb, req.storageDirId, trace);
-      const hostKey = await getHostSshPublicKey();
+      const ours = (await hostKey())?.publicKey;
       const sshKeys = [...(cloudInit!.sshKeys ?? [])];
-      if (hostKey && !sshKeys.includes(hostKey)) sshKeys.push(hostKey);
+      if (ours && !sshKeys.includes(ours)) sshKeys.push(ours);
       const seedNics = wanted.map(({ network, ip, isPrimary, mac }): NicCloudInit => nicCloudInitFor(network, mac, isPrimary, ip));
       const cloudInitIsoPath = await buildCloudInitIso(uuid, { ...cloudInit!, sshKeys, nics: seedNics }, trace);
       domainXml = buildDomainXml({ ...machine, diskPath, cloudInitIsoPath });

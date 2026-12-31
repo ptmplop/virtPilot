@@ -79,8 +79,10 @@ export function parseNetworkTitle(raw: unknown): string {
 export interface HostRoute {
   cidr: string;
   dev: string;
-  /** The host is on this network itself, rather than reaching it through a router. */
+  /** The host is on this network itself, rather than reaching it through a router or a tunnel. */
   direct: boolean;
+  /** An address of the host's own, as the local table has them. One on a tunnel can be in no other. */
+  own?: true;
 }
 
 /** `ip -j -4 route show`: the networks this host is on or has a route to. The default route is no network, but its router is somewhere. */
@@ -98,7 +100,9 @@ export function parseHostRoutes(json: string): HostRoute[] {
     const routers = [route.gateway, ...(Array.isArray(route.nexthops) ? route.nexthops.map((hop: { gateway?: unknown }) => hop?.gateway) : [])]
       .filter((gw): gw is string => typeof gw === 'string' && address.test(gw));
     const dst = typeof route.dst === 'string' && /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(route.dst) ? route.dst : null;
-    const network = dst ? [{ cidr: dst.includes('/') ? dst : `${dst}/32`, dev, direct: dev !== '' && routers.length === 0 && route.via === undefined }] : [];
+    // Those are the ones that go with an address of the host's, which the kernel mostly adds itself. A tunnel's have no router either.
+    const isOnIt = routers.length === 0 && route.via === undefined && (route.protocol === 'kernel' || typeof route.prefsrc === 'string');
+    const network = dst ? [{ cidr: dst.includes('/') ? dst : `${dst}/32`, dev, direct: dev !== '' && isOnIt, ...(route.type === 'local' ? { own: true as const } : {}) }] : [];
     return [...network, ...routers.map((gw) => ({ cidr: `${gw}/32`, dev, direct: true }))];
   });
 }
@@ -113,8 +117,8 @@ function span(cidr: string): { lo: number; hi: number } {
 
 /**
  * The route of the host's that a network of its own on `cidr` would take over, or be lost
- * behind. A wider network behind a router is neither: the new one is simply the more exact
- * route, and carving it out of that is the operator's choice.
+ * behind. A wider network behind a router or a tunnel is neither: the new one is simply the more
+ * exact route, and carving it out of that is the operator's choice.
  */
 export function routeInTheWay(cidr: string, routes: readonly HostRoute[]): HostRoute | null {
   const mine = span(cidr);
@@ -123,4 +127,19 @@ export function routeInTheWay(cidr: string, routes: readonly HostRoute[]): HostR
     if (mine.lo > theirs.hi || theirs.lo > mine.hi) return false;
     return route.direct || (mine.lo <= theirs.lo && mine.hi >= theirs.hi);
   }) ?? null;
+}
+
+/** The IPv4 ranges a libvirt network gives this host an address in. Without a mask libvirt goes by the class of the address (measured). */
+export function rangesOf(networkXml: string): string[] {
+  return [...networkXml.matchAll(/<ip\b([^>]*)>/g)].flatMap(([, attributes]) => {
+    const value = (name: string) => attributes.match(new RegExp(`\\s${name}=['"]([^'"]+)['"]`))?.[1];
+    const address = value('address');
+    if (!address || isIP(address) !== 4) return [];
+    const octets = (value('netmask') ?? '').split('.').map(Number);
+    const first = Number(address.split('.')[0]);
+    const prefix = value('prefix') ?? (octets.length === 4
+      ? octets.map((octet) => octet.toString(2).padStart(8, '0')).join('').lastIndexOf('1') + 1
+      : first < 128 ? 8 : first < 192 ? 16 : 24);
+    return [`${address}/${prefix}`];
+  });
 }

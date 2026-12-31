@@ -3,13 +3,13 @@
 // libvirt has qemu-img do that work as root, whom a network share may trust with nothing. It then
 // can't take one or go back to one, and says it has deleted one that is still in there with all of its
 // space (measured on 10.0). So it is done here, as the user QEMU runs as, and libvirt is only told.
-// With the VM running QEMU does it itself.
+// With the VM running QEMU does it itself. An image that is closed to that user is the other way
+// round, and left to libvirt by whoever asks: everything here throws ImageClosed for one.
 
 import type { TraceEntry } from './traceService.js';
-import { conflict, failureOf, HttpError } from '../lib/httpError.js';
-import { fileExists } from './diskChain.js';
+import { conflict, failureOf, HttpError, ImageClosed } from '../lib/httpError.js';
+import { mayBeThere, onImage } from './diskChain.js';
 import { ALL_DAY, virsh } from './domain.js';
-import { qemuImg } from './safeExec.js';
 import { assertFileReady } from './storageDirService.js';
 
 export interface InsideSnapshot {
@@ -22,7 +22,7 @@ export interface InsideSnapshot {
 
 export async function snapshotsInside(image: string): Promise<InsideSnapshot[]> {
   await assertFileReady(image);
-  const info = JSON.parse(await qemuImg(['info', '-U', '-f', 'qcow2', '--output=json', image], { timeout: 60_000 })) as {
+  const info = JSON.parse(await onImage(image, ['info', '-U', '-f', 'qcow2', '--output=json', image], { timeout: 60_000 })) as {
     snapshots?: Array<{ id: string; name: string; 'vm-state-size'?: number }>;
   };
   return (info.snapshots ?? []).map((snap) => ({ id: String(snap.id), name: snap.name, memory: snap['vm-state-size'] ?? 0 }));
@@ -30,7 +30,7 @@ export async function snapshotsInside(image: string): Promise<InsideSnapshot[]> 
 
 export async function keeps(image: string, name: string): Promise<boolean> {
   await assertFileReady(image);
-  return await fileExists(image) && (await snapshotsInside(image)).some((snap) => snap.name === name);
+  return await mayBeThere(image) && (await snapshotsInside(image)).some((snap) => snap.name === name);
 }
 
 /**
@@ -45,7 +45,7 @@ export async function takeInside(images: readonly string[], name: string, trace:
   const taken: string[] = [];
   try {
     for (const image of images) {
-      await qemuImg(['snapshot', '-c', name, image], { timeout: ALL_DAY, trace });
+      await onImage(image, ['snapshot', '-c', name, image], { timeout: ALL_DAY, trace });
       taken.push(image);
     }
   } catch (err) {
@@ -55,7 +55,7 @@ export async function takeInside(images: readonly string[], name: string, trace:
 }
 
 export async function dropInside(images: readonly string[], name: string, trace: TraceEntry[]): Promise<void> {
-  for (const image of images) if (await keeps(image, name)) await qemuImg(['snapshot', '-d', name, image], { timeout: ALL_DAY, trace });
+  for (const image of images) if (await keeps(image, name)) await onImage(image, ['snapshot', '-d', name, image], { timeout: ALL_DAY, trace });
 }
 
 /**
@@ -77,8 +77,9 @@ export async function goBackInside(images: readonly string[], name: string, trac
     return found.id;
   }));
   for (const [i, image] of images.entries()) {
-    await qemuImg(['snapshot', '-a', ids[i], image], { timeout: ALL_DAY, trace }).catch((err: unknown) => {
-      if (i === 0) throw err;
+    await onImage(image, ['snapshot', '-a', ids[i], image], { timeout: ALL_DAY, trace }).catch((err: unknown) => {
+      // libvirt puts all of them back, and with one that is there already that changes nothing.
+      if (i === 0 || err instanceof ImageClosed) throw err;
       const { status, error } = failureOf(err);
       throw new HttpError(status, `${images.slice(0, i).join(', ')} ${i === 1 ? 'is' : 'are'} back at "${name}" and ${images.slice(i).join(', ')} ${images.length - i === 1 ? 'is' : 'are'} not. ${error} Restore the snapshot again once that is put right, before this VM is started.`, err);
     });

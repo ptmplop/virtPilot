@@ -12,6 +12,7 @@ import {
   parseDnsServers,
   parseHostRoutes,
   parseNetworkTitle,
+  rangesOf,
   routeInTheWay,
   withClientIdsIgnored,
 } from '../lib/natNetwork.js';
@@ -258,9 +259,23 @@ function poolRange(raw: unknown): AddressRange {
 
 /** Only for a network this host gets an address on. With its own subnet taken over, it can lose the way to its gateway, and be out of reach. */
 async function refuseHostOverlap(cidr: string): Promise<void> {
-  const route = routeInTheWay(cidr, parseHostRoutes(await run('ip', ['-j', '-4', 'route', 'show'])));
-  if (!route) return;
-  throw new NetworkError(`${cidr} overlaps ${route.cidr.replace(/\/32$/, '')}, which this host already reaches${route.dev ? ` through ${route.dev}` : ''}. Choose another range.`, 409);
+  const tables = await Promise.all(['main', 'local'].map((table) => run('ip', ['-j', '-4', 'route', 'show', 'table', table])));
+  const route = routeInTheWay(cidr, tables.flatMap(parseHostRoutes));
+  if (route) {
+    const which = route.own ? `is this host's own address on ${route.dev}` : `this host already reaches${route.dev ? ` through ${route.dev}` : ''}`;
+    throw new NetworkError(`${cidr} overlaps ${route.cidr.replace(/\/32$/, '')}, which ${which}. Choose another range.`, 409);
+  }
+  // One that isn't running has no route. Of two with one range libvirt starts whichever comes first at the next boot, and the other one's VMs are without a network.
+  for (const name of await libvirtNetworks(['--inactive', '--autostart'])) {
+    const taken = rangesOf(await virsh(['net-dumpxml', '--inactive', name])).find((range) => cidrsOverlap(cidr, range));
+    if (!taken) continue;
+    const { networkAddr, prefix } = parseCidr(taken);
+    throw new NetworkError(`${cidr} overlaps ${networkAddr}/${prefix}, which libvirt's network "${name}" takes when this host starts. Choose another range.`, 409);
+  }
+}
+
+async function libvirtNetworks(which: readonly string[]): Promise<string[]> {
+  return (await virsh(['net-list', ...which, '--name'])).split('\n').map((name) => name.trim()).filter(Boolean);
 }
 
 function refuseTakenName(name: string, networks: Network[]): void {
@@ -319,7 +334,7 @@ function nextBridgeIndex(networks: Network[]): number {
  * too, as a definition that isn't running still holds its bridge's name.
  */
 async function freeBridgeName(networks: Network[]): Promise<string> {
-  const defined = (await virsh(['net-list', '--all', '--name'])).split('\n').map((name) => name.trim()).filter(Boolean);
+  const defined = await libvirtNetworks(['--all']);
   const infos = await virshBatch(defined.map((name) => ['net-info', name]));
   const taken = new Set([
     ...await fs.readdir('/sys/class/net'),

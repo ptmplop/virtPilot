@@ -16,7 +16,8 @@ import { stripBackingStores } from '../lib/hostdevXml.js';
 import { conflict, failureOf, HttpError } from '../lib/httpError.js';
 import { foldable, isPassingLayer, layerTarget, readIn, unread, type Fold, type ImageTree } from '../lib/snapshotChain.js';
 import type { SnapshotRecord } from '../lib/snapshotXml.js';
-import { backingOf, chainOf, fileExists } from './diskChain.js';
+import { isKeptOut } from '../lib/storageErrors.js';
+import { assertCanWriteBeside, backingOf, chainOf, fileExists, mayBeThere } from './diskChain.js';
 import { ALL_DAY, asFile, assertMemoryNotSaved, changeDefinition, readDefinitions, virsh, type Definitions } from './domain.js';
 import { qemuImg } from './safeExec.js';
 import { readSnapshot, readSnapshots } from './snapshotRecords.js';
@@ -29,6 +30,7 @@ import { makeImage, vmFolders } from './storageService.js';
  */
 export async function makeLayer(on: { source: string; format: string }, name: string, trace?: TraceEntry[]): Promise<string> {
   const folder = path.dirname(on.source);
+  await assertCanWriteBeside(on.source, "This kind of snapshot makes a new file beside each disk. A clone of this VM has its disks in VirtPilot's own folder.");
   for (let n = 1; ; n++) {
     const file = path.join(folder, n === 1 ? `${name}.qcow2` : `${name}-${n}.qcow2`);
     if (await fileExists(file)) continue;
@@ -69,7 +71,7 @@ export async function asTaken(snapshot: SnapshotRecord): Promise<SnapshotRecord>
       if (err instanceof HttpError && err.status === 409) return null; // tidied up since
       throw err;
     });
-    if (image && image !== path.normalize(disk.source) && await fileExists(image)) domainXml = withDiskSource(domainXml, target, image);
+    if (image && image !== path.normalize(disk.source) && await mayBeThere(image)) domainXml = withDiskSource(domainXml, target, image);
   }
   return domainXml === snapshot.domainXml ? snapshot : { ...snapshot, domainXml, disks: parseDomainDisks(domainXml) };
 }
@@ -93,7 +95,15 @@ export async function putRecordsRight(vmUuid: string, snapshots: readonly Snapsh
 async function onRecord(vmUuid: string): Promise<string[][]> {
   const names = new Set((await listDiskLocationsForVm(vmUuid)).map((loc) => loc.diskFilename));
   const files = (await vmFolders(vmUuid)).flatMap(({ folder, files: all }) => all.filter((name) => names.has(name)).map((name) => path.join(folder, name)));
-  return Promise.all(files.map((source) => chainOf({ source, format: 'qcow2' }, { asFarAsThere: true })));
+  return Promise.all(files.map((source) => chainOf({ source, format: 'qcow2' }, { asFarAsThere: true, evenIfClosed: true })));
+}
+
+/** Where VirtPilot may not look it can have made no layer either, and so has nothing to delete. */
+async function namesIn(folder: string): Promise<string[]> {
+  return fs.readdir(folder).catch((err: NodeJS.ErrnoException) => {
+    if (isKeptOut(folder, err.code)) return [];
+    throw err;
+  });
 }
 
 /**
@@ -109,8 +119,8 @@ async function treeOf(vmUuid: string, definitions: Definitions, records: readonl
   const holding = new Set(snapshots.filter((snap) => snap.layers.length === 0).flatMap((snap) => images(snap.disks)).map((disk) => disk.source));
   const next = images(definitions.saved).filter((disk) => !isCurrent.has(disk.source));
 
-  const disks = await Promise.all(current.map(async (disk) => ({ target: disk.target, chain: await chainOf(disk) })));
-  const afterwards = await Promise.all(next.map((disk) => chainOf(disk)));
+  const disks = await Promise.all(current.map(async (disk) => ({ target: disk.target, chain: await chainOf(disk, { evenIfClosed: true }) })));
+  const afterwards = await Promise.all(next.map((disk) => chainOf(disk, { evenIfClosed: true })));
   // By name, as a folder can have two paths.
   const attached = new Set([...disks.map(({ chain }) => chain), ...afterwards].flat().map((file) => path.basename(file)));
   const kept = [
@@ -137,14 +147,14 @@ async function treeOf(vmUuid: string, definitions: Definitions, records: readonl
     looked.add(folder);
   }
   for (const folder of new Set([...own].map((file) => path.dirname(file)))) {
-    if (!looked.has(folder)) look(folder, await fs.readdir(folder), false);
+    if (!looked.has(folder)) look(folder, await namesIn(folder), false);
   }
   return { disks, kept, holding, own, layers: [...layers] };
 }
 
 /** What a snapshot goes back to, disk by disk. */
 async function chainsOf(snapshot: SnapshotRecord): Promise<string[][]> {
-  return Promise.all(images(snapshot.disks).map((disk) => chainOf(disk).catch((err: unknown) => {
+  return Promise.all(images(snapshot.disks).map((disk) => chainOf(disk, { evenIfClosed: true }).catch((err: unknown) => {
     if (!(err instanceof HttpError)) throw err;
     throw new HttpError(err.status, `The snapshot "${snapshot.name}" can't be read. ${err.message}`, err);
   })));
@@ -179,7 +189,7 @@ export async function builtOn(vmUuid: string, file: string): Promise<string | un
 /** Refuses to replace these disks, or to keep them without the VM, while another file on record is built on one: see `keepLost`. */
 export async function assertNothingBuiltOn(vmUuid: string, disks: readonly DomainDisk[]): Promise<void> {
   for (const disk of images(disks)) {
-    for (const image of ownIn(await chainOf(disk, { asFarAsThere: true }), vmUuid)) {
+    for (const image of ownIn(await chainOf(disk, { asFarAsThere: true, evenIfClosed: true }), vmUuid)) {
       const other = await builtOn(vmUuid, image);
       if (other) throw conflict(`The disk file ${other} is built on this VM's disk ${disk.target}, and can't be read without it as it is now. Delete that file on the Disks tab first.`);
     }
@@ -192,7 +202,7 @@ export async function imagesInUse(vmUuid: string): Promise<Map<string, string>> 
   const using = new Map<string, string>();
   const add = async (disks: readonly DomainDisk[], who: (disk: DomainDisk) => string) => {
     for (const disk of images(disks)) {
-      for (const file of using.has(disk.source) ? [] : await chainOf(disk)) if (!using.has(file)) using.set(file, who(disk));
+      for (const file of using.has(disk.source) ? [] : await chainOf(disk, { evenIfClosed: true })) if (!using.has(file)) using.set(file, who(disk));
     }
   };
   await add([...now, ...saved], (disk) => `the disk ${disk.target}`);

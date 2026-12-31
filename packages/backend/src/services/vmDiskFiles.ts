@@ -7,7 +7,7 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { isImage } from '../lib/domainDisks.js';
 import { withDiskSource } from '../lib/domainEdits.js';
-import { badRequest, conflict, failureOf, HttpError, notFound } from '../lib/httpError.js';
+import { badRequest, conflict, failureOf, HttpError, ifClosed, notFound } from '../lib/httpError.js';
 import { arrivingName } from '../lib/moveFile.js';
 import { layerTarget } from '../lib/snapshotChain.js';
 import { validateVmUuid } from '../lib/validate.js';
@@ -67,7 +67,8 @@ async function targetsByFile(vm: VmFiles, files: readonly string[]): Promise<Map
   }
   // With snapshots a disk is written to in a layer, and the file on record is further down.
   for (const disk of targets.size < files.length ? vm.images : []) {
-    const chain = await chainOf(disk).then((all) => Promise.all(all.map(identityOf)), () => null);
+    // One that is closed to VirtPilot was made elsewhere, and is on none of these. Deleting one looks more closely.
+    const chain = await chainOf(disk).catch(ifClosed([disk.source])).then((all) => Promise.all(all.map(identityOf)), () => null);
     found(disk.target, (identity) => !chain || chain.includes(identity));
   }
   return targets;

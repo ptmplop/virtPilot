@@ -14,7 +14,7 @@ import { layerTarget } from '../lib/snapshotChain.js';
 import { validateVmUuid } from '../lib/validate.js';
 import { assertCopiesFit } from './copyRoom.js';
 import { copyVmDisks, type CopyMethod, type DiskCopyOptions, type DiskCopyResult, type DiskCopySpec } from './diskCopyService.js';
-import { fileExists } from './diskChain.js';
+import { assertCanWriteBeside, fileExists, openDisks } from './diskChain.js';
 import { ALL_DAY, dropSavedMemory, findVm, getVmXml, isLive, listDomains, needVm, readDefinitions, type VmBasics } from './domain.js';
 import { assertNothingBuiltOn, forgetCachedChain, mergeEverything, settleLayers } from './imageLayers.js';
 import * as libvirtBackup from './libvirtBackupService.js';
@@ -858,6 +858,7 @@ async function takeBackup(vm: VmBasics, id: string, opts: CreateBackupOptions): 
 
     const definitions = await readDefinitions(vmUuid);
     const { live } = definitions;
+    await openDisks(definitions.saved, trace);
     const { images, rest, notes: without } = planCopy(definitions, 'this backup');
     if (images.length === 0) throw conflict("None of this VM's disks is kept in an image file, so there is nothing to back up.");
     notes.push(...without);
@@ -1188,11 +1189,12 @@ export async function restoreBackup(sourceVmUuid: string, id: string, targetVmUu
       const them = snapshots.length === 1 ? 'it' : 'them';
       throw conflict(`This VM has ${snapshots.length === 1 ? 'the snapshot' : 'the snapshots'} ${namesOf(snapshots)}, and a restore replaces the disks ${them === 'it' ? 'it belongs' : 'they belong'} to. Delete ${them} first, or restore the backup as a new VM.`);
     }
+    await openDisks((await readDefinitions(vmUuid)).saved, trace);
     // So that each disk is one file again, with its own name.
     await mergeEverything(vmUuid, trace);
 
     const images = (await readDefinitions(vmUuid)).saved.filter(isImage);
-    const names = await copyNames(vmUuid, images);
+    const names = await copyNames(vmUuid, images, { evenIfClosed: true });
     const swaps = manifest.disks.flatMap((had) => {
       const filename = assertSafeBackupDiskFilename(had.filename);
       // Before 2.9.0 a backup taken with a snapshot active was named after its layer.
@@ -1207,11 +1209,7 @@ export async function restoreBackup(sourceVmUuid: string, id: string, targetVmUu
     if (untouched.length > 0) warnings.push(`${listed(untouched)} ${untouched.length === 1 ? 'is' : 'are'} not in the backup, and ${untouched.length === 1 ? 'was' : 'were'} left as ${untouched.length === 1 ? 'it is' : 'they are'}.`);
     for (const { disk } of swaps) {
       await assertFileReady(disk.source, { toRead: false });
-      // A VM made elsewhere can have them where only root may write.
-      const folder = path.dirname(disk.source);
-      await fs.access(folder, fs.constants.W_OK).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === 'EACCES') throw conflict(`VirtPilot's service user is not allowed to write in ${folder}, where this VM has its disks. Restore the backup as a new VM instead.`);
-      });
+      await assertCanWriteBeside(disk.source, 'Restore the backup as a new VM instead.');
     }
 
     try {

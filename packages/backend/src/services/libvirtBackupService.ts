@@ -19,11 +19,11 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { conflict } from '../lib/httpError.js';
+import { conflict, ifClosed } from '../lib/httpError.js';
 import { validateVmUuid, validateSnapshotName, validateDiskTarget, escapeXml } from '../lib/validate.js';
-import { fileExists } from './diskChain.js';
+import { mayBeThere, onImage } from './diskChain.js';
 import { ALL_DAY, findVm, isNoSuchVm } from './domain.js';
-import { qemuImg, virsh } from './safeExec.js';
+import { virsh } from './safeExec.js';
 import { assertFileReady } from './storageDirService.js';
 import type { TraceEntry } from './traceService.js';
 
@@ -137,7 +137,7 @@ export async function changedSince(vmUuid: string, checkpoint: string, targets: 
 
 /** What VirtPilot's backups left in an image to keep track of changes with. */
 async function trackersIn(image: string): Promise<string[]> {
-  const info = JSON.parse(await qemuImg(['info', '-f', 'qcow2', '--output=json', image], { timeout: 60_000 })) as { 'format-specific'?: { data?: { bitmaps?: Array<{ name: string }> } } };
+  const info = JSON.parse(await onImage(image, ['info', '-f', 'qcow2', '--output=json', image], { timeout: 60_000 })) as { 'format-specific'?: { data?: { bitmaps?: Array<{ name: string }> } } };
   return (info['format-specific']?.data?.bitmaps ?? []).map(({ name }) => name).filter(isVirtpilotCheckpoint);
 }
 
@@ -145,7 +145,8 @@ async function trackersIn(image: string): Promise<string[]> {
  * Stops keeping track of what a VM that is off changes in its disks, so that its next backup is a
  * full one. For what QEMU or libvirt won't do while they are tracked, and for what puts something
  * else in an image behind their back. Found in the images themselves, as a power cut leaves them
- * there without a checkpoint. Says whether there was anything to stop.
+ * there without a checkpoint. Says whether there was anything to stop. An image that is closed to
+ * VirtPilot keeps what is in it, and if that is in the way QEMU says so.
  */
 export async function stopTracking(vmUuid: string, images: Iterable<string>): Promise<boolean> {
   const names = (await listCheckpointNames(vmUuid)).filter(isVirtpilotCheckpoint);
@@ -153,9 +154,9 @@ export async function stopTracking(vmUuid: string, images: Iterable<string>): Pr
   let found = names.length > 0;
   for (const image of new Set(images)) {
     await assertFileReady(image);
-    if (!await fileExists(image)) continue;
-    for (const name of await trackersIn(image)) {
-      await qemuImg(['bitmap', '--remove', '-f', 'qcow2', image, name], { timeout: 60_000 });
+    if (!await mayBeThere(image)) continue;
+    for (const name of await trackersIn(image).catch(ifClosed([]))) {
+      await onImage(image, ['bitmap', '--remove', '-f', 'qcow2', image, name], { timeout: 60_000 }).catch(ifClosed(''));
       found = true;
     }
   }

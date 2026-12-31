@@ -5,10 +5,12 @@ export interface DomainDisk {
   target: string;
   device: 'disk' | 'cdrom';
   bus: string;
-  /** The file or device it reads. Empty for a drive with no disc in it. */
+  /** The file or device it reads, or `pool/volume` for one that is named that way. Empty for a drive with no disc in it. */
   source: string;
-  /** What the source is to libvirt: 'file', 'block', 'network'. */
+  /** What the source is to libvirt: 'file', 'block', 'network', 'volume'. */
   sourceType: string;
+  /** libvirt starts the VM without it if it isn't there. */
+  optional?: true;
   /** How the image is read: 'qcow2', 'raw'. */
   format: string;
   bootOrder?: number;
@@ -34,7 +36,8 @@ function attribute(tag: string | undefined, name: string): string | undefined {
 }
 
 function sourceOf(tag: string | undefined): string {
-  return attribute(tag, 'file') ?? attribute(tag, 'dev') ?? attribute(tag, 'name') ?? '';
+  const volume = attribute(tag, 'volume');
+  return attribute(tag, 'file') ?? attribute(tag, 'dev') ?? attribute(tag, 'name') ?? (volume === undefined ? '' : `${attribute(tag, 'pool')}/${volume}`);
 }
 
 /** Whether it is a disk kept in a file, which is what VirtPilot makes and all it can snapshot, grow or move. */
@@ -58,14 +61,16 @@ export function parseDomainDisks(xml: string): DomainDisk[] {
     const name = attribute(target, 'dev');
     if (!name) continue;
     const order = Number(attribute(own.match(/<boot\b[^>]*>/)?.[0], 'order'));
+    const from = own.match(/<source\b[^>]*>/)?.[0];
     disks.push({
       target: name,
       device,
       bus: attribute(target, 'bus') ?? '',
-      source: sourceOf(own.match(/<source\b[^>]*>/)?.[0]),
+      source: sourceOf(from),
       sourceType: attribute(open, 'type') ?? 'file',
       format: attribute(own.match(/<driver\b[^>]*>/)?.[0], 'type') ?? 'raw',
       ...(order > 0 ? { bootOrder: order } : {}),
+      ...(attribute(from, 'startupPolicy') === 'optional' ? { optional: true } : {}),
       under: [...chain.matchAll(/<source\b[^>]*>/g)].map(([tag]) => sourceOf(tag)).filter(Boolean),
       ...(attribute(block.match(/<mirror\b[^>]*>/)?.[0], 'job') === 'active-commit' ? { merging: true } : {}),
       xml: block,

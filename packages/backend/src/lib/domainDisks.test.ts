@@ -75,6 +75,17 @@ describe('parseDomainDisks', () => {
     expect(at('vdc')).toMatchObject({ sourceType: 'network', source: 'pool/image' });
   });
 
+  it('names a volume by its pool', () => {
+    const [disk] = parseDomainDisks(`<disk type='volume' device='disk'><driver name='qemu' type='qcow2'/><source pool='default' volume='web 1.qcow2' index='1'/><target dev='vda' bus='virtio'/></disk>`);
+    expect(disk).toMatchObject({ sourceType: 'volume', source: 'default/web 1.qcow2', format: 'qcow2' });
+  });
+
+  it('knows a disc that libvirt starts without', () => {
+    const [drive] = parseDomainDisks(`<disk type='file' device='cdrom'><source file='/srv/x.iso' startupPolicy='optional'/><target dev='sda' bus='sata'/></disk>`);
+    expect(drive).toMatchObject({ source: '/srv/x.iso', optional: true });
+    expect(at('sda').optional).toBeUndefined();
+  });
+
   it('never takes the far end of a copy job for the disk', () => {
     const [disk] = parseDomainDisks(`<disk type='file' device='disk'><source file='/a.qcow2'/><backingStore/>
       <mirror type='file' job='copy'><source file='/b.qcow2'/></mirror><target dev='vda' bus='virtio'/></disk>`);

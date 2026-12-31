@@ -2,7 +2,6 @@ import fs from 'fs/promises';
 import path from 'path';
 import { config } from '../config.js';
 import { type TraceEntry, execTraced } from './traceService.js';
-import { run } from './safeExec.js';
 import { validateVmUuid, validateMac } from '../lib/validate.js';
 import { parseCidr, type Network } from './networkService.js';
 import { badRequest } from '../lib/httpError.js';
@@ -137,38 +136,6 @@ export function buildNetworkConfig(nics: NicCloudInit[]): string {
   });
 
   return lines.join('\n');
-}
-
-export async function ensureHostSshKeypair(): Promise<string | null> {
-  const home = process.env.HOME ?? '/root';
-  const sshDir = path.join(home, '.ssh');
-  const keyPath = path.join(sshDir, 'id_ed25519');
-
-  try {
-    await fs.access(keyPath);
-    return keyPath;
-  } catch { /* not found — generate */ }
-
-  await fs.mkdir(sshDir, { recursive: true });
-  try { await fs.chmod(sshDir, 0o700); } catch { /* ignore */ }
-
-  try {
-    await run('ssh-keygen', ['-t', 'ed25519', '-f', keyPath, '-N', '', '-C', 'virtpilot-host']);
-    return keyPath;
-  } catch (err) {
-    console.error('Failed to generate SSH keypair:', err);
-    return null;
-  }
-}
-
-export async function getHostSshPublicKey(): Promise<string | null> {
-  const keyPath = await ensureHostSshKeypair();
-  if (!keyPath) return null;
-  try {
-    return (await fs.readFile(`${keyPath}.pub`, 'utf8')).trim();
-  } catch {
-    return null;
-  }
 }
 
 export async function buildCloudInitIso(vmUuidRaw: string, cfg: CloudInitConfig, trace?: TraceEntry[]): Promise<string> {

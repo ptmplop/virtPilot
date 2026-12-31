@@ -20,9 +20,11 @@ import { parseHostdevs, stripBackingStores, stripHostdevs } from '../lib/hostdev
 import { conflict, failureOf, HttpError } from '../lib/httpError.js';
 import { validateVmName, validateVmUuid, validateMac, escapeXml } from '../lib/validate.js';
 import * as backupService from './backupService.js';
-import { buildCloudInitIso, getHostSshPublicKey, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
+import { buildCloudInitIso, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
+import { openDisks } from './diskChain.js';
 import { copyVmDisks } from './diskCopyService.js';
 import { findVm, getVmXml, isLive, needVm, readDefinitions, virsh } from './domain.js';
+import { hostKey } from './hostKey.js';
 import { settleLayers } from './imageLayers.js';
 import * as networkService from './networkService.js';
 import { copyNvram, nvramOf } from './nvram.js';
@@ -337,8 +339,8 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       warnings.push('The source has no cloud-init credentials recorded, so no new seed was generated - the guest keeps its original hostname and login.');
     }
     if (canRegenerate) {
-      const hostPubKey = await getHostSshPublicKey();
-      const sshKeys = hostPubKey ? [hostPubKey] : [];
+      const ours = (await hostKey())?.publicKey;
+      const sshKeys = ours ? [ours] : [];
       cloudInitIsoPath = await buildCloudInitIso(
         uuid,
         {
@@ -420,6 +422,7 @@ export async function cloneVm(opts: CloneVmOptions): Promise<ProvisionResult & {
     await settleLayers(sourceUuid, before);
     const definitions = await readDefinitions(sourceUuid);
     const { live } = definitions;
+    await openDisks(definitions.saved, before);
     const { images, rest, notes: without } = planCopy(definitions, 'the clone');
     if (images.length === 0) throw conflict("None of this VM's disks is an image file, so there is nothing to clone.");
     const names = await copyNames(sourceUuid, images);

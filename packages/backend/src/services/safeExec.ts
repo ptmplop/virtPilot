@@ -3,8 +3,9 @@
 // boundary where child processes start, so a future audit only has to read
 // here to trust the rest of the codebase.
 
-import { execFile, spawn } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
+import { Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { setTimeout as sleep } from 'timers/promises';
 import { promisify } from 'util';
@@ -20,7 +21,7 @@ const execFileAsync = promisify(execFile) as (
   file: string,
   args: readonly string[],
   options?: { timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string; env?: NodeJS.ProcessEnv },
-) => Promise<{ stdout: string; stderr: string }>;
+) => Promise<{ stdout: string; stderr: string }> & { child: ChildProcess };
 
 interface RunOpts { timeout?: number; maxBuffer?: number; cwd?: string; trace?: TraceEntry[] }
 
@@ -35,12 +36,15 @@ function renderCmd(file: string, args: readonly string[]): string {
 export async function run(file: string, args: readonly string[], opts: RunOpts = {}): Promise<string> {
   const cmd = renderCmd(file, args);
   try {
-    const { stdout, stderr } = await execFileAsync(file, args, {
+    const running = execFileAsync(file, args, {
       timeout: opts.timeout,
       maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024,
       cwd: opts.cwd,
       env: toolEnv(),
     });
+    // Nobody is there to answer a tool that asks something, and it would wait for ever.
+    running.child.stdin?.end();
+    const { stdout, stderr } = await running;
     const out = String(stdout).trim();
     const err = String(stderr).trim();
     if (opts.trace) opts.trace.push({ cmd, stdout: out, stderr: err, exitCode: 0 });
@@ -142,6 +146,24 @@ export async function runSafe(file: string, args: readonly string[], opts: RunOp
 // as root. Use sparingly — most things should run unprivileged.
 export async function sudo(file: string, args: readonly string[], opts: RunOpts = {}): Promise<string> {
   return run('sudo', ['-n', file, ...args], opts);
+}
+
+// Plain sudo stays in this service's sandbox, which hides some of the host and has more of it read-only.
+// A unit of its own is outside that, and --pipe has it print here.
+const IN_A_UNIT = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--expand-environment=no', '--property=RuntimeMaxSec=30', '--'] as const;
+
+/** A short command as root, outside the sandbox. */
+export async function asRoot(file: string, args: readonly string[], trace?: TraceEntry[]): Promise<string> {
+  const [unit, ...how] = IN_A_UNIT;
+  return sudo(unit, [...how, file, ...args], { timeout: 40_000, trace });
+}
+
+/** The first bytes of a file, whoever's it is. Never to be shown to anybody: it can be any file of the host's. */
+export async function firstBytesAsRoot(file: string, bytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  const into = new Writable({ write(chunk: Buffer, _encoding, done) { chunks.push(chunk); done(); } });
+  await runInto('sudo', ['-n', ...IN_A_UNIT, 'head', '-c', String(bytes), '--', file], into);
+  return Buffer.concat(chunks);
 }
 
 export async function sudoSafe(file: string, args: readonly string[], opts: RunOpts = {}): Promise<string | null> {

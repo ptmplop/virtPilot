@@ -161,6 +161,8 @@ ssh root@$HOST "
 
 Expect: `disk.qcow2`, `<uuid>-nvram.fd`, `name.txt` in the system root vmDir; vm_disk_locations row pointing at `Local`'s id.
 
+On a host that has only just been installed, make the first six at the same moment instead, through the API: BIOS, UEFI and Secure Boot with a TPM, two of each. Every request ends with 201 within seconds, `pgrep ssh-keygen` finds nothing, and all six guests let the host in with the one key in `/usr/local/virtpilot/.ssh`. That is the only time this can be seen: for a second try on a test server, delete all VMs and then that key.
+
 ### 5.2 Start, console, stop
 
 Start the VM. Open the console. Confirm boot proceeds. Stop.
@@ -176,6 +178,29 @@ Delete with "remove storage". Verify:
 - vmDir is gone
 - vm_disk_locations rows for that uuid are gone
 - cloud-init artefacts gone
+
+### 5.5 VMs made with other tools
+
+What VirtPilot may not open itself, libvirt can. Make five with `virsh define`, each with two qcow2 disks and a guest that boots, its files off like this:
+
+| Files | Owner and mode while it is off |
+|---|---|
+| BIOS, `/var/lib/libvirt/images` | `root:root 0600`, as virt-manager and `virt-install` leave them |
+| UEFI, the same | the same |
+| BIOS, `/srv/x` | somebody else's, `0644` |
+| BIOS, `/srv/x` | somebody else's, `0600` |
+| BIOS, `/home/x`, with an ISO in `/tmp/x` | somebody else's, `0600` |
+
+1. Each one's page says nothing is wrong with its disks, off and running, and it starts. 2.18.0 to 2.18.2 refused all but the third.
+2. Snapshots, off: taken, gone back to (what came after is gone), deleted. Then the same running, with memory. The UEFI one is refused with a word on cloning it, as VirtPilot can't make a file in that folder.
+3. Off: growing a disk, a full backup (verify it), a restore into a new VM, a clone. They work for root's disks and are refused in words for those of somebody else that are closed; `0644` ones can be backed up and cloned.
+4. Somebody else's files are still theirs after all of it (`stat -c %U:%a`). Root's are `libvirt-qemu`'s after the first of 2 or 3, with a `chown` in Logs.
+5. `virsh start` still works at the end, and deleting the VM leaves its files.
+6. A template, and a disk kept from a VM, with an overlay on them that is root's alone or under `/home`: deleting either is refused naming that VM.
+7. A VM of VirtPilot's with a snapshot, a backup and a kept disk, given one more disk under `/home` with `virsh attach-disk`: it starts, the snapshot and the kept disk can be deleted, and the backup restored over it, leaving that disk as it is.
+8. The tool itself: `virt-install --import` with a guest that boots, plain and with `--boot uefi`, and one with `--disk size=3 --cdrom`, whose disk it makes (`root:root 0600` once off). All of 1 to 3, an incremental backup, a firewall, other resources, a restart. Deleted with its storage the disk goes, as `virt-install` has made a pool of that folder, and the ISO stays.
+9. A BIOS VM whose qcow2 disk is no file: `<disk type='volume'>` in a pool of libvirt's (AppArmor needs a rule for the pool's folder in `/etc/apparmor.d/local/abstractions/libvirt-qemu`, or libvirt itself can't start it a second time), and `<disk type='block'>` on an LVM volume. The Disks tab says which volume and how big, off and running. Snapshots off and running, back to each (a pattern written with `qemu-io` tells), and deleted. Backups, clones and growing it are refused in words. Deleted with its storage, the pool's volume goes and the LVM volume stays.
+10. A disc that is missing, with `startupPolicy='optional'` in its `<source>`: the page says that the VM starts without it, and it does. With `requisite` it is refused.
 
 ---
 
@@ -331,6 +356,10 @@ A VM attached with `virsh attach-interface <vm> network virtpilot-<id> --config`
 
 A port forward on a NAT NIC, then remove the NIC: the DNAT rule (`iptables -t nat -S PREROUTING`), the record, the host port and the locked address (`virsh net-dumpxml`) all go. Remove a NIC with `virsh detach-interface` instead, leaving its forward stranded as older versions did: deleting the network clears it, rule and all.
 
+A new network over the range of one that isn't running: `virsh net-destroy default`, then create one on its range: refused, naming it, as both would start with the host. With `virsh net-autostart default --disable` too it is made. Before 2.18.3 it always was, and one of the two didn't come back from the next restart.
+
+A tunnel (`ip link add wg0 type wireguard`, `10.77.0.2/32` on it, `ip route add 10.77.0.0/16 dev wg0`): a NAT network on `10.77.5.0/24` is made and its VMs get out, `10.77.0.0/16` and `10.77.0.0/24` are refused, the second because the host's own address is in it.
+
 The NAT and bridge table fits at 1024 px with the sidebar open (`scrollWidth` of the table against its box, 702 px): a static pool of 65024, a 15-character gateway, a 15-character NIC name with no link (`enx00e04c680001`, how a USB NIC is called), a long network name. Delete is in view on every row. For the VXLAN table, see section 19.
 
 ---
@@ -374,6 +403,7 @@ Then upgrades that fail, each on a host with VMs: `registry.npmjs.org` out of re
 - Where the new version is in place, the dashboard says that its upgrade isn't finished, and **Finish upgrade** finishes it
 - `update.sh` again does all of it, and once more says "Already up to date"
 - `update.sh` twice at once: the second is refused
+- `git config --system --get-all safe.directory` names the install folder once, however many upgrades there have been
 
 From 2.7.1 or older, with `/boot/initrd.img-*` without drivers: a minute after the new version runs, the image has them again, and the card offers **Finish upgrade**.
 
@@ -842,6 +872,9 @@ iptables -I INPUT -i lo -p tcp --dport 3260 -j DROP; (sleep 120; iptables -D INP
 11. **Two hosts, one NFS folder.** Restart one's VirtPilot while the other is downloading an ISO into it: the download gets done. Kill the service in the middle of one: only its own host sweeps the half file, at its next start. With one `BACKUP_ROOT` between them and the other's backup two months old (`createdAt` in its `manifest.json`), a restart of either leaves it there, and the Backups page says which host it is from.
 12. **Disks of VMs this host doesn't know**, as in 11, or made by hand: `qemu-img create -f qcow2 -F qcow2 -b <a template here> <volume>/vms/<any UUID>/disk.qcow2`. Deleting or moving the template asks and says where the disk is, "Delete anyway" and "Move anyway" do it, and the disk isn't touched. With a VM of this host built on it as well, with the volume away too, or with disks kept from one, it is refused, with `anyway=true` as without.
 
+13. **Mounted on use**: `autofs` with an indirect map and a timeout of 4 s (`nas -fstype=nfs4,rw,nobind 127.0.0.2:/srv/x`; without `nobind` it binds a local folder instead), and in fstab `noauto,x-systemd.automount,x-systemd.idle-timeout=4`. After each idle spell: figures on the Storage page, a VM made there, started, its snapshot. While it runs the share stays. With the folder gone from the server, "not mounted", saying that the host mounts it when it is used and that this failed; with the automounter stopped, that it is to be mounted. Nothing else may look at the folders meanwhile, an open Storage page included, or they are never idle.
+14. **A file system without figures**: any FUSE file system without `statfs` (`stat -f -c '%b %a'` says `0 0`). Upload, download, VM, clone and a disk moved there and back; the Storage page says that it doesn't say how full it is.
+
 SMB: kernel 6.8's client can hang for good when the server goes in the middle of a write, with QEMU in state D and a reboot as the only way out. Do that one last.
 
 ---
@@ -882,7 +915,7 @@ forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, *
 `/var/lib/virtpilot/backups`** with backups on it, and a VM, network and iptables rule of somebody else's.
 
 1. `uninstall.sh` names both volumes before it asks, and again at the end. So it does the templates that a disk on one of them, or a disk of somebody else's VM, is built on (`qemu-img create -b`).
-2. Gone: every VirtPilot VM (`virsh list --all`), its networks and bridges, `VP-*` chains, `virtpilot-` rules in `nat` and `filter`, the nftables table, the libvirt hook, the units, the sudoers file, the user, `/var/lib/virtpilot` but for the volume.
+2. Gone: every VirtPilot VM (`virsh list --all`), its networks and bridges, `VP-*` chains, `virtpilot-` rules in `nat` and `filter`, the nftables table, the libvirt hook, the units, the sudoers file, the user, `/var/lib/virtpilot` but for the volume, and its line in `/etc/gitconfig`, with the file itself if nothing else was in it.
 3. **Every file on both volumes is still there** (`find | sort` before and after), and `qemu-img convert` still reads every disk on them. Before 2.18.0 the one inside `/var/lib/virtpilot` was emptied, and the disks on the other lost their template. A volume mounted under a name with a tab or an accent stays too, in any locale.
 4. Somebody else's VM, network and rule are untouched, with `--purge-deps` too, which then leaves QEMU and libvirt. With no other VM it takes both, and `default` with them: no `virbr0`, no `dnsmasq`. A network with something else on its bridge stays (`ip link add d0 type dummy; ip link set d0 master virbr7 up`). `systemctl show -p LoadState --value virtpilot-passthrough` says `not-found`, also when the unit had run since the host started.
 5. With libvirt stopped it refuses to begin. So it does, within a minute and naming the VM, while one runs on a share that gives no answer (drop TCP 2049): libvirt waits with such a VM for ever. With that VM off it goes through, and all of `templates` stays, as what the disks on the share are built on can't be told.
@@ -895,6 +928,16 @@ forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, *
 ## Findings log
 
 Append per-run findings here. Format: `### YYYY-MM-DD — vX.Y.Z (host)` then bullet list.
+
+### 2026-12-31 — v2.18.2 as released, and what 2.18.3 puts right (bp7)
+
+- **2.18.1's button**, against GitHub, five VMs on the host: 79 s, 25 s of them systemd's own `daemon-reload` beside Ubuntu's `fwupd-refresh`; the forwarded port answered 87 of 88 times; 29/29 afterwards. **2.18.2's uninstaller**: five VMs in 29 s, every file on the iSCSI and the NFS volume still there. **The public one-liner** on the empty host: 103 s, smoke test 10/10.
+- Then the first six VMs on that new host, made at the same moment: two were never answered. Each had started `ssh-keygen` for the host's own key, and the second waited to be asked whether to overwrite the first (`t-first` 0/3, 23/23 on the fix). In every version so far, and only ever with the first VMs of a host.
+- **2.18.0 had shut out what it couldn't look at itself.** The whole pass, run once more, had one red line: a VM of another tool, whose files were root's alone. Every disk that virt-manager or `virt-install` makes is like that while its VM is off, and 2.18.0 to 2.18.2 didn't start one. The suite had one all along, but with files anybody could read. 5.5 is the check now: 126 checks on seven kinds of VM, and 47 on three that `virt-install` itself made.
+- So all 295 refusals added since 2.17.0 were read again for others of that kind, and there were five: shares mounted on use, file systems without figures, a wide route into a tunnel, a disc the VM can do without, and qcow2 disks that are no files. Built for real (autofs and a systemd automount on NFS, a FUSE file system without `statfs`, a WireGuard device, a pool's volume, an LVM volume): 45 of 83 checks before, 95 of 95 after. Items 9 and 10 of 5.5, 13 and 14 of section 21, and the tunnel in section 11.
+- A new NAT network could be put on the range of one of libvirt's that was stopped but set to start with the host: only one of the two came back.
+
+Measured: libvirt 10.0 snapshots a disk named by pool and volume, off and running, and an external snapshot turns it into a file in the definition. With AppArmor such a VM can't be started a second time by libvirt itself, as `virt-aa-helper` doesn't look the volume up. `virsh domblkinfo` of one that is off says "missing storage backend for 'volume' storage"; `vol-info` knows. autofs binds a local folder in place of NFS from the same host, unless told `nobind`.
 
 ### 2026-12-31 — v2.18.1 as released, and what 2.18.2 puts right (bp7)
 

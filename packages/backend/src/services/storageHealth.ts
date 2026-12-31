@@ -20,7 +20,8 @@ import { failureOf, StorageAway } from '../lib/httpError.js';
 import { askedAs, deepestHolding, isNfs, mountOf, readFstab, readMounts, type Mount } from '../lib/mountInfo.js';
 import { isForAPage } from '../lib/page.js';
 import { getDb } from './db.js';
-import { run, sudo } from './safeExec.js';
+import { asRoot, run } from './safeExec.js';
+import type { TraceEntry } from './traceService.js';
 
 export type FolderState = 'ok' | 'read-only' | 'not-mounted' | 'not-answering' | 'failed' | 'missing';
 
@@ -77,6 +78,22 @@ function expectedMount(folder: string): string | null {
   const expected = recordedMount(folder) ?? deepestHolding(readFstab(), folder);
   return expected === '/' ? null : expected;
 }
+
+/**
+ * What is mounted, once a path is where it belongs: an automounter takes off what nobody has used for a while,
+ * and puts it back for whoever does. Asked for in another process, as that waits for a server too.
+ */
+async function mountsFor(wanted: string): Promise<Mount[]> {
+  const mounts = readMounts();
+  const on = mountOf(mounts, wanted);
+  if (on?.fsType !== 'autofs') return mounts;
+  await answerOf({ ...on, mountPoint: wanted }, 'share', wanted);
+  return readMounts();
+}
+
+const notMounted = (what: string, where: string, on: Mount | null): string => (on?.fsType === 'autofs'
+  ? `${what} is not mounted (${where}). The host mounts it when it is used, and that failed. Check that the storage server is up and that this host can reach it.`
+  : `${what} is not mounted (${where}). Mount it on the host and try again.`);
 
 // ─── Whether it answers ──────────────────────────────────────────────────────
 
@@ -184,11 +201,13 @@ function whatIsWrong(what: string, mount: Mount, as: 'share' | 'disk', { state }
 const noFigures = { totalBytes: 0, freeBytes: 0 };
 
 export async function folderHealth(folder: Folder): Promise<FolderHealth> {
-  const mounts = readMounts();
   const expected = expectedMount(folder.path);
-  const mount = expected ? [...mounts].reverse().find((m) => m.mountPoint === expected) ?? null : mountOf(mounts, folder.path);
-  if (expected && !mount) {
-    return { ...noFigures, state: 'not-mounted', words: `${folder.label} is not mounted (${expected}). Mount it on the host and try again.` };
+  const mounts = await mountsFor(expected ?? folder.path);
+  const on = mountOf(mounts, folder.path);
+  const there = [...mounts].reverse().find((m) => m.mountPoint === expected);
+  const mount = expected && there?.fsType !== 'autofs' ? there ?? null : on;
+  if ((expected && !mount) || mount?.fsType === 'autofs') {
+    return { ...noFigures, state: 'not-mounted', words: notMounted(folder.label, expected ?? folder.path, mountOf(mounts, expected ?? folder.path)) };
   }
 
   let figures: { totalBytes: number; freeBytes: number };
@@ -233,10 +252,12 @@ export async function assertFolderReady(folder: Folder, opts: { toRead?: boolean
 
 /** Refuses to open a file whose file system isn't answering, whether or not it is in a folder VirtPilot knows. */
 export async function assertFileAnswers(file: string): Promise<void> {
-  const mount = mountOf(readMounts(), file);
+  const folder = path.dirname(file);
+  const mount = mountOf(await mountsFor(folder), file);
+  if (mount?.fsType === 'autofs') throw new StorageAway(notMounted(`The storage that holds ${file}`, folder, mount));
   const as = mount && askedAs(mount);
   if (!mount || !as) return;
-  const answer = await answerOf(mount, as, path.dirname(file));
+  const answer = await answerOf(mount, as, folder);
   if (answer.state !== 'ok') throw new StorageAway(whatIsWrong(`The storage that holds ${file}`, mount, as, answer));
 }
 
@@ -280,6 +301,19 @@ export async function openToQemu(file: string): Promise<void> {
 
 const kept = new Set<string>();
 
+async function changeOwner(file: string, owner: string, trace?: TraceEntry[]): Promise<void> {
+  if (kept.has(file)) return;
+  try {
+    await asRoot('chown', ['--no-dereference', owner, '--', file], trace);
+  } catch (err) {
+    // It may still be readable, and what needs more says so itself. Not worth asking again.
+    kept.add(file);
+    console.warn(`[storage] ${file} belongs to root, and could not be given to ${owner}: ${failureOf(err).error}`);
+  }
+}
+
+const isRoots = (file: string): Promise<boolean> => fs.lstat(file).then((stat) => stat.isFile() && stat.uid === 0, () => false);
+
 /**
  * Takes a disk or a backup back from root. While a VM runs, its files belong to the user QEMU runs
  * as, and libvirt then gives them back to whoever had them, which it notes on the file. Where a file
@@ -289,16 +323,17 @@ const kept = new Set<string>();
  */
 export async function takeBack(file: string): Promise<void> {
   const [uid, gid] = [process.getuid?.(), process.getgid?.()];
-  if (!uid || gid === undefined || kept.has(file)) return;
-  const found = await fs.lstat(file).catch(() => null);
-  if (!found?.isFile() || found.uid !== 0) return;
-  try {
-    await sudo('systemd-run', ['--quiet', '--wait', '--pipe', '--collect', '--expand-environment=no', '--', 'chown', '--no-dereference', `${uid}:${gid}`, '--', file], { timeout: 30_000 });
-  } catch (err) {
-    // It may still be readable, and what needs more says so itself. Not worth asking again.
-    kept.add(file);
-    console.warn(`[storage] ${file} belongs to root, and could not be taken back: ${failureOf(err).error}`);
-  }
+  if (uid && gid !== undefined && await isRoots(file)) await changeOwner(file, `${uid}:${gid}`);
+}
+
+/**
+ * Hands a disk that is root's to the user QEMU runs as, with that user's own group. libvirt does so each
+ * time the VM starts, and gives it back when it stops (measured on 10.0). Only for a file that a VM's
+ * definition names, as that is all libvirt goes by too: what an image says it is built on can be any file
+ * of the host's. And only if it is root's, as anybody else would find their file taken away.
+ */
+export async function giveToQemu(file: string, trace?: TraceEntry[]): Promise<void> {
+  if (await isRoots(file)) await changeOwner(file, 'libvirt-qemu:', trace);
 }
 
 /** Opens files to libvirt and qemu that may have been on a share since before 2.18.0, when they were only opened to VirtPilot's group. */

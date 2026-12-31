@@ -1,9 +1,8 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { Client as SshClient, type ClientChannel } from 'ssh2';
-import fs from 'fs/promises';
 import * as vmMetaService from './services/vmMetaService.js';
 import { resolveVmIp } from './services/vmService.js';
-import { ensureHostSshKeypair } from './services/cloudInitService.js';
+import { hostKey } from './services/hostKey.js';
 import { virsh } from './services/safeExec.js';
 import { validateVmUuid } from './lib/validate.js';
 import { CLOSE_VM_DOWN } from './lib/serialConsole.js';
@@ -42,14 +41,6 @@ function pickProtocol(protocols: Set<string>): string | false {
     if (p.startsWith('virtpilot.token.')) return p;
   }
   return false;
-}
-
-export async function findHostPrivateKey(): Promise<Buffer | null> {
-  const keyPath = await ensureHostSshKeypair();
-  if (keyPath) {
-    try { return await fs.readFile(keyPath); } catch { /* fall through */ }
-  }
-  return null;
 }
 
 export function createSshWss(): WebSocketServer {
@@ -198,7 +189,7 @@ export function createSshWss(): WebSocketServer {
 
     const username = meta?.username ?? 'root';
 
-    const privateKey = await findHostPrivateKey();
+    const privateKey = (await hostKey())?.privateKey;
 
     if (!privateKey && !meta?.password) {
       send(`\r\n\x1b[31mNo SSH credentials available - no private key found and no password in metadata.\x1b[0m\r\n`);

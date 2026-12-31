@@ -68,6 +68,41 @@ describe('folderHealth', () => {
     expect((await health.folderHealth({ label: '"SAN"', path: path.join(dir, 'vms') })).state).toBe('not-mounted');
   });
 
+  describe('of a folder that an automounter mounts when it is used', () => {
+    const auto = (mountPoint: string): Mount => ({ mountPoint, fsType: 'autofs', source: 'auto.nas', readOnly: false });
+    const share = () => nas({ mountPoint: `${dir}/vms` });
+    const inside = () => ({ label: '"SAN"', path: `${dir}/vms` });
+    // Whoever looks at the folder has it mounted.
+    const mountsWhenAsked = (then: () => Mount[]) => { world.stat = async (at) => { if (at.startsWith(`${dir}/vms`)) world.mounts = then(); return '4096 1000 400'; }; };
+
+    it('has it mounted again, whether or not it was seen mounted before', async () => {
+      for (const above of [auto(dir), auto(`${dir}/vms`)]) {
+        for (let times = 0; times < 2; times++) {
+          world.mounts = [root, above];
+          mountsWhenAsked(() => [root, above, share()]);
+          vi.resetModules();
+          health = await import('./storageHealth.js');
+          expect(await health.folderHealth(inside())).toMatchObject({ state: 'ok', totalBytes: 4_096_000 });
+        }
+      }
+    });
+
+    it('says so if that fails', async () => {
+      world.mounts = [root, auto(dir)];
+      const h = await health.folderHealth(inside());
+      expect(h.state).toBe('not-mounted');
+      expect(h.words).toBe(`"SAN" is not mounted (${dir}/vms). The host mounts it when it is used, and that failed. Check that the storage server is up and that this host can reach it.`);
+      await expect(health.assertFileAnswers(`${dir}/vms/a.iso`)).rejects.toMatchObject({ status: 503 });
+    });
+
+    it('says something else if the automounter is not there either', async () => {
+      world.mounts = [root, auto(dir), share()];
+      expect((await health.folderHealth(inside())).state).toBe('ok');
+      world.mounts = [root];
+      expect((await health.folderHealth(inside())).words).toBe(`"SAN" is not mounted (${dir}/vms). Mount it on the host and try again.`);
+    });
+  });
+
   it('takes the folder without its volume when told to, until something is mounted there again', async () => {
     world.fstab = [dir];
     health.useWithoutMount(dir);

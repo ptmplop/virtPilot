@@ -5,7 +5,7 @@
 import type { Response } from 'express';
 import { ValidationError } from './validate.js';
 import { translatePassthroughError, virshMessage } from './passthroughErrors.js';
-import { explainStorageFailure } from './storageErrors.js';
+import { closedInWords, explainStorageFailure } from './storageErrors.js';
 
 /** A refusal worded for the person who asked, with the status it deserves. */
 export class HttpError extends Error {
@@ -37,6 +37,26 @@ export class UnlessAnyway extends HttpError {
     this.name = 'UnlessAnyway';
   }
 }
+
+/**
+ * An image that neither VirtPilot nor QEMU's user may open: root's alone while its VM is off, as other
+ * tools leave them, somebody else's, or where this service is kept out. No fault of the image's, as
+ * libvirt is root and opens it to the VM. Not an HttpError, because what takes a 409 for an image that
+ * is gone must not take this for one.
+ */
+export class ImageClosed extends Error {
+  readonly status = 409;
+  constructor(readonly file: string, readonly cause?: unknown) {
+    super(closedInWords(file));
+    this.name = 'ImageClosed';
+  }
+}
+
+/** For what goes on without having looked into an image, where libvirt can be left to see to that. */
+export const ifClosed = <T>(instead: T) => (err: unknown): T => {
+  if (err instanceof ImageClosed) return instead;
+  throw err;
+};
 
 export const badRequest = (message: string): HttpError => new HttpError(400, message);
 export const notFound = (message: string): HttpError => new HttpError(404, message);
@@ -130,7 +150,7 @@ export function failureOf(err: unknown): { status: number; error: string } {
 
 /** What went wrong for the activity log: the same words, and under them the command it came from and all it said. */
 export function failureForLog(err: unknown): string {
-  const source = err instanceof HttpError && err.cause !== undefined ? err.cause : err;
+  const source = (err instanceof HttpError || err instanceof ImageClosed) && err.cause !== undefined ? err.cause : err;
   const { cmd, stderr } = (source ?? {}) as RanCommand;
   const said = String(stderr ?? '').trim();
   return typeof cmd === 'string' && said ? `${failureOf(err).error}\n\n$ ${cmd}\n${said}` : failureOf(err).error;

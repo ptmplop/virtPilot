@@ -493,7 +493,13 @@ if systemctl is-active --quiet libvirtd 2>/dev/null; then
 fi
 
 # ─── 12. git safe.directory entry ─────────────────────────────────────────────
-git config --global --unset-all safe.directory "${INSTALL_DIR}" 2>/dev/null || true
+# In root's own file up to 2.18.2, too. A file that only had this in it was VirtPilot's.
+for where in --system --global; do
+  git config "$where" --fixed-value --unset-all safe.directory "${INSTALL_DIR}" 2>/dev/null || true
+done
+for file in /etc/gitconfig "${HOME:-/root}/.gitconfig"; do
+  if [[ -f "$file" && ! -L "$file" && ! -s "$file" ]]; then rm -f "$file"; fi
+done
 
 # ─── 13. (optional) Remove the install directory ──────────────────────────────
 # Left by scripts/build.sh if the host went down in the middle of it.

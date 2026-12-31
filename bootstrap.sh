@@ -97,8 +97,8 @@ fi
 # whatever HOME resolution happens under `curl | sudo bash` (a `git config
 # --global` write under that flow can land somewhere git won't read back).
 GIT_SAFE=(git -c "safe.directory=${INSTALL_DIR}")
-# Also persist it where future tooling will look, best-effort.
-git config --system --add safe.directory "${INSTALL_DIR}" 2>/dev/null || true
+# Also persist it where future tooling will look, best-effort, and once however often this runs.
+git config --system --fixed-value --replace-all safe.directory "${INSTALL_DIR}" "${INSTALL_DIR}" 2>/dev/null || true
 
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   info "Existing clone found at ${INSTALL_DIR} - fetching..."

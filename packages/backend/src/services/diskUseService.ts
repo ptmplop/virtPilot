@@ -10,6 +10,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { isImage, parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
 import { conflict, UnlessAnyway } from '../lib/httpError.js';
+import { isForAPage } from '../lib/page.js';
 import { listed, whyNotFree, type TakenAway, type TemplateUser } from '../lib/templateUse.js';
 import { backingOf, chainOf } from './diskChain.js';
 import { virshBatch } from './safeExec.js';
@@ -55,12 +56,13 @@ export async function vmsWithDisc(iso: string): Promise<string[]> {
 
 /**
  * Every file that VMs read a disk through, by its identity, with their names. One whose disk can't be
- * read all the way down has at least the part that its definition names.
+ * read all the way down has at least the part that its definition names. For a page that is good enough
+ * for a disk that is closed to VirtPilot too, as those are read by root, one after the other.
  */
 export async function vmsByFile(vms: readonly VmFiles[]): Promise<Map<string, string[]>> {
   const using = new Map<string, string[]>();
   for (const vm of vms) {
-    const chains = await Promise.all(vm.images.map((image) => chainOf(image).catch(() => [])));
+    const chains = await Promise.all(vm.images.map((image) => chainOf(image, { evenIfClosed: !isForAPage() }).catch(() => [])));
     for (const file of await identitiesOf([...new Set([...vm.disks, ...chains.flat()])])) using.set(file, [...(using.get(file) ?? []), vm.name]);
   }
   return using;
@@ -123,7 +125,7 @@ export async function vmsBuiltOn(template: string): Promise<TemplateUser[]> {
   // And those a VM has anywhere else, all the way down.
   for (const vm of vms) {
     for (const disk of vm.images.filter((image) => !looked.has(image.source))) {
-      await readsIt(vm.id, path.dirname(disk.source), async () => (await chainOf(disk)).slice(1));
+      await readsIt(vm.id, path.dirname(disk.source), async () => (await chainOf(disk, { evenIfClosed: true })).slice(1));
     }
     if (vm.disks.includes(template) || (await identitiesOf(vm.disks)).has(wanted)) on.set(vm.id, { name: vm.name, as: 'vm' });
   }

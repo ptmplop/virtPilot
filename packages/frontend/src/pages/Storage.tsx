@@ -106,9 +106,16 @@ function UsageBar({ dir }: { dir: StorageDirWithUsage }) {
       </span>
     );
   }
-  const usedPct = usage.totalBytes > 0
-    ? Math.min(100, Math.round(((usage.totalBytes - usage.freeBytes) / usage.totalBytes) * 100))
-    : 0;
+  // Some shares and FUSE file systems give no figures.
+  if (!usage.totalBytes) {
+    return (
+      <div className="min-w-[160px] text-[12px] text-muted-foreground">
+        <p>Doesn't say how full it is</p>
+        <p className="mt-1.5">VirtPilot files: {formatBytes(usage.usedByVirtpilotBytes)}</p>
+      </div>
+    );
+  }
+  const usedPct = Math.min(100, Math.round(((usage.totalBytes - usage.freeBytes) / usage.totalBytes) * 100));
   return (
     <div className="min-w-[160px]">
       <div className="flex items-baseline justify-between gap-3 text-[12px] tabular-nums text-muted-foreground">

@@ -13,6 +13,16 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.3',
+    date: '2026-12-31',
+    changes: [
+      { type: 'fixed', text: 'VMs made with virt-manager or virt-install start from here again, and so do VMs with a disk or an ISO under /home or /tmp: 2.18.0 to 2.18.2 refused them. Their snapshots work again while they are off, and backups, clones and growing a disk now do too. Everything new is under 2.18.0.' },
+      { type: 'fixed', text: "More that worked with 2.17.0 and was refused since works again: storage that is mounted only when it is used, storage that doesn't say how large it is, snapshots of disks in libvirt pools and on block devices, a missing disc that a VM can start without, and a NAT network inside a range that is routed into a tunnel." },
+      { type: 'fixed', text: 'VMs made at the same moment on a host that has only just been installed are all made. One of them could wait for ever.' },
+      { type: 'fixed', text: "A new network can't take the addresses of one that isn't running at the moment but starts with the host, like libvirt's own. After the next restart only one of the two could start." },
+    ],
+  },
+  {
     version: '2.18.2',
     date: '2026-12-31',
     changes: [

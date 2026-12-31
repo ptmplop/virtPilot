@@ -8,15 +8,15 @@ import { type TraceEntry, formatTrace } from './traceService.js';
 import { copyName, nextDiskTarget } from '../lib/diskNames.js';
 import { isImage, type DomainDisk } from '../lib/domainDisks.js';
 import { withBootOrder } from '../lib/domainEdits.js';
-import { badRequest, conflict, failureOf, notFound, StorageAway } from '../lib/httpError.js';
+import { badRequest, conflict, failureOf, ifClosed, ImageClosed, notFound, StorageAway } from '../lib/httpError.js';
 import { readQcow2Header } from '../lib/qcow2.js';
 import { layerTarget } from '../lib/snapshotChain.js';
 import { validateDiskTarget, validateFilename, validatePositiveInt, validateVmName, validateVmUuid } from '../lib/validate.js';
-import { chainOf, fileExists } from './diskChain.js';
+import { chainOf, fileExists, mayBeThere, onImage, openDisks } from './diskChain.js';
 import { assertNoOtherVm } from './diskUseService.js';
 import { asFile, assertMemoryNotSaved, changeDefinition, needVm, readDefinitions, readVmDisks, virsh, type Definitions } from './domain.js';
 import { imagesInUse, mergeLayers, putRecordsRight } from './imageLayers.js';
-import { qemuImg, virshBatch } from './safeExec.js';
+import { virshBatch } from './safeExec.js';
 import { namesOf, readSnapshots } from './snapshotRecords.js';
 import * as storageDirService from './storageDirService.js';
 import { identityOf } from './storageDirService.js';
@@ -58,11 +58,10 @@ async function lookAt(disk: DomainDisk): Promise<{ chain: string[]; problem?: st
     const unreadable = at && await storageDirService.whyUnreadable(at.dir, at.purpose);
     if (unreadable) return { chain: [], problem: unreadable };
     if (!at) await storageDirService.assertFileReady(disk.source);
-    if (await fileExists(disk.source)) return { chain: isImage(disk) ? await chainOf(disk) : [disk.source], fileMissing: false };
-    return { chain: [], fileMissing: true, problem: `The file ${disk.source} is missing. The VM can't start until it is back${disk.device === 'cdrom' ? ', or ejected' : ''}.` };
+    if (await mayBeThere(disk.source)) return { chain: isImage(disk) ? await chainOf(disk) : [disk.source], fileMissing: false };
+    return { chain: [], fileMissing: true, problem: `The file ${disk.source} is missing. ${disk.optional ? 'The VM starts without it' : `The VM can't start until it is back${disk.device === 'cdrom' ? ', or ejected' : ''}`}.` };
   } catch (err) {
-    // Not allowed to look is no fault of the disk's: libvirt can.
-    return { chain: [], ...((err as NodeJS.ErrnoException).code === 'EACCES' ? {} : { problem: failureOf(err).error }) };
+    return { chain: [], ...(err instanceof ImageClosed ? {} : { problem: failureOf(err).error }) };
   }
 }
 
@@ -71,8 +70,13 @@ async function lookAt(disk: DomainDisk): Promise<{ chain: string[]; problem?: st
  * file to answer: on a share that has stopped answering, that is one VM nobody can reach any more.
  */
 async function sizeInBytes(disk: DomainDisk): Promise<number | undefined> {
-  if (!disk.source.startsWith('/') || disk.sourceType !== 'file') return undefined;
   try {
+    if (disk.sourceType === 'volume') {
+      // Of a VM that is off libvirt can't say it by the disk (measured on 10.0), only by the volume.
+      const [pool, volume] = disk.source.split('/');
+      return Number((await virsh(['vol-info', '--bytes', '--pool', pool, '--vol', volume])).match(/Capacity:\s+(\d+)/)?.[1]) || undefined;
+    }
+    if (!disk.source.startsWith('/') || disk.sourceType !== 'file') return undefined;
     const header = disk.format === 'qcow2' ? await readQcow2Header(disk.source) : null;
     return header?.virtualSizeBytes ?? (await fs.stat(disk.source)).size;
   } catch {
@@ -166,7 +170,7 @@ export async function missingDiscs(disks: readonly DomainDisk[]): Promise<string
   const missing: string[] = [];
   for (const disc of disks.filter((d) => d.device === 'cdrom' && d.source.startsWith('/'))) {
     await storageDirService.assertFileReady(disc.source);
-    if (!await fileExists(disc.source)) missing.push(disc.source);
+    if (!await mayBeThere(disc.source)) missing.push(disc.source);
   }
   return missing;
 }
@@ -174,12 +178,13 @@ export async function missingDiscs(disks: readonly DomainDisk[]): Promise<string
 /**
  * The name each disk's copy goes by in a backup or a clone: that of its own file, not of a layer that
  * a snapshot has the VM writing to. A restore finds the disk by it, and by then the layer may be gone.
+ * Refuses if one can't be read, as nor can it be copied. `evenIfClosed` is for when it isn't to be.
  */
-export async function copyNames(vmUuid: string, disks: readonly DomainDisk[]): Promise<string[]> {
+export async function copyNames(vmUuid: string, disks: readonly DomainDisk[], opts: { evenIfClosed?: boolean } = {}): Promise<string[]> {
   const recorded = new Set((await storageDirService.listDiskLocationsForVm(vmUuid)).map((loc) => loc.diskFilename));
   const names = await Promise.all(disks.map(async (disk) => {
     if (recorded.has(path.basename(disk.source))) return path.basename(disk.source);
-    const files = (await chainOf(disk)).map((file) => path.basename(file));
+    const files = (await chainOf(disk, opts)).map((file) => path.basename(file));
     // The template at the bottom of it is on nobody's record.
     return copyName(files.find((file) => recorded.has(file)) ?? files.find((file) => !layerTarget(file, vmUuid)) ?? files[0]);
   }));
@@ -192,14 +197,16 @@ export async function copyNames(vmUuid: string, disks: readonly DomainDisk[]): P
 
 /**
  * Refuses a start that a VM's storage would stop, and says why. libvirt finds most of this out too,
- * but in its own words, after waiting, and on a share that has gone away not at all.
+ * but in its own words, after waiting, and on a share that has gone away not at all. What VirtPilot
+ * may not look at is no reason to refuse: libvirt can, and says so itself if QEMU can't.
  */
 export async function assertDisksReady(nameOrId: string): Promise<void> {
   for (const disk of await readVmDisks(nameOrId, 'saved')) {
     if (disk.sourceType !== 'file' || !disk.source) continue;
     await storageDirService.assertFileReady(disk.source, { toRead: disk.device === 'cdrom' });
-    if (disk.device === 'disk') await openOnShares(await chainOf(disk));
-    else if (await fileExists(disk.source).catch(() => true)) await openOnShares([disk.source]);
+    if (disk.optional && !await mayBeThere(disk.source)) continue;
+    if (disk.device === 'disk') await openOnShares(await chainOf(disk).catch(ifClosed([])));
+    else if (await mayBeThere(disk.source)) await openOnShares([disk.source]);
     else throw conflict(`The disc in the CD drive ${disk.target} is not there any more: ${disk.source}. Eject it on the Disks tab and start the VM again.`);
   }
 }
@@ -388,12 +395,13 @@ export async function resizeDisk(vmUuidRaw: string, targetRaw: string, addGbRaw:
     await storageDirService.assertFileReady(disk.source, { toRead: false });
 
     const trace: TraceEntry[] = [];
+    if (!running) await openDisks([disk], trace);
     // As qemu's user, as it may be the only one allowed to open a running VM's image.
-    const info = JSON.parse(await qemuImg(['info', '-U', '-f', disk.format, '--output=json', disk.source], { timeout: 60_000 })) as { 'virtual-size': number };
+    const info = JSON.parse(await onImage(disk.source, ['info', '-U', '-f', disk.format, '--output=json', disk.source], { timeout: 60_000 })) as { 'virtual-size': number };
     const bytes = info['virtual-size'] + addGb * GB;
     if (bytes > MAX_GB * GB) throw badRequest(`A disk can be at most ${MAX_GB} GB.`);
     if (running) await virsh(['blockresize', vmUuid, target, `${bytes}b`], trace, 120_000);
-    else await qemuImg(['resize', '-f', disk.format, disk.source, String(bytes)], { timeout: 120_000, trace });
+    else await onImage(disk.source, ['resize', '-f', disk.format, disk.source, String(bytes)], { timeout: 120_000, trace });
     return formatTrace(trace);
   });
 }

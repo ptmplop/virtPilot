@@ -21,8 +21,12 @@ function inWords(bytes: number, round: (n: number) => number): string {
   return bytes >= GB ? `${(round(bytes / GB * 10) / 10)} GB` : `${round(bytes / MB)} MB`;
 }
 
-/** Why something of this size can't go there, or null if it can. */
+/** Some shares and FUSE file systems say 0 for everything, which is no answer. */
+const says = ({ totalBytes }: Room): boolean => totalBytes > 0;
+
+/** Why something of this size can't go there, or null if it can or that can't be told. */
 export function whyNoRoom(folder: string, needs: number, room: Room): string | null {
+  if (!says(room)) return null;
   const spare = keptFree(room);
   if (needs <= room.freeBytes - spare) return null;
   const said = `There isn't room for this: it needs up to ${inWords(needs, Math.ceil)}, and the disk that holds ${folder} has ${inWords(room.freeBytes, Math.floor)} free`;
@@ -52,7 +56,7 @@ export function whileThereIsRoom(folder: string): Transform {
       if (sinceLook < STEP) return done(null, chunk);
       sinceLook = 0;
       roomOn(folder).then((room) => {
-        if (room.freeBytes - keptFree(room) >= STEP) done(null, chunk);
+        if (!says(room) || room.freeBytes - keptFree(room) >= STEP) done(null, chunk);
         else done(new HttpError(507, `It was stopped before it could fill the disk that holds ${folder}.`));
       }, done);
     },

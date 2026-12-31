@@ -3,6 +3,31 @@
 All notable changes to VirtPilot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.18.3] - 2026-12-31
+
+**2.18.0 to 2.18.2 refused to start VMs made with virt-manager or virt-install, and VMs with a disk or an ISO under `/home` or `/tmp`.** They start again, and a few rarer set-ups that worked with 2.17.0 do too. And several VMs can be made at once on a host that has only just been installed.
+
+**Coming from 2.17.0 or older?** Everything new is in [2.18.0](https://github.com/ptmplop/virtPilot/releases/tag/v2.18.0), and two things matter before you upgrade:
+
+- **Do it before you next restart a host where you have used "Upgrade all" for its packages.** Since 1.21.0 that button could have the host's boot image rebuilt without a single driver, and a host whose system disk needs one then doesn't start again. This upgrade finds such an image and rebuilds it.
+- **With two-factor authentication on, the dashboard of 2.17.0 can't start the upgrade.** Run `sudo bash /usr/local/virtpilot/update.sh` on the host this once.
+
+### Fixed
+
+- **VMs made with other tools start from VirtPilot again.** Since 2.18.0 it looks at a VM's files before each start, so that it can say what would stop it. Files it isn't allowed to look at itself it took for missing, or for closed to the VM as well: it refused the start, and said so on the VM's page. That was every VM with a disk that virt-manager or virt-install had made, as only root can open one while its VM is off, and every VM with a disk or an ISO under `/home` or `/tmp`. libvirt can open them all, so what VirtPilot can't see is now left to libvirt.
+- **Snapshots of such a VM work again while it is off, and backups, clones and growing a disk now do too.** Disks that only root can open are first handed to the user that VMs run as, which libvirt does itself at every start. What VirtPilot still can't do, with somebody else's disk or one under `/home`, is refused with the reason and what to do about it.
+- **Five more things that worked with 2.17.0 and were refused since 2.18.0 work again:**
+  - Storage that the host mounts only when somebody uses it (autofs). Once it had been idle, VirtPilot called it "not mounted" for good. It is now mounted again when it is needed, and if that fails, VirtPilot says so.
+  - Storage that doesn't say how large it is, as with some FUSE and network file systems. Every download and copy to it was refused for want of room. The Storage page now says that there are no figures for it.
+  - Snapshots of BIOS VMs whose disk is a volume of a libvirt pool, as Terraform makes them, or a qcow2 image on a block device. The Disks tab now names the volume and its size as well.
+  - A VM with a missing disc in its drive that libvirt is told it can start without (`startupPolicy='optional'`).
+  - A NAT network inside a wide range that is routed into a tunnel, such as WireGuard's. A range with an address of the host's own in it is still refused.
+- **VMs made at the same moment on a new host are all made.** With the first VM from a template, VirtPilot makes the key that its SSH console signs in to guests with. Two at once made it twice, and the second time the tool asked whether to overwrite the first one, waited for an answer for ever, and its VM was never made. In every version so far. The key is now made once, and no tool that VirtPilot starts on the host can wait for an answer any more.
+- If only the private half of that key is left on the disk, the other half is worked out from it. New VMs were made without the key, and said nothing of it.
+- **A new network can't take the addresses of one that isn't running at the moment but starts with the host**, such as libvirt's own `default`. It was made, it worked, and after the next restart only one of the two could start.
+- Every upgrade added the same line to `/etc/gitconfig` once more, and uninstalling left them all there. Now there is one, and none after uninstalling.
+- The charts for 7 and 30 days say when their first points come. On a new host they said "shortly", and it takes two to three hours.
+
 ## [2.18.2] - 2026-12-31
 
 One more thing from the tests of 2.18.0: templates on hosts that share a folder for their VM disks.
