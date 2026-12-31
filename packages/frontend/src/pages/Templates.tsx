@@ -16,10 +16,11 @@ import { api, apiErrorMessage, failureMessage } from '@/lib/api';
 import { sourceKey } from '@/lib/sourceFile';
 import type { Template } from '@/types';
 import {
-  useTemplates, useTemplatesUnavailable, useDeleteTemplate, useUploadTemplate, useRenameTemplate,
+  useTemplates, useTemplatesUnavailable, useUploadTemplate, useRenameTemplate,
   useDownloadTemplateFromUrl, useCancelTemplateDownload, useMoveTemplate,
 } from '@/hooks/useTemplates';
 import { useFollowDownload } from '@/hooks/useFollowDownload';
+import { DeleteTemplateDialog } from '@/components/DeleteTemplateDialog';
 import { MoveDialog } from '@/components/MoveDialog';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { useSettings, useDismissTemplateSet } from '@/hooks/useSettings';
@@ -214,7 +215,6 @@ function TemplateSetCard({
 export function TemplatesPage() {
   const { data: templates, isLoading, error, refetch } = useTemplates();
   const unavailable = useTemplatesUnavailable();
-  const deleteTemplate = useDeleteTemplate();
   const moveTemplate = useMoveTemplate();
   const [deleteTarget, setDeleteTarget] = useState<Template | null>(null);
   const [moveTarget, setMoveTarget] = useState<Template | null>(null);
@@ -656,44 +656,13 @@ export function TemplatesPage() {
         currentStorageDirId={moveTarget?.storageDirId ?? ''}
         notes="A template that VMs were made from has to stay where it is: their disks go on reading from it there."
         busy={moveTemplate.isPending}
-        onMove={async (to) => {
+        onMove={async (to, anyway) => {
           if (!moveTarget) return;
-          await moveTemplate.mutateAsync({ ...moveTarget, to });
+          await moveTemplate.mutateAsync({ ...moveTarget, to, anyway });
         }}
       />
 
-      {/* Delete confirm dialog */}
-      <Dialog
-        open={deleteTarget !== null}
-        onClose={() => setDeleteTarget(null)}
-        title="Delete template"
-        description={deleteTarget ? `Remove ${deleteTarget.filename} from "${deleteTarget.storageDirName}"?` : undefined}
-        footer={
-          <>
-            <Button variant="secondary" size="sm" onClick={() => setDeleteTarget(null)}>Cancel</Button>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={deleteTemplate.isPending}
-              onClick={async () => {
-                if (!deleteTarget) return;
-                try {
-                  await deleteTemplate.mutateAsync(deleteTarget);
-                  toast.success('Template deleted');
-                  setDeleteTarget(null);
-                } catch (err) { toast.error(apiErrorMessage(err, 'Failed to delete the template'), { duration: 12_000 }); }
-              }}
-            >
-              {deleteTemplate.isPending ? 'Deleting…' : 'Delete'}
-            </Button>
-          </>
-        }
-      >
-        <p className="text-sm text-foreground">
-          This cannot be undone. A template that VMs were made from can't be deleted before they are: their disks go
-          on reading from it.
-        </p>
-      </Dialog>
+      <DeleteTemplateDialog template={deleteTarget} onClose={() => setDeleteTarget(null)} />
     </Layout>
   );
 }

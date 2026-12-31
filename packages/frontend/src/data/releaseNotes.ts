@@ -13,6 +13,13 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.2',
+    date: '2026-12-31',
+    changes: [
+      { type: 'fixed', text: 'A template can be deleted or moved again when only disks of VMs this host doesn\'t know are in the way, as happens when hosts share a folder for their VM disks. VirtPilot says where they are, and asks. Everything new is under 2.18.0.' },
+    ],
+  },
+  {
     version: '2.18.1',
     date: '2026-12-31',
     changes: [

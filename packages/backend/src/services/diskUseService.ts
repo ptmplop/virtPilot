@@ -9,7 +9,8 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { isImage, parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
-import { conflict } from '../lib/httpError.js';
+import { conflict, UnlessAnyway } from '../lib/httpError.js';
+import { listed, whyNotFree, type TakenAway, type TemplateUser } from '../lib/templateUse.js';
 import { backingOf, chainOf } from './diskChain.js';
 import { virshBatch } from './safeExec.js';
 import * as storageDirService from './storageDirService.js';
@@ -78,68 +79,69 @@ export async function assertNoOtherVm(ownerUuid: string, files: readonly string[
   }
 }
 
-/** The VMs with a disk or a snapshot layered on a template, by name, kept disks of deleted ones and another host's on the same share included. */
-export async function vmsBuiltOn(template: string): Promise<string[]> {
+/** The VMs with a disk or a snapshot layered on a template, kept disks of deleted ones and those of VMs this host doesn't know included. */
+export async function vmsBuiltOn(template: string): Promise<TemplateUser[]> {
   const wanted = await identityOf(template);
   const vms = await listVmFiles();
   const metas = new Map((await listVmMetas()).map((meta) => [meta.uuid, meta]));
-  const on = new Map<string, string>();
+  const locations = await storageDirService.listAllDiskLocations();
+  const on = new Map<string, TemplateUser>();
 
-  const nameOf = async (vmUuid: string): Promise<string> => {
+  const userOf = async (vmUuid: string, folder: string): Promise<TemplateUser> => {
     const defined = vms.find((vm) => vm.id === vmUuid);
-    if (defined) return defined.name;
+    if (defined) return { name: defined.name, as: 'vm' };
     const marked = await fs.readFile(path.join(storageService.getSystemVmDir(vmUuid), 'name.txt'), 'utf8').catch(() => '');
-    const known = marked.trim() || metas.get(vmUuid)?.name;
-    return known ? `${known}, deleted with its disks kept` : `${vmUuid}, not a VM of this host`;
+    const known = marked.trim() || metas.get(vmUuid)?.name || (locations.some((l) => l.vmUuid === vmUuid) ? vmUuid : '');
+    return known ? { name: known, as: 'kept' } : { name: folder, as: 'unknown' };
   };
   // Where a disk can't be read, what is on record about its VM is all there is to go by.
   const isOnRecord = (vmUuid: string) => metas.get(vmUuid)?.sourceTemplateFilename === path.basename(template);
-  const readsIt = async (vmUuid: string, look: () => Promise<Array<string | null>>): Promise<void> => {
+  const readsIt = async (vmUuid: string, folder: string, look: () => Promise<Array<string | null>>): Promise<void> => {
     if (on.has(vmUuid)) return;
     const under = await look().catch(() => null);
     const found = under ? (await identitiesOf(under.filter((file) => file !== null))).has(wanted) : isOnRecord(vmUuid);
-    if (found) on.set(vmUuid, await nameOf(vmUuid));
+    if (found) on.set(vmUuid, await userOf(vmUuid, folder));
   };
 
   // Every image in VirtPilot's folders, as snapshots leave some that no definition names.
   const looked = new Set<string>();
-  const locations = await storageDirService.listAllDiskLocations();
   for (const dir of await storageDirService.getDirsForPurpose('vmDisks')) {
+    const root = storageDirService.getVmDisksSubdir(dir);
     if (await storageDirService.whyUnreadable(dir, 'vmDisks')) {
-      for (const loc of locations.filter((l) => l.storageDirId === dir.id)) await readsIt(loc.vmUuid, () => Promise.reject(new Error('unreadable')));
+      for (const loc of locations.filter((l) => l.storageDirId === dir.id)) await readsIt(loc.vmUuid, path.join(root, loc.vmUuid), () => Promise.reject(new Error('unreadable')));
       continue;
     }
-    const root = storageDirService.getVmDisksSubdir(dir);
     for (const vmUuid of (await fs.readdir(root).catch(() => [] as string[])).filter((name) => /^[0-9a-f-]{36}$/.test(name))) {
-      for (const file of (await fs.readdir(path.join(root, vmUuid)).catch(() => [] as string[])).filter((name) => name.endsWith('.qcow2'))) {
-        const image = path.join(root, vmUuid, file);
+      const folder = path.join(root, vmUuid);
+      for (const file of (await fs.readdir(folder).catch(() => [] as string[])).filter((name) => name.endsWith('.qcow2'))) {
+        const image = path.join(folder, file);
         looked.add(image);
-        await readsIt(vmUuid, async () => [await backingOf(image)]);
+        await readsIt(vmUuid, folder, async () => [await backingOf(image)]);
       }
     }
   }
   // And those a VM has anywhere else, all the way down.
   for (const vm of vms) {
     for (const disk of vm.images.filter((image) => !looked.has(image.source))) {
-      await readsIt(vm.id, async () => (await chainOf(disk)).slice(1));
+      await readsIt(vm.id, path.dirname(disk.source), async () => (await chainOf(disk)).slice(1));
     }
-    if (vm.disks.includes(template) || (await identitiesOf(vm.disks)).has(wanted)) on.set(vm.id, vm.name);
+    if (vm.disks.includes(template) || (await identitiesOf(vm.disks)).has(wanted)) on.set(vm.id, { name: vm.name, as: 'vm' });
   }
   return [...on.values()];
 }
 
-const listed = (names: readonly string[]): string => (names.length > 6 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', '));
-
-/** Refuses, naming them, to take a template away from the VMs built on it. */
-export async function assertTemplateFree(template: string, toBe: 'deleted' | 'moved' | 'replaced'): Promise<void> {
-  const names = await vmsBuiltOn(template);
-  if (names.length === 0) return;
-  const [vms, their, them] = names.length === 1 ? ['1 VM is', 'Its disk holds', 'that VM'] : [`${names.length} VMs are`, 'Their disks hold', 'those VMs'];
-  throw conflict(`"${path.basename(template)}" can't be ${toBe}: ${vms} built on it (${listed(names)}). ${their} only what has changed since, and can't be read without it. Delete ${them} first.`);
+/**
+ * Refuses, naming them, to take a template away from the VMs built on it. With `anyway` only this
+ * host's own stand in the way, and disks kept from them.
+ */
+export async function assertTemplateFree(template: string, toBe: TakenAway, { anyway = false } = {}): Promise<void> {
+  const why = whyNotFree(path.basename(template), toBe, await vmsBuiltOn(template));
+  if (!why || (why.ask && anyway)) return;
+  throw why.ask ? new UnlessAnyway(why.words) : conflict(why.words);
 }
 
 /** Refuses, naming them, to take an ISO out from under the VMs that have it in a drive. */
-export async function assertIsoFree(iso: string, toBe: 'deleted' | 'moved' | 'replaced'): Promise<void> {
+export async function assertIsoFree(iso: string, toBe: TakenAway): Promise<void> {
   const names = await vmsWithDisc(iso);
   if (names.length === 0) return;
   throw conflict(`"${path.basename(iso)}" can't be ${toBe}: it is in a drive of ${names.length === 1 ? '1 VM' : `${names.length} VMs`} (${listed(names)}). Eject it there first.`);

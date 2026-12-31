@@ -27,6 +27,17 @@ export class StorageAway extends HttpError {
   }
 }
 
+/**
+ * A refusal that whoever asked may know better than. The page offers to do it all the same: this
+ * very request with `anyway=true` goes ahead.
+ */
+export class UnlessAnyway extends HttpError {
+  constructor(message: string) {
+    super(409, message);
+    this.name = 'UnlessAnyway';
+  }
+}
+
 export const badRequest = (message: string): HttpError => new HttpError(400, message);
 export const notFound = (message: string): HttpError => new HttpError(404, message);
 export const conflict = (message: string, cause?: unknown): HttpError => new HttpError(409, message, cause);
@@ -128,5 +139,9 @@ export function failureForLog(err: unknown): string {
 /** Answers a request with what went wrong. */
 export function sendFailure(res: Response, err: unknown): void {
   const { status, error } = failureOf(err);
-  res.status(status).json({ error, ...(err instanceof StorageAway ? { storageAway: true } : {}) });
+  res.status(status).json({
+    error,
+    ...(err instanceof StorageAway ? { storageAway: true } : {}),
+    ...(err instanceof UnlessAnyway ? { anyway: true } : {}),
+  });
 }

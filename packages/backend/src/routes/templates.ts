@@ -81,7 +81,8 @@ templatesRouter.delete('/download/:jobId', (req, res) => {
 });
 
 // Move a template to a different storage dir. A disk built on it looks for it by
-// its whole path, so one that is in use stays where it is.
+// its whole path, so one that is in use stays where it is. `anyway=true`, here and in a delete,
+// passes over disks of VMs this host doesn't know: they may mean a file of their own host's.
 templatesRouter.post('/:filename/move', async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
@@ -89,7 +90,7 @@ templatesRouter.post('/:filename/move', async (req, res) => {
     if (typeof storageDirId !== 'string' || !storageDirId) throw badRequest('storageDirId is required');
     const from = folderOf(req);
     const file = await storageService.resolveTemplatePath(filename, from);
-    const { fromDir, toDir } = await storageService.moveTemplate(filename, from, storageDirId, () => assertTemplateFree(file, 'moved'));
+    const { fromDir, toDir } = await storageService.moveTemplate(filename, from, storageDirId, () => assertTemplateFree(file, 'moved', { anyway: isTrue(req.query.anyway) }));
     res.json({ ok: true, filename, from: { id: fromDir.id, name: fromDir.name }, to: { id: toDir.id, name: toDir.name } });
   } catch (err: unknown) {
     sendFailure(res, err);
@@ -112,7 +113,7 @@ templatesRouter.delete('/:filename', async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const from = folderOf(req);
-    await assertTemplateFree(await storageService.resolveTemplatePath(filename, from), 'deleted');
+    await assertTemplateFree(await storageService.resolveTemplatePath(filename, from), 'deleted', { anyway: isTrue(req.query.anyway) });
     await storageService.deleteTemplate(filename, from);
     // If that delete emptied the templates directory, clear the starter-set
     // dismissal so the card resurfaces on the next page load — handy for

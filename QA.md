@@ -839,7 +839,8 @@ iptables -I INPUT -i lo -p tcp --dport 3260 -j DROP; (sleep 120; iptables -D INP
 8. **`BACKUP_ROOT` on the share.** Full, incremental, verify, restore, restore as new and retention. Unmounted, a scheduled backup fails in words and nothing lands underneath; retention deletes nothing.
 9. **A disk moved** between local, iSCSI and NFS, and each way back, with snapshots on it.
 10. **Delete with it away.** Refused, then "Delete anyway" forgets the files; they aren't listed when it is back.
-11. **Two hosts, one NFS folder.** Restart one's VirtPilot while the other is downloading an ISO into it: the download gets done. Kill the service in the middle of one: only its own host sweeps the half file, at its next start. A template that a VM of the other host is built on can't be deleted, and "not a VM of this host" says why. With one `BACKUP_ROOT` between them and the other's backup two months old (`createdAt` in its `manifest.json`), a restart of either leaves it there, and the Backups page says which host it is from.
+11. **Two hosts, one NFS folder.** Restart one's VirtPilot while the other is downloading an ISO into it: the download gets done. Kill the service in the middle of one: only its own host sweeps the half file, at its next start. With one `BACKUP_ROOT` between them and the other's backup two months old (`createdAt` in its `manifest.json`), a restart of either leaves it there, and the Backups page says which host it is from.
+12. **Disks of VMs this host doesn't know**, as in 11, or made by hand: `qemu-img create -f qcow2 -F qcow2 -b <a template here> <volume>/vms/<any UUID>/disk.qcow2`. Deleting or moving the template asks and says where the disk is, "Delete anyway" and "Move anyway" do it, and the disk isn't touched. With a VM of this host built on it as well, with the volume away too, or with disks kept from one, it is refused, with `anyway=true` as without.
 
 SMB: kernel 6.8's client can hang for good when the server goes in the middle of a write, with QEMU in state D and a reboot as the only way out. Do that one last.
 
@@ -894,6 +895,11 @@ forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, *
 ## Findings log
 
 Append per-run findings here. Format: `### YYYY-MM-DD — vX.Y.Z (host)` then bullet list.
+
+### 2026-12-31 — v2.18.1 as released, and what 2.18.2 puts right (bp7)
+
+- **2.18.0's own button**, against GitHub, with the same five VMs: 52 s to "Upgrade complete", the first line on the page 0.6 s after the press, the forwarded port answered 40 of 40 times meanwhile, then 29/29 as after 2.17.0's.
+- Clearing up afterwards, VirtPilot refused to delete both templates: disks that VMs of an installation before had left on the iSCSI volume were built on files of those names. Right to notice, but it said "Delete that VM first" of a VM the host has never had, and there was no way past it. Two hosts with one NFS folder and a starter template each would have had the same for good, and the check on two hosts for 2.18.0 had counted that refusal as a pass. Item 12 of section 21 is that case now, 25/25 with the volume mounted and away, and its dialogs were gone through in both themes at 1440 and 390 px.
 
 ### 2026-12-31 — v2.18.0 as released, and what 2.18.1 puts right (bp7 and two hosts nested on it)
 

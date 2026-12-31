@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Response } from 'express';
-import { conflict, failureForLog, failureOf, HttpError, notFound, sendFailure, StorageAway } from './httpError.js';
+import { conflict, failureForLog, failureOf, HttpError, notFound, sendFailure, StorageAway, UnlessAnyway } from './httpError.js';
 import { validateFilename } from './validate.js';
 
 // What execFile rejects with: the message starts with the whole command line.
@@ -93,6 +93,11 @@ describe('sendFailure', () => {
   it('marks storage that is away, and no other 503: only what is on it can be forgotten', () => {
     expect(answerTo(new StorageAway('"SAN" is not mounted.'))).toEqual({ status: 503, body: { error: '"SAN" is not mounted.', storageAway: true } });
     expect(answerTo(new HttpError(503, 'libvirt is not answering.'))).toEqual({ status: 503, body: { error: 'libvirt is not answering.' } });
+  });
+
+  it('marks a refusal that can be overruled, and no other 409', () => {
+    expect(answerTo(new UnlessAnyway('A disk may need it.'))).toEqual({ status: 409, body: { error: 'A disk may need it.', anyway: true } });
+    expect(answerTo(conflict('A VM needs it.'))).toEqual({ status: 409, body: { error: 'A VM needs it.' } });
   });
 });
 

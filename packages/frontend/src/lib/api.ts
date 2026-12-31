@@ -48,6 +48,9 @@ export const apiErrorMessage = (err: unknown, fallback: string): string => whyFa
 /** Refused because the storage can't be reached or written to right now. What is on it can only be forgotten. */
 export const isStorageAway = (err: unknown): boolean => axios.isAxiosError(err) && err.response?.data?.storageAway === true;
 
+/** Refused only because whoever asked may know better: the same request with `anyway=true` goes ahead. */
+export const canGoAnyway = (err: unknown): boolean => axios.isAxiosError(err) && err.response?.data?.anyway === true;
+
 /** The same after what it was, for a message that can come long after the click: "Backup failed: ...". */
 export function failureMessage(what: string, err: unknown): string {
   const why = whyFailed(err);

@@ -4,7 +4,8 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Callout } from '@/components/ui/Callout';
 import { Button } from '@/components/ui/Button';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
-import { apiErrorMessage } from '@/lib/api';
+import { UnknownDisksNote } from '@/components/UnknownDisksNote';
+import { apiErrorMessage, canGoAnyway } from '@/lib/api';
 import type { StorageDirPurpose } from '@/types';
 
 interface Props {
@@ -18,29 +19,35 @@ interface Props {
   currentStorageDirId: string;
   // Shown above the picker: what the move means for whatever uses the file.
   notes?: React.ReactNode;
-  // Throws on failure, and the dialog says why.
-  onMove: (targetStorageDirId: string) => Promise<void>;
+  // Throws on failure, and the dialog says why. `anyway` comes after a refusal
+  // that left it to the operator, which only a template's move ever gets.
+  onMove: (targetStorageDirId: string, anyway: boolean) => Promise<void>;
   busy?: boolean;
 }
 
 export function MoveDialog({ open, onClose, itemLabel, purpose, currentStorageDirId, notes, onMove, busy }: Props) {
   const [targetId, setTargetId] = useState('');
+  const [reason, setReason] = useState<string | null>(null);
 
-  // Reset the picker each time the dialog reopens — otherwise a stale target
+  // Reset each time the dialog reopens — otherwise a stale target or refusal
   // from the last move sticks around.
   useEffect(() => {
-    if (!open) setTargetId('');
+    if (open) return;
+    setTargetId('');
+    setReason(null);
   }, [open]);
 
   const submit = async () => {
     if (!targetId) { toast.error('Pick a destination'); return; }
     if (targetId === currentStorageDirId) { toast.error('Pick a different storage directory'); return; }
     try {
-      await onMove(targetId);
+      await onMove(targetId, reason !== null);
       toast.success(`${itemLabel} moved`);
       onClose();
     } catch (err) {
-      toast.error(apiErrorMessage(err, 'Move failed'), { duration: 12_000 });
+      const why = apiErrorMessage(err, 'Move failed');
+      if (canGoAnyway(err)) setReason(why);
+      else toast.error(why, { duration: 12_000 });
     }
   };
 
@@ -54,13 +61,13 @@ export function MoveDialog({ open, onClose, itemLabel, purpose, currentStorageDi
         <>
           <Button variant="secondary" size="sm" onClick={onClose} disabled={busy}>Cancel</Button>
           <Button variant="primary" size="sm" onClick={submit} disabled={busy || !targetId || targetId === currentStorageDirId}>
-            {busy ? 'Moving…' : 'Move'}
+            {busy ? 'Moving…' : reason ? 'Move anyway' : 'Move'}
           </Button>
         </>
       }
     >
       <div className="space-y-4">
-        {notes && <Callout>{notes}</Callout>}
+        {reason ? <UnknownDisksNote reason={reason} /> : notes && <Callout>{notes}</Callout>}
         <StorageDirSelect
           purpose={purpose}
           value={targetId}

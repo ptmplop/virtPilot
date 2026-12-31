@@ -774,8 +774,10 @@ function VirtPilotUpgradeModal({
     return () => clearTimeout(timer);
   }, [finished, currentVersion, targetVersion]);
 
-  const [status, says, last] = state === 'running' ? ['busy', 'Building…', ''] as const
-    : state === 'reconnecting' || (finished && !answered) ? ['waiting', 'Restarting service…', ''] as const
+  // What update.sh prints before its last steps. The restart cuts this window off, and it is back before they are done.
+  const restarting = state === 'running' && lines.some(({ text }) => text.includes('Restarting service...'));
+  const [status, says, last] = restarting || state === 'reconnecting' || (finished && !answered) ? ['waiting', 'Restarting service…', ''] as const
+    : state === 'running' ? ['busy', 'Building…', ''] as const
     : state === 'refused' ? ['bad', 'Not started', ''] as const
     : state === 'lost' ? ['bad', 'No answer from the server', '\nVirtPilot has not come back. `journalctl -u virtpilot` on the host says why.\n'] as const
     : !finished ? ['bad', failed(exitCode), ''] as const

@@ -17,8 +17,8 @@ export const useTemplatesUnavailable = () => useQuery({ ...templatesQuery, selec
 export function useDeleteTemplate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ filename, storageDirId }: SourceFile) => {
-      await api.delete(`/api/templates/${encodeURIComponent(filename)}`, { params: { storageDirId } });
+    mutationFn: async ({ filename, storageDirId, anyway }: SourceFile & { anyway?: boolean }) => {
+      await api.delete(`/api/templates/${encodeURIComponent(filename)}`, { params: { storageDirId, ...(anyway ? { anyway } : {}) } });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['templates'] });
@@ -81,8 +81,8 @@ export function useCancelTemplateDownload() {
 export function useMoveTemplate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ filename, storageDirId, to }: SourceFile & { to: string }) => {
-      await api.post(`/api/templates/${encodeURIComponent(filename)}/move`, { storageDirId: to }, { params: { storageDirId } });
+    mutationFn: async ({ filename, storageDirId, to, anyway }: SourceFile & { to: string; anyway?: boolean }) => {
+      await api.post(`/api/templates/${encodeURIComponent(filename)}/move`, { storageDirId: to }, { params: { storageDirId, ...(anyway ? { anyway } : {}) } });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['templates'] });

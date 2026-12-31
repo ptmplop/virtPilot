@@ -3,6 +3,21 @@
 All notable changes to VirtPilot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.18.2] - 2026-12-31
+
+One more thing from the tests of 2.18.0: templates on hosts that share a folder for their VM disks.
+
+**Coming from 2.17.0 or older?** Everything new is in [2.18.0](https://github.com/ptmplop/virtPilot/releases/tag/v2.18.0), and two things matter before you upgrade:
+
+- **Do it before you next restart a host where you have used "Upgrade all" for its packages.** Since 1.21.0 that button could have the host's boot image rebuilt without a single driver, and a host whose system disk needs one then doesn't start again. This upgrade finds such an image and rebuilds it.
+- **With two-factor authentication on, the dashboard of 2.17.0 can't start the upgrade.** Run `sudo bash /usr/local/virtpilot/update.sh` on the host this once.
+
+### Fixed
+
+- **A template can be deleted or moved again when only disks of VMs this host doesn't know are in the way.** Hosts that share a folder for VM disks tend to have templates of the same name, and 2.18.0 took the other host's disks for ones that need this host's copy. It then refused for good, and said to delete a VM that isn't there. Now it says where such a disk is, and asks. VMs of this host, and disks kept from them, still stop it.
+- With only disks kept from a deleted VM in the way, the message says where to delete them, instead of telling you to delete the VM first.
+- The upgrade window says "Restarting service..." until the new version answers. It went back to "Building..." for a moment after the restart.
+
 ## [2.18.1] - 2026-12-31
 
 Three small things about uninstalling that turned up while checking the released 2.18.0. Nothing else is different.

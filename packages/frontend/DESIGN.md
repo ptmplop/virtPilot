@@ -77,6 +77,8 @@ ring is the left square of a 90:26 box, because the collapsed sidebar crops to i
   are disabled, saying why; the rest work.
 - **A delete the storage refuses**: the dialog stays, shows what the server said (`<StorageAwayNote>`), and its button
   becomes the one that forgets the files instead ("Delete anyway"). Never on the first press.
+- **A refusal the operator may know better than** (`anyway` in the answer, `canGoAnyway`): the same, with what tells the
+  two cases apart in words under it (`<UnknownDisksNote>`), and the button says "Delete anyway" or "Move anyway".
 - **A VM that QEMU paused** says why beside its state ("a disk has no room left"), and its power control is
   **Resume**, not Power on.
 - **Two files of one name** (templates or ISOs in different directories) show the directory after the name, and only

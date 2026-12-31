@@ -480,6 +480,7 @@ chown root:root "${INSTALL_DIR}/update.sh" 2>/dev/null || true
 chmod 0755 "${INSTALL_DIR}/update.sh" 2>/dev/null || true
 
 # ─── Restart service ──────────────────────────────────────────────────────────
+# The dashboard's window goes by these words.
 info "Restarting service..."
 trap - EXIT
 # Written first, as the new version looks for it when it starts.

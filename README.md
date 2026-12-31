@@ -167,7 +167,7 @@ The Storage page and the pages of the VMs on it say what is wrong: not mounted, 
 
 Hosts can have a storage directory on NFS or SMB in common, for one set of templates and ISOs above all. On NFS their VMs can be in it too: each host knows its own and leaves the others' alone.
 
-- **Look on the other hosts before you delete or replace a template or an ISO.** VirtPilot refuses while a VM uses it, but it only sees the VMs of its own host and the disks that are on the share.
+- **Look on the other hosts before you delete or replace a template or an ISO.** VirtPilot refuses while a VM uses it, but it only sees the VMs of its own host and the disks that are on the share. If only disks of VMs it doesn't know are built on a template, it asks: another host may have a template of its own at the same path.
 - **The service's user needs the same number on each host** (`id virtpilot`). Otherwise let the NAS map them all to one user, with `all_squash`.
 
 ### Backups on a NAS
