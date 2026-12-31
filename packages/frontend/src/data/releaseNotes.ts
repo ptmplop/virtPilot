@@ -13,6 +13,13 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.1',
+    date: '2026-12-31',
+    changes: [
+      { type: 'fixed', text: 'Uninstalling with --purge-deps also stops libvirt\'s own network, which stayed up until the host\'s next restart, and the uninstaller says what it leaves on the host: Node.js, the build tools and the settings in /etc/nginx and /etc/libvirt. Everything new is under 2.18.0.' },
+    ],
+  },
+  {
     version: '2.18.0',
     date: '2026-12-31',
     changes: [

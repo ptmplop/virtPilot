@@ -3,6 +3,21 @@
 All notable changes to VirtPilot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.18.1] - 2026-12-31
+
+Three small things about uninstalling that turned up while checking the released 2.18.0. Nothing else is different.
+
+**Coming from 2.17.0 or older?** Everything new is in [2.18.0](https://github.com/ptmplop/virtPilot/releases/tag/v2.18.0), and two things matter before you upgrade:
+
+- **Do it before you next restart a host where you have used "Upgrade all" for its packages.** Since 1.21.0 that button could have the host's boot image rebuilt without a single driver, and a host whose system disk needs one then doesn't start again. This upgrade finds such an image and rebuilds it.
+- **With two-factor authentication on, the dashboard of 2.17.0 can't start the upgrade.** Run `sudo bash /usr/local/virtpilot/update.sh` on the host this once.
+
+### Fixed
+
+- **`uninstall.sh --purge-deps` stops what libvirt leaves running.** libvirt's own `default` network stayed up, with a bridge and two processes, until the host's next restart. One that something else is attached to, a container for example, is left alone.
+- `uninstall.sh` stops the passthrough unit before it deletes it. Until the next restart systemd went on calling it active, even after a new install.
+- The uninstaller and the README say what `--purge-deps` leaves on the host: Node.js, the build tools and the settings in `/etc/nginx` and `/etc/libvirt`, as other things there may use them.
+
 ## [2.18.0] - 2026-12-31
 
 All of VirtPilot tested end to end on bare metal, with storage on a SAN and a NAS for the first time, and what that turned up put right.

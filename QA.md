@@ -883,7 +883,7 @@ forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, *
 1. `uninstall.sh` names both volumes before it asks, and again at the end. So it does the templates that a disk on one of them, or a disk of somebody else's VM, is built on (`qemu-img create -b`).
 2. Gone: every VirtPilot VM (`virsh list --all`), its networks and bridges, `VP-*` chains, `virtpilot-` rules in `nat` and `filter`, the nftables table, the libvirt hook, the units, the sudoers file, the user, `/var/lib/virtpilot` but for the volume.
 3. **Every file on both volumes is still there** (`find | sort` before and after), and `qemu-img convert` still reads every disk on them. Before 2.18.0 the one inside `/var/lib/virtpilot` was emptied, and the disks on the other lost their template. A volume mounted under a name with a tab or an accent stays too, in any locale.
-4. Somebody else's VM, network and rule are untouched, with `--purge-deps` too, which then leaves QEMU and libvirt.
+4. Somebody else's VM, network and rule are untouched, with `--purge-deps` too, which then leaves QEMU and libvirt. With no other VM it takes both, and `default` with them: no `virbr0`, no `dnsmasq`. A network with something else on its bridge stays (`ip link add d0 type dummy; ip link set d0 master virbr7 up`). `systemctl show -p LoadState --value virtpilot-passthrough` says `not-found`, also when the unit had run since the host started.
 5. With libvirt stopped it refuses to begin. So it does, within a minute and naming the VM, while one runs on a share that gives no answer (drop TCP 2049): libvirt waits with such a VM for ever. With that VM off it goes through, and all of `templates` stays, as what the disks on the share are built on can't be told.
 6. Install again, `BACKUP_ROOT` on the volume: its backups are listed, verify, and restore as new VMs that boot.
 7. `VP_RESET_PASSWORD=1 bash install.sh`: the new password works, the old one and every session signed in with it don't, VMs run on.
@@ -894,6 +894,19 @@ forward, a firewall, a VXLAN, a managed bridge, a storage directory elsewhere, *
 ## Findings log
 
 Append per-run findings here. Format: `### YYYY-MM-DD — vX.Y.Z (host)` then bullet list.
+
+### 2026-12-31 — v2.18.0 as released, and what 2.18.1 puts right (bp7 and two hosts nested on it)
+
+After CI was green and the release was out, with nothing of the working copy left on any of them:
+
+- **The button of a released 2.17.0**, pressed in Chromium, against GitHub. Nested: 78 s from the press to "Upgrade complete", Node.js 20 to 24, the tree at the tag with nothing changed in it, the same QEMU processes, 295 modules in the boot image. Bare metal, with five VMs on it (one holding `3b:00.1`, one on iSCSI with a forward and a firewall, UEFI and BIOS ones with snapshots, one off) and a backup: 61 s, the forwarded port answered each of the 45 times it was asked meanwhile, then 29/29: no guest had noticed, snapshots of 2.17.0 went back and could be deleted, its backup verified, the VM that was off booted.
+- **With two-factor on**, as the release notes say: that button is refused, `sudo bash update.sh` does it (77 s), the session stays good and so does the authenticator (9/9).
+- **The public one-liner** on hosts with no Node.js: nested 143 s, bare metal 109 s, smoke test 10/10 on both.
+- **The released uninstaller**, `--purge-deps --remove-install-dir`: 27 VMs in 49 s with an iSCSI and an NFS volume mounted, every file on both still there. Nested, with the backups on a volume of their own: uninstalled, installed again, and the backup was listed, verified and restored into a VM that boots (6/6).
+
+Found that way, all in `uninstall.sh`: libvirt's `default` network stayed up after libvirt had gone (Debian's package doesn't stop it); the passthrough unit was deleted without being stopped, so systemd called it active, after a new install too; and nothing said that `--purge-deps` leaves Node.js. Fixed in 2.18.1 and run on bare metal before it was pushed. `/etc/nginx` staying is on purpose: purging `nginx-common` runs `rm -rf /etc/nginx`.
+
+CI found one more, between the push and the release: a new unit test passed as root only.
 
 ### 2026-12-31 — v2.18.0 (bp7, bare metal, owner's test server)
 

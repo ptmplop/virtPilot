@@ -57,8 +57,8 @@ Usage: sudo bash uninstall.sh [options]
 Options:
   -y, --yes              Skip the confirmation prompt
   --remove-install-dir   Also delete the project directory (${INSTALL_DIR})
-  --purge-deps           Also purge apt packages installed by install.sh
-                         (QEMU, libvirt, nginx, swtpm, ovmf, ...)
+  --purge-deps           Also remove QEMU, libvirt, nginx and what came with them, unless
+                         other VMs or websites on this host use them
   -h, --help             Show this help
 HELP
       exit 0
@@ -218,7 +218,8 @@ echo "  • /var/lib/virtpilot and everything inside it (VM disks, ISOs, templat
 echo "    cloud-init seeds, backups, TLS cert)"
 [[ ${REMOVE_INSTALL_DIR} -eq 1 ]] && echo "  • The install directory ${INSTALL_DIR}"
 [[ ${PURGE_DEPS} -eq 1 ]]        && echo "  • apt packages: qemu-*, libvirt-*, virtinst, ovmf, swtpm*, genisoimage, nginx"
-[[ ${PURGE_DEPS} -eq 1 ]]        && echo "    (not from under other VMs or websites on this host)"
+[[ ${PURGE_DEPS} -eq 1 ]]        && echo "    (not from under other VMs or websites on this host; Node.js, the build tools and
+    the settings in /etc/nginx and /etc/libvirt stay, as other things may use them)"
 if [[ ${#STAYS[@]} -gt 0 ]]; then
   echo ""
   echo -e "${YELLOW}This stays as it is, with the VM disks, templates, ISOs and backups on it:${NC}"
@@ -404,7 +405,8 @@ rm -f /etc/sudoers.d/virtpilot
 if [[ -x /usr/local/sbin/virtpilot-passthrough ]]; then
   /usr/local/sbin/virtpilot-passthrough reset >/dev/null 2>&1 || warn "Some passthrough settings could not be undone; see /etc/virtpilot/passthrough.conf"
 fi
-systemctl disable --quiet virtpilot-passthrough.service 2>/dev/null || true
+# Stopped too: it counts as active from boot on, and systemd would still say so of a new install.
+systemctl disable --now --quiet virtpilot-passthrough.service 2>/dev/null || true
 rm -f /etc/systemd/system/virtpilot-passthrough.service /usr/local/sbin/virtpilot-passthrough /etc/modules-load.d/virtpilot.conf
 rmdir /etc/virtpilot 2>/dev/null || true
 systemctl daemon-reload
@@ -510,12 +512,19 @@ fi
 # gnupg/build-essential/python3 — those are general system packages the
 # operator likely uses for other things, and yanking them can break the host.
 # nodejs is also left alone for the same reason, and so is bridge-utils, which the
-# host's own bridges may need at its next boot.
+# host's own bridges may need at its next boot. What autoremove takes keeps its settings:
+# purging nginx-common deletes all of /etc/nginx, a site somebody switched off included.
 if [[ ${PURGE_DEPS} -eq 1 ]]; then
   PURGE=(genisoimage)
   if [[ -n "$(virsh -c qemu:///system list --all --name 2>/dev/null | tr -d '[:space:]')" ]]; then
     warn "This host has other VMs, so QEMU and libvirt stay installed."
   else
+    # libvirt's package goes without stopping its networks: the bridge of `default` and its two dnsmasq then stay until
+    # the next restart, when nothing brings them back. One that something is on, a container say, is left to it.
+    while IFS= read -r net; do
+      br="$(virsh -c qemu:///system net-dumpxml "$net" 2>/dev/null | sed -n "s/.*<bridge name='\([^']*\)'.*/\1/p")"
+      [[ -n "$br" && -z "$(ls -A "/sys/class/net/$br/brif" 2>/dev/null)" ]] && virsh -c qemu:///system net-destroy "$net" >/dev/null 2>&1
+    done < <(virsh -c qemu:///system net-list --name 2>/dev/null | grep .)
     # qemu-kvm is only another name for qemu-system-x86, and purging it by that name does nothing.
     PURGE+=(qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst ovmf swtpm swtpm-tools)
   fi
@@ -551,5 +560,8 @@ fi
 if [[ ${PURGE_DEPS} -ne 1 ]]; then
   echo -e "  apt packages (qemu-*, libvirt-*, nginx, ...) left installed."
   echo -e "  Re-run with ${CYAN}--purge-deps${NC} to remove them."
+else
+  echo "  Node.js with its package source, the build tools and the settings in /etc/nginx and"
+  echo "  /etc/libvirt were left, as other things on this host may use them."
 fi
 echo ""

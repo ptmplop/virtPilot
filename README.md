@@ -122,7 +122,7 @@ sudo bash /usr/local/virtpilot/uninstall.sh
 It lists what goes and what stays, and then asks.
 
 - **Goes:** every VM made with VirtPilot, running or not, its networks, firewall rules and port forwards, the service with its user, and `/var/lib/virtpilot` with the disks, templates, ISOs and backups in it.
-- **Stays:** storage directories elsewhere and volumes mounted inside `/var/lib/virtpilot`, with everything on them, and the templates in `/var/lib/virtpilot` that disks there are built on; VMs, networks and rules that aren't VirtPilot's; the packages (`--purge-deps` removes them, but not from under other VMs or websites) and the project folder (`--remove-install-dir`).
+- **Stays:** storage directories elsewhere and volumes mounted inside `/var/lib/virtpilot`, with everything on them, and the templates in `/var/lib/virtpilot` that disks there are built on; VMs, networks and rules that aren't VirtPilot's; the packages (`--purge-deps` removes QEMU, libvirt and nginx, unless other VMs or websites use them, but not Node.js and the build tools) and the project folder (`--remove-install-dir`).
 
 Backups on a volume that stays can be used again. After a new install, set `BACKUP_ROOT` to their folder, and each can be restored as a new VM.
 
