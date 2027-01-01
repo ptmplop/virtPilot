@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { config } from '../config.js';
 import { writeJsonList } from '../lib/jsonFile.js';
-import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
+import { encryptSecret, decryptSecret, isEncrypted } from '../lib/secretsCrypto.js';
 
 export interface VmNetworkAlloc {
   networkId: string;
@@ -19,6 +19,8 @@ export interface VmMeta {
   name: string;
   username: string;
   password: string;
+  /** What is stored, where ENCRYPTION_KEY isn't the one it was written with. `password` is empty then. Never in a file under this name. */
+  sealedPassword?: string;
   networks?: VmNetworkAlloc[];
   createdAt: string;
   sourceTemplateFilename?: string;
@@ -84,32 +86,46 @@ async function readAllRaw(): Promise<VmMeta[]> {
   }
 }
 
+/** A record as it goes into a file: with its password encrypted, or still as it was if this key can't read it. */
+export function sealed({ sealedPassword, ...meta }: VmMeta): VmMeta {
+  return { ...meta, password: meta.password ? encryptSecret(meta.password)! : sealedPassword ?? '' };
+}
+
+/** The reverse. Another ENCRYPTION_KEY must not take down every page of a VM, nor its backups: the record is still useful without its password. */
+export function opened(meta: VmMeta): VmMeta {
+  try {
+    return { ...meta, password: decryptSecret(meta.password) ?? '' };
+  } catch {
+    return { ...meta, password: '', sealedPassword: meta.password };
+  }
+}
+
+let saidUnreadable = false;
+
 async function readAll(): Promise<VmMeta[]> {
-  const all = await readAllRaw();
-  // Decrypt passwords on read. A rotated ENCRYPTION_KEY must not take down
-  // every VM endpoint — the record is still useful without its password.
-  return all.map((m) => {
-    let password = '';
-    try {
-      password = decryptSecret(m.password) ?? '';
-    } catch (err) {
-      console.warn(`[vm-meta] Could not decrypt stored password for ${m.uuid}:`, err);
-    }
-    return { ...m, password };
-  });
+  const all = (await readAllRaw()).map(opened);
+  const unreadable = all.filter((m) => m.sealedPassword).length;
+  // Once: the list of VMs reads this every few seconds.
+  if (unreadable > 0 && !saidUnreadable) {
+    console.warn(`[vm-meta] The passwords of ${unreadable} VM(s) can't be read, as they were stored with another ENCRYPTION_KEY than the one in packages/backend/.env`);
+    saidUnreadable = true;
+  }
+  return all;
 }
 
-async function writeAll(entries: VmMeta[]): Promise<void> {
-  // Encrypt passwords on write.
-  const onDisk = entries.map((m) => ({ ...m, password: encryptSecret(m.password) ?? '' }));
-  await writeJsonList(metaPath(), onDisk, 0o600);
-}
-
-export async function saveVmMeta(meta: VmMeta): Promise<void> {
+/**
+ * Changes the records as they are in the file, with the passwords encrypted. Decrypted and encrypted again, as
+ * before 2.18.4, every VM's was lost at the next change while ENCRYPTION_KEY wasn't the one they were written with.
+ */
+function change(edit: (stored: VmMeta[]) => VmMeta[]): Promise<void> {
   return serialised(async () => {
-    const all = await readAll();
-    await writeAll([...all.filter((m) => m.uuid !== meta.uuid), meta]);
+    const next = edit(await readAllRaw()).map((m) => (isEncrypted(m.password) ? m : sealed(m)));
+    await writeJsonList(metaPath(), next, 0o600);
   });
+}
+
+export function saveVmMeta(meta: VmMeta): Promise<void> {
+  return change((all) => [...all.filter((m) => m.uuid !== meta.uuid), sealed(meta)]);
 }
 
 export async function getVmMeta(uuid: string): Promise<VmMeta | null> {
@@ -121,23 +137,19 @@ export async function listVmMetas(): Promise<VmMeta[]> {
   return readAll();
 }
 
-export async function deleteVmMeta(uuid: string): Promise<void> {
-  return serialised(async () => {
-    const all = await readAll();
-    await writeAll(all.filter((m) => m.uuid !== uuid));
-  });
+export function deleteVmMeta(uuid: string): Promise<void> {
+  return change((all) => all.filter((m) => m.uuid !== uuid));
 }
 
 /**
  * Updates the friendly name on an existing meta record. Used by the rename
  * flow — UUID is the stable key, only the label changes.
  */
-export async function setVmMetaName(uuid: string, newName: string): Promise<void> {
-  return serialised(async () => {
-    const all = await readAll();
-    const idx = all.findIndex((m) => m.uuid === uuid);
-    if (idx === -1) return;
-    all[idx] = { ...all[idx], name: newName };
-    await writeAll(all);
-  });
+export function setVmMetaName(uuid: string, newName: string): Promise<void> {
+  return change((all) => all.map((m) => (m.uuid === uuid ? { ...m, name: newName } : m)));
+}
+
+/** For a NIC that came or went. */
+export function changeVmMetaNetworks(uuid: string, edit: (networks: VmNetworkAlloc[]) => VmNetworkAlloc[]): Promise<void> {
+  return change((all) => all.map((m) => (m.uuid === uuid ? { ...m, networks: edit(m.networks ?? []) } : m)));
 }

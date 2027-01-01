@@ -1,4 +1,5 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
+import { logged } from '../middleware/logged.js';
 import * as storageDirService from '../services/storageDirService.js';
 import { sendFailure } from '../lib/httpError.js';
 
@@ -9,6 +10,16 @@ interface SetDefaultBody {
   isos?: boolean;
   vmDisks?: boolean;
 }
+
+/** One that is there, for the activity log. */
+const existing = async (req: Request) => {
+  const dir = await storageDirService.getDir(req.params.id);
+  return { subject: dir?.name ?? req.params.id, output: dir?.path };
+};
+const usedFor = ({ dir }: Record<string, unknown>) => {
+  const { name, purposes } = dir as storageDirService.StorageDir;
+  return `"${name}", for ${purposes.map((p) => ({ templates: 'templates', isos: 'ISOs', vmDisks: 'VM disks' })[p]).join(', ')}`;
+};
 
 storageRouter.get('/dirs', async (_req, res) => {
   try {
@@ -22,7 +33,7 @@ storageRouter.get('/dirs', async (_req, res) => {
   }
 });
 
-storageRouter.post('/dirs', async (req, res) => {
+storageRouter.post('/dirs', logged('storage.create', (req) => ({ subject: String(req.body?.name), output: String(req.body?.path) }), usedFor), async (req, res) => {
   try {
     const { name, path: pathArg, purposes, setDefault } = req.body as {
       name?: string;
@@ -45,7 +56,7 @@ storageRouter.post('/dirs', async (req, res) => {
   }
 });
 
-storageRouter.patch('/dirs/:id', async (req, res) => {
+storageRouter.patch('/dirs/:id', logged('storage.update', existing, usedFor), async (req, res) => {
   try {
     const { name, purposes, setDefault, withoutMount } = req.body as {
       name?: string;
@@ -60,7 +71,7 @@ storageRouter.patch('/dirs/:id', async (req, res) => {
   }
 });
 
-storageRouter.delete('/dirs/:id', async (req, res) => {
+storageRouter.delete('/dirs/:id', logged('storage.delete', existing), async (req, res) => {
   try {
     await storageDirService.deleteDir(req.params.id, { keepFiles: req.query.keepFiles === 'true' });
     res.json({ ok: true });

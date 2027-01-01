@@ -17,7 +17,7 @@ import {
   withClientIdsIgnored,
 } from '../lib/natNetwork.js';
 import { parseArpingReply, parseNeighbours } from '../lib/vmAddresses.js';
-import { managedBridgeXml, planUplink } from '../lib/managedBridge.js';
+import { managedBridgeXml, mayBeSpare, planUplink } from '../lib/managedBridge.js';
 import {
   VxlanInputError,
   defaultVxlanMtu,
@@ -33,7 +33,8 @@ import {
 } from '../lib/vxlan.js';
 import * as bridgeService from './bridgeService.js';
 import { findVm } from './domain.js';
-import { bridgeExists, defineLibvirtNetwork, redefineLibvirtNetwork, removeLibvirtNetwork } from './libvirtBridge.js';
+import { bridgeExists, changingDefinitions, defineLibvirtNetwork, plainError, redefineLibvirtNetwork, removeLibvirtNetwork } from './libvirtBridge.js';
+import { hasNetworkManager, leaveToVirtPilot } from './networkManager.js';
 import * as vxlanService from './vxlanService.js';
 
 export type NetworkType = 'nat' | 'bridge' | 'existing-bridge' | 'vxlan';
@@ -56,8 +57,10 @@ export interface Network {
   bridge: string;
   /** bridge only — physical NIC enslaved to the bridge */
   physicalNic?: string;
-  /** bridge only — the host has been seen using that NIC, so it is not taken while networkd still manages it */
+  /** bridge only — the host has been seen using that NIC, so it is not taken while networkd or NetworkManager still manages it */
   nicClaimed?: boolean;
+  /** bridge only — what NetworkManager calls that NIC (lib/networkManager.ts), from when it was first told to leave it alone */
+  nicSpec?: string;
   /** nat, vxlan and bridge — libvirt network name. A bridge from before 2.16.3 gets one at the next start */
   libvirtName?: string;
   /** vxlan only — the VXLAN ID */
@@ -101,6 +104,10 @@ export interface HostNic {
   inUse: boolean;
   /** True if the NIC has a global address or the default route — unsafe to enslave without prior OS-level bridge config */
   hasIps: boolean;
+  /** It may have that only because NetworkManager asks for an address on every NIC, and its operator can free it. */
+  freeable?: boolean;
+  /** Mostly can't be on a bridge. */
+  wifi?: boolean;
 }
 
 const networksPath = () => path.join(config.storageRoot, 'networks.json');
@@ -445,7 +452,7 @@ async function createBridgeNetworkNow(opts: {
     plan = planUplink(nic, safeBridge, facts);
     nicWasUp = facts.up;
     if (plan.refusal) {
-      const hostDependsOnIt = facts.hasAddress || facts.defaultRoute;
+      const hostDependsOnIt = (facts.hasAddress || facts.defaultRoute) && !mayBeSpare(facts);
       throw new NetworkError(
         hostDependsOnIt
           ? `${plan.refusal} Configure the bridge at the OS level first (netplan / /etc/network/interfaces), then attach it here using "Existing OS bridge".`
@@ -473,6 +480,13 @@ async function createBridgeNetworkNow(opts: {
     createdAt: new Date().toISOString(),
   };
   try {
+    if (nic && await hasNetworkManager()) {
+      // If it can't be told, the Networks page says so after the next pass. It takes the NIC down as it lets go of it.
+      network.nicSpec = (await bridgeService.readNicSpec(nic).catch(() => null)) ?? undefined;
+      await leaveToVirtPilot([...networks, network], nic).catch(() => {});
+      plan = planUplink(nic, safeBridge, await bridgeService.readUplinkFacts(nic));
+      if (plan.refusal) throw new NetworkError(plan.refusal, 409);
+    }
     for (const args of plan.steps) await run('ip', args);
     await writeNetworks([...networks, network]);
   } catch (err) {
@@ -480,6 +494,9 @@ async function createBridgeNetworkNow(opts: {
     // could remove it. Tear it down before rethrowing.
     await removeLibvirtNetwork(libvirtName);
     if (nic && !nicWasUp) await runSafe('ip', ['link', 'set', nic, 'down']);
+    if (nic && /not allow enslaving/i.test(plainError(err))) {
+      throw new NetworkError(`Linux doesn't let ${nic} onto a bridge${await bridgeService.isWifi(nic) ? ', as it is a Wi-Fi card' : ''}. VMs on a NAT network can use it.`, 409);
+    }
     throw err;
   }
   return network;
@@ -547,8 +564,9 @@ async function readVxlanIdUses(networks: Network[]): Promise<VxlanIdUse[]> {
   const uses: VxlanIdUse[] = networks
     .filter((n) => n.vni !== undefined)
     .map((n) => ({ vni: n.vni!, usedBy: `network "${n.name}"` }));
-  for (const link of await vxlanService.readVxlanLinks()) {
-    if (!uses.some((u) => u.vni === link.vni)) uses.push({ vni: link.vni, usedBy: `interface ${link.name} on this host` });
+  for (const link of await vxlanService.readVxlanLinks().catch(() => [])) {
+    const vni = link.vni ?? await vxlanService.foreignVni(link.name);
+    if (vni !== null && !uses.some((u) => u.vni === vni)) uses.push({ vni, usedBy: `interface ${link.name} on this host` });
   }
   return uses;
 }
@@ -701,8 +719,9 @@ export function applyVxlanNetworks(): Promise<void> {
 export function applyBridgeNetworks(): Promise<void> {
   return serialized(async () => {
     const networks = await readNetworks();
+    await leaveToVirtPilot(networks).catch((err) => console.warn(`[bridge] NetworkManager could not be told what is VirtPilot's: ${failureOf(err).error}`));
     if (!networks.some(bridgeService.isManagedBridge)) return;
-    const { networks: next, problems } = await bridgeService.syncManagedBridges(networks);
+    const { networks: next, problems } = await bridgeService.syncManagedBridges(networks, writeNetworks);
     if (next !== networks) await writeNetworks(next);
     logProblems('bridge', next.filter(bridgeService.isManagedBridge), problems);
   });
@@ -722,10 +741,12 @@ export function updateNetworkDefinitions(): Promise<void> {
     if (names.length === 0 || !(await canIgnoreClientIds())) return;
     for (const name of names) {
       try {
-        const xml = withClientIdsIgnored(await virsh(['net-dumpxml', '--inactive', name]));
-        if (!xml) continue;
-        await redefineLibvirtNetwork(xml);
-        console.log(`[network] ${name}: copies of a VM get addresses of their own from the next time it starts`);
+        const changed = await changingDefinitions(async () => {
+          const xml = withClientIdsIgnored(await virsh(['net-dumpxml', '--inactive', name]));
+          if (xml) await redefineLibvirtNetwork(xml);
+          return xml !== null;
+        });
+        if (changed) console.log(`[network] ${name}: copies of a VM get addresses of their own from the next time it starts`);
       } catch (err) {
         console.warn(`[network] Could not update the definition of ${name}: ${failureOf(err).error}`);
       }
@@ -1094,7 +1115,9 @@ export async function listPhysicalNics(): Promise<HostNic[]> {
     } catch { /* ignore */ }
 
     const inUse = networks.some((n) => n.physicalNic === name) || (await bridgeService.nicMaster(name)) !== null;
-    nics.push({ name, mac, speed, inUse, hasIps });
+    const wifi = await bridgeService.isWifi(name) || undefined;
+    const freeable = (hasIps && await bridgeService.readUplinkFacts(name).then(mayBeSpare, () => false)) || undefined;
+    nics.push({ name, mac, speed, inUse, hasIps, freeable, wifi });
   }
 
   return nics;

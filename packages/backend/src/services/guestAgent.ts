@@ -6,6 +6,15 @@ import { virsh } from './domain.js';
 const ask = (vmUuid: string, command: string, seconds: number): Promise<string> =>
   virsh(['qemu-agent-command', vmUuid, `{"execute":"${command}"}`, '--timeout', String(seconds)], undefined, (seconds + 5) * 1000);
 
+/**
+ * Whether anything in the guest may listen. libvirt has that in a running VM's definition, and asking where nothing
+ * does takes a process only to be told so, which the list of VMs did for each of them every five seconds.
+ */
+export function agentMayListen(xml: string): boolean {
+  const channel = xml.match(/<target\b[^>]*\bname=(['"])org\.qemu\.guest_agent\.0\1[^>]*>/)?.[0];
+  return !!channel && !/\bstate=['"]disconnected['"]/.test(channel);
+}
+
 export async function agentAnswers(vmUuid: string): Promise<boolean> {
   return ask(vmUuid, 'guest-ping', 3).then(() => true, () => false);
 }

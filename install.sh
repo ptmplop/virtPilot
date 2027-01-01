@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A stricter one, which hardened hosts give root, would keep what is written here from those who need it, apt for one.
+umask 022
+
 # apt and needrestart must never stop to ask: the installer usually runs from
 # `curl | sudo bash`, and on Ubuntu 24.04 needrestart's restart dialog would
 # otherwise sit waiting on a terminal nobody is looking at.
@@ -93,6 +96,22 @@ BACKEND_PORT=3002
 
 info "Project root: ${INSTALL_DIR}"
 
+# Looked at before anything on this host is changed: without its port nginx doesn't start, and with it goes every
+# website that it serves. The backend listens on 127.0.0.1 alone, and only there can another program be in its way.
+for port in "${PUBLIC_PORT}" "${BACKEND_PORT}"; do
+  where='.'
+  [[ "${port}" == "${PUBLIC_PORT}" ]] || where='^(127[.]0[.]0[.]1|0[.]0[.]0[.]0|[*])(%.*)?:'
+  for pid in $(ss -ltnpH "sport = :${port}" 2>/dev/null | awk -v where="${where}" '$4 ~ where' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+    # One that has ended since, as nginx's workers do after a reload, is in nobody's way.
+    read -r unit program < <(ps -o unit=,comm= -p "${pid}" 2>/dev/null) || continue
+    case "${unit}" in
+      virtpilot.service) continue ;;
+      nginx.service) [[ ! -e /etc/nginx/sites-available/virtpilot ]] || continue ;;
+    esac
+    die "Port ${port} is in use by ${program}, and VirtPilot needs it. Stop that or give it another port, then run this again."
+  done
+done
+
 # Self-upgrade requires a git clone (update.sh runs `git pull`)
 if [[ ! -d "${INSTALL_DIR}/.git" ]]; then
   die "VirtPilot must be installed from a git clone (no .git directory at ${INSTALL_DIR}). Use bootstrap.sh or run: git clone https://github.com/ptmplop/virtPilot.git ${STANDARD_DIR} && cd ${STANDARD_DIR} && sudo bash install.sh"
@@ -103,6 +122,20 @@ fi
 # bootstrap.sh runs) don't get blocked by "dubious ownership". The same entry as
 # bootstrap.sh's, and once however often this runs.
 git config --system --fixed-value --replace-all safe.directory "${INSTALL_DIR}" "${INSTALL_DIR}" 2>/dev/null || true
+# What an installer before 2.18.4 left where it stopped halfway. With a strict umask, files for root alone: without the
+# first nobody else can use git, apt goes no further at the second, and the dashboard sees no Node.js updates without
+# the third. Without IPv6, an nginx that can't be set up because of the site it comes with, which then ends every
+# apt-get install. Only that site goes: one that somebody has changed is a website.
+chmod -f a+r /etc/gitconfig /etc/apt/keyrings/nodesource.gpg /etc/apt/sources.list.d/nodesource.list || true
+if [[ ! -e /proc/net/if_inet6 && -L /etc/nginx/sites-enabled/default ]] && ! nginx -t >/dev/null 2>&1 &&
+  [[ "$(dpkg --verify nginx-common 2>/dev/null)" != *sites-available/default* ]]; then
+  rm -f /etc/nginx/sites-enabled/default
+fi
+# An nginx that runs can have a fault in its files that nobody has noticed. VirtPilot's own site is written anew below.
+if command -v nginx >/dev/null 2>&1 && ! nginx_says="$(nginx -t 2>&1)" && [[ "${nginx_says}" != *virtpilot* ]]; then
+  echo "${nginx_says}"
+  die "nginx does not take its own configuration, as it says above, and VirtPilot needs it to. Put that right, then run this again."
+fi
 
 if [[ "${INSTALL_DIR}" != "${STANDARD_DIR}" ]]; then
   warn "Installing outside the standard path ${STANDARD_DIR} - fine for development, but the bootstrap installer expects ${STANDARD_DIR}."
@@ -424,29 +457,48 @@ log "Configuration written"
 # Ports 80 and 443 are intentionally left alone.
 
 info "Installing nginx..."
-apt_install nginx
-
-# On a host that had no nginx before, the package ships an enabled default vhost
-# on :80 serving the welcome page — a plain-HTTP service the operator never
-# asked for. Unlink it only when it is the symlink the package created; a
-# regular file here is an operator's own config and must be left alone.
-if [[ -L /etc/nginx/sites-enabled/default ]]; then
-  rm -f /etc/nginx/sites-enabled/default
+# Its package comes with a site that shows a welcome page on port 80, which nobody asked for, and which keeps it
+# from being set up where there is no IPv6. So that is off before nginx first starts. One that was there before this
+# can be somebody's website, and stays.
+default_site=/etc/nginx/sites-enabled/default
+[[ ! -e "${default_site}" && ! -L "${default_site}" ]] || default_site=""
+command -v nginx >/dev/null 2>&1 || apt_install nginx-common
+if [[ -n "${default_site}" && -L "${default_site}" ]]; then
+  rm -f "${default_site}"
   log 'Disabled nginx default vhost on :80'
 fi
+apt_install nginx
 
 # nginx (running as www-data) needs to read the private key.
 chgrp www-data "${TLS_DIR}/key.pem"
 chmod 640 "${TLS_DIR}/key.pem"
 
 info "Writing VirtPilot nginx site..."
+# On a host without IPv6 (ipv6.disable=1) nginx doesn't start if it is told to listen on it.
+LISTEN_V6=""
+[[ ! -e /proc/net/if_inet6 ]] || LISTEN_V6="listen [::]:${PUBLIC_PORT} ssl http2;"
+# nginx.org's own package has neither folder, and reads conf.d alone.
+mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+if ! grep -qsF sites-enabled /etc/nginx/nginx.conf; then
+  echo 'include /etc/nginx/sites-enabled/virtpilot*;' > /etc/nginx/conf.d/virtpilot.conf
+fi
+# If nginx won't have the new one, what was there before goes back, as it may be serving somebody's websites.
+site_before=""
+[[ ! -e /etc/nginx/sites-enabled/virtpilot ]] || site_before="$(cat /etc/nginx/sites-available/virtpilot 2>/dev/null || true)"
+put_site_back() {
+  if [[ -n "${site_before}" ]]; then
+    printf '%s\n' "${site_before}" > /etc/nginx/sites-available/virtpilot
+  else
+    rm -f /etc/nginx/sites-enabled/virtpilot
+  fi
+}
 cat > /etc/nginx/sites-available/virtpilot << NGINXSITE
 # VirtPilot - managed by install.sh
 # Public TLS termination on ${PUBLIC_PORT}; backend on 127.0.0.1:${BACKEND_PORT}.
 
 server {
     listen ${PUBLIC_PORT} ssl http2;
-    listen [::]:${PUBLIC_PORT} ssl http2;
+    ${LISTEN_V6}
     server_name _;
 
     ssl_certificate ${TLS_DIR}/cert.pem;
@@ -499,11 +551,16 @@ ln -sf /etc/nginx/sites-available/virtpilot /etc/nginx/sites-enabled/virtpilot
 
 if ! nginx -t >/dev/null 2>&1; then
   nginx -t || true
-  die "nginx config validation failed. Check /etc/nginx/sites-available/virtpilot"
+  put_site_back
+  die "nginx does not take its configuration with VirtPilot's site in it, as it says above. That site is as it was before this."
 fi
 
 systemctl enable --quiet nginx
-systemctl restart nginx
+if ! systemctl restart nginx; then
+  put_site_back
+  systemctl restart nginx || true
+  die "nginx did not start with VirtPilot's site, so that is as it was before this. What it said: journalctl -u nginx"
+fi
 log "nginx listening on :${PUBLIC_PORT} with the self-signed cert"
 
 # Move the backend off the public port and disable its own TLS — nginx
@@ -532,7 +589,7 @@ grep -q '^TLS_KEY_PATH=' "${ENV_FILE}" || echo "TLS_KEY_PATH=" >> "${ENV_FILE}"
 env_set TRUST_PROXY 1
 
 # Firewall: allow public access to nginx, deny direct backend.
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+if command -v ufw >/dev/null 2>&1 && [[ "$(LC_ALL=C LANGUAGE='' ufw status 2>/dev/null)" == *'Status: active'* ]]; then
   ufw allow ${PUBLIC_PORT}/tcp >/dev/null 2>&1 || true
   ufw deny ${BACKEND_PORT}/tcp >/dev/null 2>&1 || true
   log "Opened ${PUBLIC_PORT}, denied ${BACKEND_PORT} in UFW"
@@ -574,6 +631,28 @@ chmod 0440 "${SUDOERS_FILE}"
 visudo -cf "${SUDOERS_FILE}" >/dev/null
 log "Sudoers rules installed"
 
+# Every running VM takes 1024 of what fs.aio-max-nr allows the whole host, and Linux sets that to
+# 65536: with 64 VMs up, no other one starts. Raised unless it is higher already, in a file that is
+# read before all others, so that whatever those say counts again from the host's next restart on.
+raise_aio_limit() {
+  local now enough=1048576
+  now="$(cat /proc/sys/fs/aio-max-nr 2>/dev/null || echo "${enough}")"
+  # It can have 20 digits, which is more than bash counts to.
+  if (( ${#now} > 7 )) || (( now >= enough )); then return 0; fi
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/00-virtpilot.conf << EOF
+# Written by VirtPilot. Every running VM takes 1024 of these, and Linux allows 65536 on the whole
+# host unless something sets it. Any other file that does counts for more than this one.
+fs.aio-max-nr = ${enough}
+EOF
+  # Running VMs don't notice. In a container it is the host's to set.
+  if { echo "${enough}" > /proc/sys/fs/aio-max-nr; } 2>/dev/null; then
+    log "More than $((now / 1024)) VMs can run at the same time now (fs.aio-max-nr)"
+  else
+    warn "fs.aio-max-nr could not be raised from ${now}. With $((now / 1024)) VMs running, no other one will start."
+  fi
+}
+
 # The libvirt hook that puts a VM's firewall in place as it starts. It needs to know where the rules
 # are, which is the one thing it reads from .env, and it reads it rather than running it.
 install_firewall_hook() {
@@ -605,6 +684,7 @@ systemctl enable --quiet virtpilot-passthrough.service
 echo vfio-pci > /etc/modules-load.d/virtpilot.conf
 modprobe vfio-pci 2>/dev/null || true
 log "Passthrough helper installed"
+raise_aio_limit
 
 # ─── Firewall hook ────────────────────────────────────────────────────────────
 # Puts a VM's firewall in place as it starts, ahead of the backend at boot. Root's, and it reads

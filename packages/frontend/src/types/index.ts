@@ -264,6 +264,10 @@ export interface HostNic {
   inUse: boolean;
   /** True if the NIC has active IPv4 addresses — unsafe to enslave directly */
   hasIps: boolean;
+  /** It may have them only because NetworkManager asks for an address on every NIC, and its operator can free it. */
+  freeable?: boolean;
+  /** Mostly can't be on a bridge. */
+  wifi?: boolean;
 }
 
 export interface DhcpReservation {

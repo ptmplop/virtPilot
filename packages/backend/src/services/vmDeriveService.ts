@@ -15,12 +15,12 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { otherTargets, parseDomainDisks } from '../lib/domainDisks.js';
-import { withoutDiscs } from '../lib/domainEdits.js';
+import { withNoBootAddress, withoutDiscs } from '../lib/domainEdits.js';
 import { parseHostdevs, stripBackingStores, stripHostdevs } from '../lib/hostdevXml.js';
 import { conflict, failureOf, HttpError } from '../lib/httpError.js';
 import { validateVmName, validateVmUuid, validateMac, escapeXml } from '../lib/validate.js';
 import * as backupService from './backupService.js';
-import { buildCloudInitIso, nicCloudInitFor, type NicCloudInit } from './cloudInitService.js';
+import { buildCloudInitIso, buildNetworkSeed, isSeed, LONGEST_PASSWORD, nicCloudInitFor, validateGuestPassword, type NicCloudInit } from './cloudInitService.js';
 import { openDisks } from './diskChain.js';
 import { copyVmDisks } from './diskCopyService.js';
 import { findVm, getVmXml, isLive, needVm, readDefinitions, virsh } from './domain.js';
@@ -35,7 +35,7 @@ import { copyNames, missingDiscs, planCopy } from './vmDisks.js';
 import { HOLD_DISKS, HOLD_FROM_CHANGE, whileHolding } from './vmHold.js';
 import * as vmMetaService from './vmMetaService.js';
 import { nicSourceExists, parseInterfacesFromXml } from './vmService.js';
-import { generateMac } from './xmlBuilder.js';
+import { buildDriveXml, generateMac } from './xmlBuilder.js';
 
 // ─── Domain XML derivation ────────────────────────────────────────────────────
 
@@ -53,13 +53,26 @@ export interface DeriveDomainXmlOptions {
   nicMacs: DerivedNic[];
   /** Where the new VM's UEFI variables live. Omit for a BIOS domain. */
   nvramPath?: string;
-  /** Freshly generated seed to attach, or null to eject the inherited one. */
+  /** The new VM's own seed. Null for one that has none, whose source had none VirtPilot made. */
   cloudInitIsoPath: string | null;
 }
 
 // Matches a <source .../> element in either self-closing or container form.
 // libvirt emits the latter when the source carries a <seclabel> child.
 const SOURCE_ELEMENT = /<source\b[^>]*(?:\/>|>[\s\S]*?<\/source>)/;
+
+/**
+ * A name for one more drive. libvirt puts a drive where its name says (`sdc`: third on the first controller),
+ * and refuses it if something is there, as it can be with an address that was written by hand.
+ */
+function nameForDrive(xml: string, bus: 'sata' | 'scsi'): string {
+  const names = [...parseDomainDisks(xml).map((disk) => disk.target), ...otherTargets(xml)];
+  const places = [...xml.matchAll(/<address\b[^>]*\btype=['"]drive['"][^>]*>/g)]
+    .map(([tag]) => ['controller', 'unit'].map((part) => tag.match(new RegExp(`\\b${part}=['"](\\d+)`))?.[1]).join(':'));
+  const onEach = bus === 'sata' ? 6 : 7;
+  return [...'abcdefghijklmnopqrstuvwxyz'].map((letter) => `sd${letter}`)
+    .find((name, i) => !names.includes(name) && !places.includes(`${Math.floor(i / onEach)}:${i % onEach}`))!;
+}
 
 /**
  * Rewrites a domain XML so it describes a *different* machine.
@@ -113,23 +126,28 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
     return mapped ? `<mac address="${escapeXml(mapped.newMac)}"/>` : whole;
   });
 
+  // The copy's seed goes where the source's was, as a guest like it has found it there, and otherwise into the
+  // first empty drive: the source's was ejected, or the source is a copy from before 2.18.4 that was to stay what
+  // its own was. `buildDomainXml` says why on two buses. A VM from before has no virtio-scsi, and came up without.
+  const seed = opts.cloudInitIsoPath && `<source file="${escapeXml(opts.cloudInitIsoPath)}"/>`;
+  const seedOn = parseDomainDisks(xml).filter((disk) => disk.device === 'cdrom' && isSeed(disk.source)).map((drive) => drive.bus);
+  const without = new Set<string>();
+  if (seed && !seedOn.some((bus) => bus !== 'scsi')) without.add('sata');
+  if (seed && !seedOn.includes('scsi') && /<controller\b[^>]*\bmodel=['"]virtio-scsi['"]/.test(xml)) without.add('scsi');
   xml = xml.replace(/[ \t]*<disk\b[^>]*>[\s\S]*?<\/disk>\n?/g, (block) => {
     const target = block.match(/<target\s+dev=['"]([^'"]+)['"]/)?.[1];
-    const isCdrom = /^\s*<disk\b[^>]*device=['"]cdrom['"]/.test(block);
+    const [drive] = parseDomainDisks(block);
 
-    if (isCdrom) {
-      const currentSource = block.match(/<source\s+file=['"]([^'"]+)['"]/)?.[1];
-      const isInheritedSeed = !!currentSource && currentSource.startsWith(config.cloudInitDir + path.sep);
-      if (isInheritedSeed) {
-        // Pointing the new VM at the source's seed would leave it depending on
-        // a file that disappears when the source VM is deleted.
-        return opts.cloudInitIsoPath
-          ? block.replace(SOURCE_ELEMENT, () => `<source file="${escapeXml(opts.cloudInitIsoPath!)}"/>`)
-          : block.replace(SOURCE_ELEMENT, '');
+    if (drive?.device === 'cdrom') {
+      if (isSeed(drive.source)) {
+        // Pointing the new VM at the source's would leave it depending on a file that goes with the source VM.
+        if (seed) return block.replace(SOURCE_ELEMENT, () => seed);
+        // The drive on virtio-scsi is there for a seed alone.
+        return drive.bus === 'scsi' ? '' : withoutDiscs(block, [drive.source]);
       }
-      // Any other CD is a shared, read-only ISO in a storage dir — both VMs can
-      // reference it safely, so the operator's setup is preserved.
-      return block;
+      // Any other disc is a shared, read-only ISO in a storage directory, which both VMs can have, so it stays.
+      if (drive.source || !without.delete(drive.bus)) return block;
+      return block.replace(/([ \t]*)<target\b/, (tag, indent: string) => `${indent}${seed}\n${tag}`);
     }
 
     // One that wasn't copied is the source's own. Both VMs writing to it would ruin it.
@@ -140,7 +158,14 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
       .replace(/(<driver\b[^>]*\btype=)(['"])[^'"]*\2/, '$1$2qcow2$2');
   });
 
-  return xml;
+  // With a disc in every drive there is.
+  for (const bus of ['sata', 'scsi'] as const) {
+    if (!without.has(bus)) continue;
+    const drive = buildDriveXml({ target: nameForDrive(xml, bus), bus, file: opts.cloudInitIsoPath! });
+    xml = xml.replace(/[ \t]*<\/devices>/, (end) => `${drive}\n${end}`);
+  }
+
+  return seed ? withNoBootAddress(xml) : xml;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -220,7 +245,10 @@ async function deriveNetworking(
       cloudInitNics.push(nicCloudInitFor(network!, newMac, isPrimary, free));
       metaNetworks.push({ networkId: alloc.networkId, mac: newMac, ip: free, isPrimary });
       if (alloc.ip && alloc.ip !== free) {
-        warnings.push(`NIC ${index + 1} was given ${free} (the source VM keeps ${alloc.ip}).`);
+        warnings.push(sourceMeta?.username
+          ? `NIC ${index + 1} was given ${free} (the source VM keeps ${alloc.ip}).`
+          // Its system was installed by hand, so there is no telling it.
+          : `${free} is set aside for NIC ${index + 1}, but the guest still has ${alloc.ip}, which is the source's. Change it in the guest before the two run side by side.`);
       }
     } else {
       cloudInitNics.push(network ? nicCloudInitFor(network, newMac, isPrimary) : { mac: newMac, isPrimary, ipConfig: { mode: 'dhcp' } });
@@ -257,7 +285,7 @@ interface ProvisionOptions {
   sourceMeta: vmMetaService.VmMeta | null;
   newName: string;
   storageDirId?: string;
-  /** Rebuild the cloud-init seed so the guest takes on the new identity. */
+  /** Have the guest take on a new name, and `passwordOverride` if there is one. Otherwise it only learns of its new network cards. */
   regenerateCloudInit: boolean;
   passwordOverride?: string;
   sourceTemplateFilename?: string;
@@ -278,6 +306,7 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
   if (await findVm(newName)) throw conflict(`A VM named "${newName}" already exists`);
 
   if (opts.disks.length === 0) throw new HttpError(422, 'The source has no disks to copy');
+  if (opts.passwordOverride) validateGuestPassword(opts.passwordOverride);
 
   const uuid = randomUUID();
   const trace: TraceEntry[] = [];
@@ -297,7 +326,7 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
     }
 
     // A disc whose storage is away is as good as gone: this is how a VM comes back when that storage doesn't.
-    const drives = parseDomainDisks(opts.sourceXml).filter((disk) => !disk.source.startsWith(config.cloudInitDir + path.sep));
+    const drives = parseDomainDisks(opts.sourceXml).filter((disk) => !isSeed(disk.source));
     const discs = (await Promise.all(drives.map((drive) => missingDiscs([drive]).catch(() => [drive.source])))).flat();
     if (discs.length > 0) warnings.push(`The CD drive is empty, as its disc can't be found: ${discs.map((disc) => path.basename(disc)).join(', ')}.`);
 
@@ -335,6 +364,11 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
     let cloudInitIsoPath: string | null = null;
     const meta = opts.sourceMeta;
     const canRegenerate = opts.regenerateCloudInit && !!meta?.username;
+    // Only what the guest is given goes on record.
+    const password = (canRegenerate && opts.passwordOverride) || meta?.password || '';
+    const unread = password ? undefined : meta?.sealedPassword;
+    if (opts.passwordOverride && !opts.regenerateCloudInit) warnings.push('The guest keeps the password it has: a new one goes with an identity of its own.');
+    if (unread) warnings.push("The guest keeps the password it has, which can't be shown here: it was stored with another ENCRYPTION_KEY than the one in packages/backend/.env now.");
     if (opts.regenerateCloudInit && !meta?.username) {
       warnings.push('The source has no cloud-init credentials recorded, so no new seed was generated - the guest keeps its original hostname and login.');
     }
@@ -346,12 +380,16 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
         {
           hostname: toHostname(newName),
           username: meta!.username,
-          password: opts.passwordOverride ?? meta!.password,
+          // One that came with the source can be longer than any that is taken now. It is on the disk.
+          password: Buffer.byteLength(password) > LONGEST_PASSWORD ? '' : password,
           sshKeys,
           nics: net.cloudInitNics,
+          copied: true,
         },
         trace,
       );
+    } else if (meta?.username) {
+      cloudInitIsoPath = await buildNetworkSeed(uuid, net.cloudInitNics, trace);
     }
 
     // ── Domain XML ──────────────────────────────────────────────────────────
@@ -384,7 +422,8 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       uuid,
       name: newName,
       username: meta?.username ?? '',
-      password: opts.passwordOverride ?? meta?.password ?? '',
+      password,
+      ...(unread && { sealedPassword: unread }),
       networks: net.metaNetworks,
       createdAt: new Date().toISOString(),
       ...(opts.sourceTemplateFilename ? { sourceTemplateFilename: opts.sourceTemplateFilename } : {}),

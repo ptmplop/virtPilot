@@ -8,6 +8,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import { setTimeout as sleep } from 'timers/promises';
 import type { TraceEntry } from './traceService.js';
 import { isImage, parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
 import { assertRoom } from '../lib/diskRoom.js';
@@ -223,15 +224,53 @@ export async function forgetCachedChain(nameOrId: string): Promise<void> {
   });
 }
 
+/**
+ * Has a running VM go on with the image a layer of its disk is being merged into, once that has all of it.
+ *
+ * It looks for itself. `virsh blockcommit --wait` waits to be told, and a libvirt older than 12.10 can stop
+ * telling anybody anything for as long as one process waits for it to, so that one merge after the other
+ * would hang, and with it all else that VM is asked (https://gitlab.com/libvirt/libvirt/-/commit/d6c09bf5).
+ */
+async function goOnBelow(vmUuid: string, { target, base }: Fold, trace: TraceEntry[]): Promise<void> {
+  const until = Date.now() + ALL_DAY;
+  let refused = 0;
+  for (let pause = 50; Date.now() < until; pause = Math.min(pause * 2, 1_000)) {
+    await sleep(pause);
+    const seen = await readDefinitions(vmUuid).catch((err: unknown) => {
+      if (failureOf(err).status === 404) throw err;
+      return null;  // libvirt is busy, or being restarted. QEMU copies on without it.
+    });
+    if (!seen) continue;
+    const disk = seen.now.find((d) => d.target === target);
+    if (!seen.live || !disk) throw conflict('The VM is not running.');
+    if (disk.merging === 'copying') continue;
+    if (!disk.merging) {
+      if (disk.source === base) return;  // It had heard after all.
+      // Given up, mostly for want of room, and libvirt says nothing of why.
+      await assertRoom(path.dirname(base), 1);
+      throw new HttpError(500, 'QEMU stopped before everything was copied.');
+    }
+    try {
+      await virsh(['blockjob', vmUuid, target, '--pivot'], trace, ALL_DAY);
+      return;
+    } catch (err) {
+      // libvirt does one thing at a time for a VM, and turns away what has waited half a minute for its turn.
+      if (++refused === 5) throw err;
+    }
+  }
+  throw new HttpError(504, 'It was still being copied after a whole day.');
+}
+
 async function fold(vmUuid: string, { live, now, memorySaved }: Definitions, step: Fold, trace: TraceEntry[]): Promise<void> {
   const { target, top, base, through } = step;
   if (live) {
     // One that was under way when VirtPilot was last stopped goes on for ever, with nobody left to end
     // it, and QEMU has one job a disk at a time. What it has copied already is copied again.
     if (now.some((disk) => disk.target === target && disk.merging)) await virsh(['blockjob', vmUuid, target, '--abort'], trace, 120_000);
-    await virsh(['blockcommit', vmUuid, target, '--active', '--pivot', '--wait', '--top', top, '--base', base], trace, ALL_DAY).catch(async (err: unknown) => {
-      // All virsh says of a full disk is that the commit failed.
-      if (!(err as { stderr?: unknown }).stderr) await assertRoom(path.dirname(base), 1);
+    await virsh(['blockcommit', vmUuid, target, '--active', '--top', top, '--base', base], trace, ALL_DAY);
+    await goOnBelow(vmUuid, step, trace).catch(async (err: unknown) => {
+      // Everything is in the layer still. Left behind, the job would be in the way of what this disk is asked next.
+      await virsh(['blockjob', vmUuid, target, '--abort'], trace, 120_000).catch(() => undefined);
       throw err;
     });
     return;

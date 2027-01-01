@@ -8,11 +8,13 @@ import {
   parseFdb,
   parsePeers,
   parseVni,
+  parseVxlanDetails,
   parseVxlanLinks,
   parseVxlanMtu,
   parseVxlanPort,
   planTunnel,
   vniMatch,
+  vxlanAlias,
   vxlanBridgeName,
   vxlanDeviceName,
   tunnelsListening,
@@ -234,29 +236,45 @@ describe('firewall rules', () => {
 });
 
 describe('parseVxlanLinks', () => {
-  // Trimmed from `ip -d -s -j link show type vxlan`, iproute2 6.1.
+  // From `ip -s -j link show type vxlan`, iproute2 6.1.
   const sample = JSON.stringify([
+    {},
     {
-      ifname: 'vpx100', flags: ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], mtu: 1450, master: 'vp3',
-      linkinfo: { info_kind: 'vxlan', info_data: { id: 100, port: 4789, learning: true } },
+      ifname: 'vpx100', flags: ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], mtu: 1450, master: 'vp3', ifalias: vxlanAlias(100, 4790),
       stats64: { rx: { bytes: 2048 }, tx: { bytes: 4096 } },
     },
-    { ifname: 'vpx200', flags: ['BROADCAST', 'MULTICAST'], mtu: 1450, linkinfo: { info_kind: 'vxlan', info_data: { id: 200, port: 4790 } } },
-    { ifname: 'odd', flags: [], mtu: 1500, linkinfo: { info_kind: 'vxlan', info_data: {} } },
+    { ifname: 'vpx200', flags: ['BROADCAST', 'MULTICAST'], mtu: 1450 },
+    { ifname: 'flannel.1', flags: ['BROADCAST', 'MULTICAST', 'UP', 'LOWER_UP'], mtu: 1450, ifalias: 'pods' },
   ]);
 
-  it('reads what the plan needs, and skips what it cannot place', () => {
+  it('takes the ID from the name and the port from the alias', () => {
     const links = parseVxlanLinks(sample);
-    expect(links).toHaveLength(2);
-    expect(links[0]).toEqual({ name: 'vpx100', vni: 100, port: 4789, mtu: 1450, master: 'vp3', up: true, rxBytes: 2048, txBytes: 4096 });
-    expect(links[1]).toMatchObject({ name: 'vpx200', vni: 200, port: 4790, up: false, rxBytes: 0 });
+    expect(links).toHaveLength(3);
+    expect(links[0]).toEqual({ name: 'vpx100', vni: 100, port: 4790, mtu: 1450, master: 'vp3', up: true, rxBytes: 2048, txBytes: 4096 });
+    expect(links[1]).toMatchObject({ name: 'vpx200', vni: 200, port: null, up: false, rxBytes: 0 });
     expect(links[1].master).toBeUndefined();
   });
 
-  it('survives anything else', () => {
+  it('says nothing of the ID of a device that is not ours', () => {
+    expect(parseVxlanLinks(sample)[2]).toMatchObject({ name: 'flannel.1', vni: null, port: null, up: true });
+  });
+
+  it('goes by the alias where it says something else than the name', () => {
+    expect(parseVxlanLinks(JSON.stringify([{ ifname: 'vpx100', ifalias: vxlanAlias(5, 8472) }]))[0]).toMatchObject({ vni: 5, port: 8472 });
+  });
+
+  it('tells no devices from no answer', () => {
     expect(parseVxlanLinks('')).toEqual([]);
-    expect(parseVxlanLinks('not json')).toEqual([]);
-    expect(parseVxlanLinks('{}')).toEqual([]);
+    expect(parseVxlanLinks('[{},{}]')).toEqual([]);
+    expect(() => parseVxlanLinks('[{"ifname":"vpx100", fan-map ')).toThrow();
+  });
+});
+
+describe('parseVxlanDetails', () => {
+  it('reads them for one device, or says it does not know', () => {
+    expect(parseVxlanDetails(JSON.stringify([{ ifname: 'flannel.1', linkinfo: { info_kind: 'vxlan', info_data: { id: 1, port: 8472 } } }]))).toEqual({ vni: 1, port: 8472 });
+    expect(parseVxlanDetails(JSON.stringify([{ ifname: 'cilium_vxlan', linkinfo: { info_kind: 'vxlan', info_data: { external: true } } }]))).toBeNull();
+    for (const none of ['', '[]', '[{}]', 'not json']) expect(parseVxlanDetails(none)).toBeNull();
   });
 });
 
@@ -303,6 +321,7 @@ describe('planTunnel', () => {
     const plan = planTunnel(want(), undefined, []);
     expect(lines(plan)).toEqual([
       'ip link add vpx100 type vxlan id 100 dstport 4789',
+      'ip link set vpx100 alias VirtPilot: VXLAN 100, UDP port 4789',
       'ip link set vpx100 mtu 1450',
       'ip link set vpx100 master vp3',
     ]);
@@ -361,10 +380,13 @@ describe('planTunnel', () => {
     expect(lines(planTunnel(want(), have({ mtu: 1500 }), []))).toEqual(['ip link set vpx100 mtu 1450']);
   });
 
-  it('touches nothing when the name belongs to something else', () => {
-    const plan = planTunnel(want(), have({ vni: 999 }), []);
+  it('touches nothing when the device listens on another port, which no rule would guard', () => {
+    const plan = planTunnel(want(), have({ port: 8472 }), []);
     expect(plan.steps).toEqual([]);
-    expect(plan.conflict).toMatch(/is VXLAN ID 999/);
-    expect(planTunnel(want(), have({ port: 8472 }), []).conflict).toMatch(/port 8472/);
+    expect(plan.conflict).toMatch(/port 8472/);
+  });
+
+  it('goes on with one made by an older version, which has no alias', () => {
+    expect(planTunnel(want(), have({ port: null }), [])).toEqual({ steps: [] });
   });
 });

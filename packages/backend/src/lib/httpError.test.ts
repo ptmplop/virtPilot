@@ -46,6 +46,12 @@ describe('failureOf', () => {
       .toEqual({ status: 409, error: 'A VM with that name already exists.' });
     expect(failureOf(virsh('detach-interface x', 'error: No interface with MAC address 52:54:00:00:00:01 was found')).status).toBe(404);
     expect(failureOf(virsh('change-media x sdb --eject', "error: The disk device 'sdb' doesn't have media")).status).toBe(409);
+    expect(failureOf(virsh('blockjob x vda --pivot', 'error: Timed out during operation: cannot acquire state change lock (held by monitor=remoteDispatchConnectGetAllDomainStats)')))
+      .toEqual({ status: 409, error: 'libvirt is still busy with something else this VM was asked to do. Try again in a moment.' });
+    const aio = failureOf(virsh('start x', `error: Failed to start domain 'web-02'
+error: internal error: process exited while connecting to monitor: 2027-01-01T06:54:20.610590Z qemu-system-x86_64: -blockdev {"driver":"file","filename":"/srv/t/debian-13.qcow2","aio":"native"}: Unable to use native AIO: failed to create linux AIO context: Resource temporarily unavailable`));
+    expect(aio.status).toBe(409);
+    expect(aio.error).toMatch(/no other VM can start\. Raise it: sudo sysctl -w fs\.aio-max-nr=1048576$/);
   });
 
   it('never repeats a command line', () => {

@@ -79,6 +79,9 @@ const KNOWN: ReadonlyArray<readonly [RegExp, number, string]> = [
   [/failed to terminate process \d+ with SIG(?:KILL|TERM)/i, 409, 'Its process is waiting for a disk that does not answer, and ends as soon as that storage is back.'],
   [/already in the process of unplug/i, 409, 'The guest has been asked to let go of this already, and has not yet.'],
   [/disk '\w+' already in active block job|has an? active block job|block copy still active|already active block job/i, 409, 'Something is still copying one of this VM\'s disks. Wait for it to finish, or stop the VM, and try again.'],
+  [/cannot acquire state change lock/i, 409, 'libvirt is still busy with something else this VM was asked to do. Try again in a moment.'],
+  // install.sh and update.sh raise it (raise_aio_limit). Something else on the host may use it up, or set it lower.
+  [/failed to create linux AIO context/i, 409, 'This host is at its limit for asynchronous disk I/O, and every running VM takes a part of it, so no other VM can start. Raise it: sudo sysctl -w fs.aio-max-nr=1048576'],
   [/missing or broken bitmap/i, 409, 'The record of what has changed since the last backup is incomplete. A power cut can do that, and so can deleting a snapshot with the VM off.'],
   [/cannot perform block operations while checkpoint exists/i, 409, 'Another program has backup checkpoints of this VM, and libvirt can\'t do this to a stopped VM that has any. Start the VM first.'],
   [/device has active dirty bitmaps/i, 409, 'Another program keeps track of changes in this VM\'s disk for its backups, and QEMU can\'t go back to a snapshot in it until that stops.'],

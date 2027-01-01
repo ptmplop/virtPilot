@@ -11,11 +11,14 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import {
   VXLAN_CHAIN,
+  VXLAN_DEFAULT_PORT,
   VXLAN_JUMP,
   parseFdb,
+  parseVxlanDetails,
   parseVxlanLinks,
   planTunnel,
   tunnelsListening,
+  vxlanAlias,
   vxlanDeviceName,
   vxlanFirewallRestore,
   type VxlanLink,
@@ -77,8 +80,33 @@ async function syncFirewall(tunnels: readonly VxlanTunnel[]): Promise<string | n
 
 // ─── Reading the host ─────────────────────────────────────────────────────────
 
+/**
+ * Never with `-d`: asked for the details of every VXLAN device, Ubuntu 24.04's `ip` crashes on a newer kernel than its own,
+ * such as its HWE one (measured on 7.0). It looks for an attribute of Ubuntu's at a number that the kernel gives it
+ * (/proc/sys/net/fan/IFLA_VXLAN_FAN_MAP, 35 there), in a table that ends at 33. Throws if it can't tell, as a device that is
+ * there and isn't seen would stay open while the rules that guard it go.
+ */
 export async function readVxlanLinks(): Promise<VxlanLink[]> {
-  return parseVxlanLinks((await runSafe('ip', ['-d', '-s', '-j', 'link', 'show', 'type', 'vxlan'])) ?? '[]');
+  return parseVxlanLinks(await run('ip', ['-s', '-j', 'link', 'show', 'type', 'vxlan']));
+}
+
+/** Of one device, if it can be had. Asked for one by its name, `ip -d` got through each time (160 of 160 on 7.0). */
+async function vxlanDetails(device: string): Promise<{ vni: number; port: number } | null> {
+  return parseVxlanDetails((await runSafe('ip', ['-d', '-j', 'link', 'show', 'dev', device])) ?? '');
+}
+
+/** The ID of a VXLAN device that isn't ours. Without an answer the kernel still refuses a second device with that ID. */
+export async function foreignVni(device: string): Promise<number | null> {
+  return (await vxlanDetails(device))?.vni ?? null;
+}
+
+/** One of ours that has no alias yet gets what it really is in there, as its record may say something else. */
+async function withAlias(link: VxlanLink): Promise<VxlanLink> {
+  if (link.vni === null || link.port !== null) return link;
+  const details = await vxlanDetails(link.name);
+  if (!details) return link;
+  await runSafe('ip', ['link', 'set', link.name, 'alias', vxlanAlias(details.vni, details.port)]);
+  return { ...link, ...details };
 }
 
 async function readFdb(device: string) {
@@ -146,14 +174,23 @@ export async function syncVxlanNetworks(networks: readonly Network[]): Promise<M
   // losing its last remote host, or one of ours with no record behind it (a mid-way
   // failure, an unreadable networks.json). Taking the rules away first would leave it
   // open to anyone for a moment. One that won't close keeps a DROP for its ID.
-  const links = await readVxlanLinks();
+  let links: VxlanLink[];
+  try {
+    links = await Promise.all((await readVxlanLinks()).map(withAlias));
+  } catch (err) {
+    for (const n of vxlans) {
+      problems.set(n.id, [`This host's VXLAN devices could not be read, so nothing was changed: ${plainError(err)}`]);
+      lastProblems.set(n.id, problems.get(n.id)!);
+    }
+    return problems;
+  }
   const stuckOpen: VxlanTunnel[] = [];
   for (const link of links) {
-    if (!link.up || !OUR_DEVICE.test(link.name)) continue;
+    if (!link.up || link.vni === null) continue;
     const record = vxlans.find((n) => vxlanDeviceName(n.vni) === link.name);
     if (record && record.peers.length > 0) continue;
     if ((await runSafe('ip', ['link', 'set', link.name, 'down'])) !== null) link.up = false;
-    else stuckOpen.push({ vni: link.vni, port: link.port, peers: [], stuckOpen: true });
+    else stuckOpen.push({ vni: link.vni, port: link.port ?? record?.vxlanPort ?? VXLAN_DEFAULT_PORT, peers: [], stuckOpen: true });
   }
 
   const firewallProblem = await syncFirewall([...vxlans.map(tunnelOf), ...stuckOpen]);
@@ -185,7 +222,9 @@ export async function syncVxlanNetworks(networks: readonly Network[]): Promise<M
         const why = plainError(err);
         mine.push(/Unknown device type/i.test(why)
           ? `This host's kernel has no VXLAN support: the vxlan module is missing (modprobe vxlan).`
-          : `${step.tool} ${step.args.join(' ')}: ${why}`);
+          : /File exists/i.test(why) && step.args[1] === 'add'
+            ? `There is an interface ${device} on this host that is no VXLAN. Remove it (ip link delete ${device}) and VirtPilot will put the right one back.`
+            : `${step.tool} ${step.args.join(' ')}: ${why}`);
         break;
       }
     }
@@ -228,7 +267,7 @@ export async function readVxlanRuntime(networks: readonly Network[]): Promise<Ma
   const vxlans = networks.filter(isVxlan);
   const out = new Map<string, VxlanRuntime>();
   if (vxlans.length === 0) return out;
-  const links = await readVxlanLinks();
+  const links = await readVxlanLinks().catch(() => []);
   const defaultSource = await sourceAddressTowards('1.1.1.1');
   for (const n of vxlans) {
     const device = vxlanDeviceName(n.vni);

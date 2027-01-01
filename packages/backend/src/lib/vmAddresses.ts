@@ -44,6 +44,15 @@ export function parseDhcpLeases(output: string): Map<string, string> {
   return leases;
 }
 
+/** What a libvirt network's DHCP keeps for somebody (`<host mac= ip=>`): by MAC as a rule, or by a name or a client ID. */
+export function parseKeptAddresses(xml: string): Array<{ mac?: string; ip: string }> {
+  const dhcp = [...xml.matchAll(/<dhcp>([\s\S]*?)<\/dhcp>/g)].map(([, inside]) => inside).join('\n');
+  return [...dhcp.matchAll(/<host\s[^>]*>/g)].flatMap(([tag]) => {
+    const ip = tag.match(/\sip=['"]([^'"]+)['"]/)?.[1];
+    return ip ? [{ mac: tag.match(/\smac=['"]([^'"]+)['"]/)?.[1].toLowerCase(), ip }] : [];
+  });
+}
+
 /** The primary NIC's address when it is there, otherwise the first one found. */
 export function pickVmIp(addresses: readonly NicAddress[], primaryMac?: string): string | null {
   const primary = primaryMac?.toLowerCase();

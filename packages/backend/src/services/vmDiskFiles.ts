@@ -25,7 +25,7 @@ import * as storageService from './storageService.js';
 import type { TraceEntry } from './traceService.js';
 import { findDiskFile } from './vmDisks.js';
 import { HOLD_DISKS, HOLD_EVERYTHING, holdVm, mustWait, whileHolding } from './vmHold.js';
-import { getVmMeta } from './vmMetaService.js';
+import { deleteVmMeta, getVmMeta, listVmMetas } from './vmMetaService.js';
 
 // ─── All of them ─────────────────────────────────────────────────────────────
 
@@ -151,7 +151,24 @@ export async function deleteLeftDisks(vmUuidRaw: string, opts: { forget?: boolea
     const { left } = await storageService.deleteVmDir(vmUuid, opts);
     if (left.length > 0 && !opts.forget) throw conflict(`Some of its files could not be deleted. ${left.join(' ')}`);
     await deleteCloudInitArtifacts(vmUuid);
+    await deleteVmMeta(vmUuid);
   });
+}
+
+/**
+ * Called once libvirt answers. The record of a VM that another tool deleted, with the guest's password in it, goes
+ * with the disks it left, above, and stays as long as there is anything of it here, as somebody may define it
+ * again. Versions before 2.18.4 left it for good.
+ */
+export async function dropRecordsOfMissingVms(): Promise<void> {
+  const withDisks = new Set((await storageDirService.listAllDiskLocations()).map((loc) => loc.vmUuid));
+  let dropped = 0;
+  for (const { uuid } of await listVmMetas()) {
+    if (withDisks.has(uuid) || await fileExists(storageService.getSystemVmDir(uuid)) || (await findVm(uuid).catch(() => undefined)) !== null) continue;
+    await deleteVmMeta(uuid);
+    dropped++;
+  }
+  if (dropped > 0) console.log(`[vm-meta] Dropped the records of ${dropped} VM(s) that no longer exist`);
 }
 
 // ─── Moving one ──────────────────────────────────────────────────────────────

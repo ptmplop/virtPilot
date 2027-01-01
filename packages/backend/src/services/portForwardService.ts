@@ -3,10 +3,12 @@ import os from 'os';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
-import { getNetwork, ipInCidr, parseCidr, enumerateUsableIps, NetworkError } from './networkService.js';
+import { getNetwork, ipInCidr, listNetworks, parseCidr, enumerateUsableIps, NetworkError } from './networkService.js';
 import { tokeniseIptablesRule, reassertForwardJumps } from './firewallService.js';
+import { findVm } from './domain.js';
+import { changingDefinitions, plainError } from './libvirtBridge.js';
 import { run, runSafe, virsh } from './safeExec.js';
-import { parseDhcpLeases } from '../lib/vmAddresses.js';
+import { parseDhcpLeases, parseKeptAddresses } from '../lib/vmAddresses.js';
 import {
   validateVmUuid,
   validateMac,
@@ -55,6 +57,8 @@ export interface DhcpReservation {
   ip: string;
   vmUuid: string;
   createdAt: string;
+  /** Somebody locked this address ("Lock IP"), so it stays when the last forward to it goes. */
+  locked?: boolean;
 }
 
 // A forward's record, its reservation and its rules change together, around slow libvirt calls.
@@ -116,11 +120,8 @@ async function virshNetUpdate(libvirtName: string, op: 'add' | 'delete', xml: st
   const tmpFile = path.join(os.tmpdir(), `virtpilot-host-${randomUUID()}.xml`);
   await fs.writeFile(tmpFile, xml, 'utf8');
   try {
-    try {
-      await virsh(['net-update', libvirtName, op, 'ip-dhcp-host', tmpFile, '--live', '--config']);
-    } catch {
-      await virsh(['net-update', libvirtName, op, 'ip-dhcp-host', tmpFile, '--config']);
-    }
+    await changingDefinitions(() => virsh(['net-update', libvirtName, op, 'ip-dhcp-host', tmpFile, '--live', '--config'])
+      .catch(() => virsh(['net-update', libvirtName, op, 'ip-dhcp-host', tmpFile, '--config'])));
   } finally {
     await fs.unlink(tmpFile).catch(() => {});
   }
@@ -133,7 +134,8 @@ async function virshNetUpdate(libvirtName: string, op: 'add' | 'delete', xml: st
 async function ensureReservation(
   networkId: string,
   vmUuid: string,
-  macRaw: string
+  macRaw: string,
+  lock = false,
 ): Promise<{ ip: string; created: boolean }> {
   const mac = validateMac(macRaw);
   const network = await getNetwork(networkId);
@@ -150,7 +152,15 @@ async function ensureReservation(
 
   const reservations = await readReservations();
   const existing = reservations.find((r) => r.networkId === networkId && r.mac === mac);
-  if (existing) return { ip: existing.ip, created: false };
+  if (existing) {
+    // With no forward on it, somebody locked it, which versions before 2.18.4 didn't write down. And a VM
+    // that virsh defined again under another UUID has the same NIC.
+    const locked = existing.locked || lock || !(await readForwards()).some(isFor(existing));
+    if (locked !== !!existing.locked || existing.vmUuid !== vmUuid) {
+      await writeReservations(reservations.map((r) => (r === existing ? { ...r, vmUuid, ...(locked && { locked }) } : r)));
+    }
+    return { ip: existing.ip, created: false };
+  }
 
   const { first } = parseCidr(network.cidr);
   const firstNum = ipToNum(first);
@@ -159,21 +169,26 @@ async function ensureReservation(
   // Another VM's lease isn't free. A NIC with no address of its own, such as a stopped VM's,
   // would be given it, and the forward would land on that VM.
   const leases = parseDhcpLeases(await virsh(['net-dhcp-leases', network.libvirtName]).catch(() => ''));
+  // Nor is one that libvirt keeps for a NIC without a record here, as somebody told it to with virsh: it
+  // refuses the same address, or the same NIC, a second time.
+  const kept = parseKeptAddresses(await virsh(['net-dumpxml', '--inactive', network.libvirtName]).catch(() => ''));
+  const already = kept.find((host) => host.mac === mac && ipInCidr(host.ip, network.cidr))?.ip;
   const takenIps = new Set([
     network.gateway,
     ...reservations.filter((r) => r.networkId === networkId).map((r) => r.ip),
+    ...kept.map((host) => host.ip),
     ...[...leases].filter(([leasedTo]) => leasedTo !== mac).map(([, ip]) => ip),
   ]);
 
   const currentIp = await resolveCurrentVmIp(vmUuid, mac, network.libvirtName);
   // ARP knows a MAC whatever network it is on: a NIC moved here for its next start still has
   // an address on the last one.
-  const available = (currentIp && ipInCidr(currentIp, network.cidr) && !takenIps.has(currentIp))
+  const available = already ?? ((currentIp && ipInCidr(currentIp, network.cidr) && !takenIps.has(currentIp))
     ? currentIp
     : (() => {
         const usable = enumerateUsableIps(network.cidr);
         return usable.find((ip) => !takenIps.has(ip) && ipToNum(ip) >= dhcpStartNum) ?? null;
-      })();
+      })());
 
   if (!available) {
     throw new NetworkError('No free IP addresses available in this NAT network for a DHCP reservation', 409);
@@ -182,7 +197,7 @@ async function ensureReservation(
   // Build the XML using only validated values — no string interpolation of raw
   // user input.
   const safeIp = validateIpv4(available);
-  await virshNetUpdate(network.libvirtName, 'add', `<host mac='${mac}' ip='${safeIp}'/>`);
+  if (!already) await virshNetUpdate(network.libvirtName, 'add', `<host mac='${mac}' ip='${safeIp}'/>`);
 
   const reservation: DhcpReservation = {
     networkId,
@@ -191,26 +206,49 @@ async function ensureReservation(
     ip: available,
     vmUuid,
     createdAt: new Date().toISOString(),
+    ...(lock && { locked: true }),
   };
   await writeReservations([...reservations, reservation]);
   return { ip: available, created: true };
 }
 
-async function releaseReservationIfUnused(networkId: string, mac: string): Promise<void> {
-  const forwards = await readForwards();
-  if (forwards.some((f) => f.networkId === networkId && f.mac === mac)) return;
+/** Whether a forward sends traffic to this address. */
+const isFor = (r: DhcpReservation) => (f: PortForward): boolean => f.networkId === r.networkId && f.mac === r.mac;
 
+/**
+ * Gives addresses back to their networks. One that a forward still sends traffic to stays, and from then on it
+ * is there for that forward alone: with a VM or a NIC gone, that is another VM's with the same MAC. What libvirt
+ * wouldn't let go keeps its record.
+ */
+async function releaseReservations(match: (r: DhcpReservation) => boolean): Promise<{ gone: Set<DhcpReservation>; failures: unknown[] }> {
   const reservations = await readReservations();
-  const reservation = reservations.find((r) => r.networkId === networkId && r.mac === mac);
-  if (!reservation) return;
+  const forwards = await readForwards();
+  const gone = new Set<DhcpReservation>();
+  const failures: unknown[] = [];
+  const handedOver = new Map<DhcpReservation, DhcpReservation>();
+  for (const r of reservations.filter(match)) {
+    const forward = forwards.find(isFor(r));
+    if (forward) {
+      if (r.locked || r.vmUuid !== forward.vmUuid) handedOver.set(r, { ...r, vmUuid: forward.vmUuid, locked: undefined });
+      continue;
+    }
+    try {
+      await virshNetUpdate(r.libvirtName, 'delete', `<host mac='${r.mac}' ip='${r.ip}'/>`);
+      gone.add(r);
+    } catch (err) {
+      if (/locate a matching dhcp host entry|no network with matching name/i.test(plainError(err))) gone.add(r);
+      else failures.push(err);
+    }
+  }
+  if (gone.size > 0 || handedOver.size > 0) {
+    await writeReservations(reservations.filter((r) => !gone.has(r)).map((r) => handedOver.get(r) ?? r));
+  }
+  return { gone, failures };
+}
 
-  try {
-    await virshNetUpdate(reservation.libvirtName, 'delete', `<host mac='${mac}' ip='${reservation.ip}'/>`);
-  } catch { /* already removed from libvirt */ }
-
-  await writeReservations(
-    reservations.filter((r) => !(r.networkId === networkId && r.mac === mac))
-  );
+/** What a forward held goes with the last one to it. What somebody locked stays. */
+async function releaseReservationIfUnused(networkId: string, mac: string): Promise<void> {
+  await releaseReservations((r) => r.networkId === networkId && r.mac === mac && !r.locked);
 }
 
 // Looks up the friendly VM name for a given UUID. Used solely for human-readable
@@ -553,22 +591,23 @@ async function deleteForwardsWhere(match: (f: PortForward) => boolean): Promise<
   }
 }
 
+/**
+ * With a VM or a NIC gone, its forwards and any address locked for it have no use, and nothing left in
+ * the dashboard to remove them by: their list is drawn per NIC. The DNAT rule would stay live,
+ * the host port taken, the address out of the pool for good, and the network undeletable.
+ */
 export function deletePortForwardsForVm(vmUuid: string): Promise<void> {
-  return oneChangeAtATime(() => deleteForwardsWhere((f) => f.vmUuid === vmUuid));
+  return oneChangeAtATime(async () => {
+    await deleteForwardsWhere((f) => f.vmUuid === vmUuid);
+    await releaseReservations((r) => r.vmUuid === vmUuid);
+  });
 }
 
-/**
- * With a NIC gone, its forwards and any address locked for it have no use, and nothing left in
- * the dashboard to remove them by: their list is drawn per NIC. The DNAT rule would stay live,
- * the host port taken, and the network undeletable.
- */
 export function deletePortForwardsForNic(vmUuid: string, macRaw: string): Promise<void> {
   const mac = validateMac(macRaw);
   return oneChangeAtATime(async () => {
     await deleteForwardsWhere((f) => f.vmUuid === vmUuid && f.mac.toLowerCase() === mac);
-    for (const r of await readReservations()) {
-      if (r.vmUuid === vmUuid && r.mac === mac) await releaseReservationIfUnused(r.networkId, r.mac);
-    }
+    await releaseReservations((r) => r.vmUuid === vmUuid && r.mac === mac);
   });
 }
 
@@ -580,14 +619,47 @@ export function deletePortForwardsForNic(vmUuid: string, macRaw: string): Promis
 export function deletePortForwardsForNetwork(networkId: string): Promise<void> {
   return oneChangeAtATime(async () => {
     await deleteForwardsWhere((f) => f.networkId === networkId);
-    for (const r of await readReservations()) {
-      if (r.networkId === networkId) await releaseReservationIfUnused(r.networkId, r.mac);
-    }
+    await releaseReservations((r) => r.networkId === networkId);
   });
 }
 
 export function reserveVmIp(networkId: string, vmUuid: string, mac: string): Promise<string> {
-  return oneChangeAtATime(async () => (await ensureReservation(networkId, vmUuid, mac)).ip);
+  return oneChangeAtATime(async () => (await ensureReservation(networkId, vmUuid, mac, true)).ip);
+}
+
+/** Undoes that. The VM keeps the address until its lease runs out. */
+export function unlockVmIp(vmUuid: string, macRaw: string): Promise<string> {
+  const mac = validateMac(macRaw);
+  const isIt = (r: DhcpReservation) => r.vmUuid === vmUuid && r.mac === mac;
+  return oneChangeAtATime(async () => {
+    const locked = (await readReservations()).filter(isIt);
+    if (locked.length === 0) throw notFound('This address is not locked any more.');
+    const forwards = await readForwards();
+    if (locked.some((r) => forwards.some(isFor(r)))) throw new NetworkError('A port forward sends traffic to this address, so it stays reserved. Delete the port forward first.', 409);
+    const { failures } = await releaseReservations(isIt);
+    if (failures.length > 0) throw failures[0];
+    return locked.map((r) => r.ip).join(', ');
+  });
+}
+
+/**
+ * Called once libvirt answers. Before 2.18.4 the address locked for a VM stayed taken for good when the VM
+ * was deleted, and one undefined with another tool still leaves its own. Only for what libvirt says it has no
+ * record of, and not while a forward is there, which its network's page shows.
+ */
+export async function dropReservationsOfMissingVms(): Promise<void> {
+  const missing = new Set<string>();
+  for (const vmUuid of new Set((await readReservations()).map((r) => r.vmUuid))) {
+    if ((await findVm(vmUuid).catch(() => undefined)) === null) missing.add(vmUuid);
+  }
+  if (missing.size === 0) return;
+  // One that was defined again under another UUID still has its NIC. And a libvirt that doesn't have the
+  // network either has lost its definitions, or hasn't been given them back yet.
+  const vms = await (await import('./vmService.js')).listVmsWithNics(await listNetworks());
+  const inUse = new Set(vms.flatMap((vm) => vm.nics.map((nic) => nic.mac.toLowerCase())));
+  const networks = new Set((await virsh(['net-list', '--all', '--name'])).split('\n').map((name) => name.trim()));
+  const { gone } = await oneChangeAtATime(() => releaseReservations((r) => missing.has(r.vmUuid) && !inUse.has(r.mac) && networks.has(r.libvirtName)));
+  if (gone.size > 0) console.log(`[network] Freed the locked addresses of ${new Set([...gone].map((r) => r.vmUuid)).size} VM(s) that no longer exist`);
 }
 
 export async function getReservationsForVm(vmUuid: string): Promise<DhcpReservation[]> {

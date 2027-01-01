@@ -160,6 +160,11 @@ while IFS= read -r dom; do
   done < <(virsh -c qemu:///system domblklist --details "${dom}" 2>/dev/null | tail -n +3)
 done < <(virsh -c qemu:///system list --all --name 2>/dev/null)
 NEEDED=()
+is_needed() {
+  local kept
+  for kept in "${NEEDED[@]}"; do [[ "${kept}" == "$1" ]] && return 0; done
+  return 1
+}
 SILENT=0
 FOUND="$(mktemp)"
 (
@@ -208,9 +213,10 @@ echo "  • VXLAN tunnels (interfaces named vpx*) and managed bridges (vp<N>)"
 echo "  • VMs' firewall rules and port forwards (iptables VP-* chains and virtpilot-* rules,"
 echo "    and the nftables table bridge virtpilot)"
 echo "  • The libvirt hook /etc/libvirt/hooks/qemu.d/virtpilot-firewall"
+echo "  • What NetworkManager was told, in /etc/NetworkManager/conf.d/virtpilot.conf"
 echo "  • /etc/nginx/sites-{available,enabled}/virtpilot"
 echo "  • UFW rules for ports ${PUBLIC_PORT}/${BACKEND_PORT}"
-echo "  • /etc/sudoers.d/virtpilot"
+echo "  • /etc/sudoers.d/virtpilot and /etc/sysctl.d/00-virtpilot.conf"
 echo "  • The passthrough helper and its boot unit; devices kept for VMs go back to"
 echo "    the host and SR-IOV virtual functions are switched off"
 echo "  • The ${SERVICE_USER} system user"
@@ -292,7 +298,7 @@ if command -v virsh >/dev/null 2>&1; then
     fi
     if [[ ${#VP_DISKS[@]} -gt 0 ]]; then
       for disk in "${VP_DISKS[@]}"; do
-        printf '%s\n' "${NEEDED[@]}" | grep -qxF -- "$(in_data_dir "${disk}")" || rm -f "$disk"
+        is_needed "$(in_data_dir "${disk}")" || rm -f "$disk"
       done
     fi
     if [[ ${#OTHER_DISKS[@]} -gt 0 ]]; then
@@ -363,8 +369,9 @@ done
 # line that is one of these (chain declarations, rules inside them, and -j
 # references), then restore. Cleaner than chasing -D rule-by-rule.
 OUR_RULES='VP-(IN-|OUT-|VXLAN)|--comment "?virtpilot-'
-if command -v iptables >/dev/null 2>&1 \
-   && iptables-save 2>/dev/null | grep -qE "${OUR_RULES}"; then
+# Not a pipe into `grep -q`, which stops reading at the first match: what is still writing then fails, and with
+# pipefail so does the test. With Docker's rules beside ours that was most of the time, and ours stayed (measured).
+if command -v iptables >/dev/null 2>&1 && [[ "$(iptables-save 2>/dev/null)" =~ ${OUR_RULES} ]]; then
   info "Removing VirtPilot iptables rules..."
   TMP_RULES="$(mktemp)"
   if iptables-save 2>/dev/null | grep -vE "${OUR_RULES}" > "${TMP_RULES}"; then
@@ -383,6 +390,11 @@ if [[ -f /etc/nginx/sites-available/virtpilot ]]; then
   rm -f /etc/nginx/sites-available/virtpilot
   log "Removed nginx site"
 fi
+# Only there with nginx.org's own package, and so are the two folders.
+if [[ -f /etc/nginx/conf.d/virtpilot.conf ]]; then
+  rm -f /etc/nginx/conf.d/virtpilot.conf
+  rmdir /etc/nginx/sites-enabled /etc/nginx/sites-available 2>/dev/null || true
+fi
 if command -v nginx >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/null; then
   if nginx -t >/dev/null 2>&1; then
     systemctl reload nginx 2>/dev/null || true
@@ -392,13 +404,16 @@ if command -v nginx >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/
 fi
 
 # ─── 6. UFW rules ─────────────────────────────────────────────────────────────
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+if command -v ufw >/dev/null 2>&1 && [[ "$(LC_ALL=C LANGUAGE='' ufw status 2>/dev/null)" == *'Status: active'* ]]; then
   ufw delete allow ${PUBLIC_PORT}/tcp >/dev/null 2>&1 || true
   ufw delete deny  ${BACKEND_PORT}/tcp >/dev/null 2>&1 || true
 fi
 
 # ─── 7. sudoers ───────────────────────────────────────────────────────────────
 rm -f /etc/sudoers.d/virtpilot
+
+# The limit itself stays raised until the next restart, as other VMs may be running on it.
+rm -f /etc/sysctl.d/00-virtpilot.conf
 
 # ─── 7b. Passthrough helper ───────────────────────────────────────────────────
 # After the VMs are gone, so nothing still holds a device the host takes back.
@@ -416,7 +431,7 @@ log "Removed the passthrough helper"
 # install.sh added libvirt-qemu to the ${SERVICE_USER} group so qemu could
 # traverse the 750-mode storage tree. Drop that membership before deleting the
 # group with userdel below; otherwise the group hangs around as a stale GID.
-if id -u libvirt-qemu >/dev/null 2>&1 && id -nG libvirt-qemu 2>/dev/null | tr ' ' '\n' | grep -qx "${SERVICE_USER}"; then
+if [[ " $(id -nG libvirt-qemu 2>/dev/null) " == *" ${SERVICE_USER} "* ]]; then
   gpasswd -d libvirt-qemu "${SERVICE_USER}" >/dev/null 2>&1 || true
 fi
 
@@ -479,8 +494,15 @@ fi
 if command -v nft >/dev/null 2>&1 && nft list table bridge virtpilot >/dev/null 2>&1; then
   nft delete table bridge virtpilot && log "nftables table bridge virtpilot removed"
 fi
+# A network card that was a bridge's goes back to NetworkManager with this.
+if [[ -e /etc/NetworkManager/conf.d/virtpilot.conf ]]; then
+  rm -f /etc/NetworkManager/conf.d/virtpilot.conf
+  if systemctl is-active --quiet NetworkManager; then nmcli general reload conf >/dev/null 2>&1 || true; fi
+  log "Removed what NetworkManager was told"
+fi
 if [[ -e /etc/libvirt/hooks/qemu.d/virtpilot-firewall ]]; then
   rm -f /etc/libvirt/hooks/qemu.d/virtpilot-firewall
+  rmdir /etc/libvirt/hooks/qemu.d 2>/dev/null || true
   log "Removed the libvirt firewall hook"
 fi
 
@@ -534,7 +556,13 @@ if [[ ${PURGE_DEPS} -eq 1 ]]; then
     # qemu-kvm is only another name for qemu-system-x86, and purging it by that name does nothing.
     PURGE+=(qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst ovmf swtpm swtpm-tools)
   fi
+  # A website can be in nginx.conf itself, or anywhere that one includes. nginx only shows what it has if there is no
+  # fault in it, and one that somebody's site has is no reason to take nginx from under it.
   if [[ -n "$(find /etc/nginx/sites-enabled /etc/nginx/conf.d -mindepth 1 2>/dev/null)" ]]; then
+    warn "nginx serves other sites on this host, so it stays installed."
+  elif command -v nginx >/dev/null 2>&1 && ! nginx -t >/dev/null 2>&1; then
+    warn "nginx does not take its own configuration (nginx -t), which may have other sites in it, so it stays installed."
+  elif nginx -T 2>/dev/null | grep -cE '^[[:space:]]*server[[:space:]]*(\{|$)' >/dev/null; then
     warn "nginx serves other sites on this host, so it stays installed."
   else
     PURGE+=(nginx)

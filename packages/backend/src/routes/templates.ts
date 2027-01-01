@@ -1,5 +1,6 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import path from 'path';
+import { logged } from '../middleware/logged.js';
 import * as storageService from '../services/storageService.js';
 import * as storageDirService from '../services/storageDirService.js';
 import type { StorageDir } from '../services/storageDirService.js';
@@ -11,6 +12,8 @@ import { validateFilename } from '../lib/validate.js';
 import { badRequest, failureOf, sendFailure } from '../lib/httpError.js';
 
 export const templatesRouter = Router();
+
+const named = (req: Request) => ({ subject: req.params.filename });
 
 const downloads = new Downloads('template');
 
@@ -30,7 +33,7 @@ templatesRouter.get('/', async (_req, res) => {
   }
 });
 
-templatesRouter.post('/upload', receiveFile(100), async (req, res) => {
+templatesRouter.post('/upload', receiveFile(100), logged('template.upload', (req) => ({ subject: templateFilename(path.basename(req.file!.originalname)) })), async (req, res) => {
   try {
     await withUpload(req, async (file) => {
       const { storageDirId, name, overwrite } = req.body as Record<string, unknown>;
@@ -63,6 +66,10 @@ templatesRouter.post('/download', async (req, res) => {
   }
 });
 
+templatesRouter.get('/download', (_req, res) => {
+  res.json({ downloads: downloads.running() });
+});
+
 templatesRouter.get('/download/:jobId', (req, res) => {
   try {
     res.json(downloads.get(req.params.jobId));
@@ -83,7 +90,7 @@ templatesRouter.delete('/download/:jobId', (req, res) => {
 // Move a template to a different storage dir. A disk built on it looks for it by
 // its whole path, so one that is in use stays where it is. `anyway=true`, here and in a delete,
 // passes over disks of VMs this host doesn't know: they may mean a file of their own host's.
-templatesRouter.post('/:filename/move', async (req, res) => {
+templatesRouter.post('/:filename/move', logged('template.move', named, ({ from, to }) => `From "${(from as StorageDir).name}" to "${(to as StorageDir).name}"`), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const { storageDirId } = req.body as { storageDirId?: unknown };
@@ -97,7 +104,7 @@ templatesRouter.post('/:filename/move', async (req, res) => {
   }
 });
 
-templatesRouter.patch('/:filename', async (req, res) => {
+templatesRouter.patch('/:filename', logged('template.rename', (req) => ({ ...named(req), output: `Shown as "${String((req.body as { name?: unknown }).name).trim()}"` })), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const { name } = req.body as { name?: unknown };
@@ -109,7 +116,7 @@ templatesRouter.patch('/:filename', async (req, res) => {
   }
 });
 
-templatesRouter.delete('/:filename', async (req, res) => {
+templatesRouter.delete('/:filename', logged('template.delete', named), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const from = folderOf(req);

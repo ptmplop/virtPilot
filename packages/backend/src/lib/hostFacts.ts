@@ -103,7 +103,7 @@ export interface HostFacts {
   acpi: { dmar: boolean; ivrs: boolean };
   iommuGroups: number;
   cmdline: string;
-  /** Kernel log lines about virtualisation and the IOMMU, when the journal could be read. */
+  /** Kernel log lines about virtualisation and the IOMMU. Only on a host without KVM, where they can say why, and for the report. */
   journal: string[];
   /** /proc/interrupts shows remapped interrupts (IR-PCI-MSI, IR-IO-APIC). */
   irqRemapping: boolean;

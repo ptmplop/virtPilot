@@ -65,14 +65,6 @@ export function useDownloadIsoFromUrl() {
   });
 }
 
-export function useCancelIsoDownload() {
-  return useMutation({
-    mutationFn: async (jobId: string) => {
-      await api.delete(`/api/isos/download/${jobId}`);
-    },
-  });
-}
-
 export function useMoveIso() {
   const qc = useQueryClient();
   return useMutation({

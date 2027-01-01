@@ -16,7 +16,8 @@ import { HttpError, badRequest, failureOf, notFound, sendFailure } from '../lib/
 import { assertRoom } from '../lib/diskRoom.js';
 import { DownloadCancelled, downloadTo, type Progress } from '../lib/download.js';
 import { arrivingName } from '../lib/moveFile.js';
-import { assertSafeDownloadUrl } from '../lib/safeUrl.js';
+import { appendLog } from './logService.js';
+import { assertSafeDownloadUrl, plainUrl } from '../lib/safeUrl.js';
 
 const GB = 1024 ** 3;
 
@@ -96,19 +97,24 @@ export class Downloads {
   }
 
   private async run(jobId: string, job: DownloadJob & { stop: AbortController }, url: string, arriving: string, finish: (arrived: string) => Promise<string>): Promise<void> {
-    // In the journal, as nothing else keeps a trace of a download that failed.
+    // In the journal too, with when it began and what was cancelled.
     const say = (text: string) => console.log(`[${this.what}-download] ${text} jobId=${jobId} file=${job.filename}`);
     const startedAt = Date.now();
-    say(`start url=${url.replace(/\/\/[^/@]*@/, '//')}`);
+    const log = (status: 'success' | 'error', output: string) => void appendLog({ type: `${this.what}.download`, subject: job.filename, status, output, durationMs: Date.now() - startedAt });
+    say(`start url=${plainUrl(url)}`);
     try {
       await downloadTo(url, arriving, job, job.stop.signal);
       job.status = 'processing';
       job.filename = await finish(arriving);
       job.status = 'done';
+      log('success', `From ${plainUrl(url)}`);
       say(`done bytes=${job.bytesDownloaded} seconds=${Math.round((Date.now() - startedAt) / 1000)}`);
     } catch (err) {
       job.status = err instanceof DownloadCancelled ? 'cancelled' : 'error';
-      if (job.status === 'error') job.error = failureOf(err).error;
+      if (job.status === 'error') {
+        job.error = failureOf(err).error;
+        log('error', job.error);
+      }
       say(`${job.status}${job.error ? ` ${job.error}` : ''}`);
     } finally {
       await fsp.unlink(arriving).catch(() => { /* moved */ });
@@ -121,6 +127,13 @@ export class Downloads {
     if (!job) throw notFound('There is no such download, or it finished a while ago.');
     const { filename, bytesDownloaded, totalBytes, status, error } = job;
     return { filename, bytesDownloaded, totalBytes, status, error };
+  }
+
+  /** Those on their way, for a page that is opened meanwhile. */
+  running(): Array<DownloadJob & { jobId: string }> {
+    return [...this.jobs]
+      .filter(([, { status }]) => status === 'downloading' || status === 'processing')
+      .map(([jobId]) => ({ jobId, ...this.get(jobId) }));
   }
 
   cancel(jobId: string): void {

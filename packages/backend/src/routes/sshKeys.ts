@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { logged } from '../middleware/logged.js';
 import { listSshKeys, addSshKey, deleteSshKey } from '../services/sshKeyService.js';
 import { sendFailure } from '../lib/httpError.js';
 
@@ -35,7 +36,7 @@ sshKeysRouter.get('/', async (_req, res) => {
   }
 });
 
-sshKeysRouter.post('/', async (req, res) => {
+sshKeysRouter.post('/', logged('ssh-key.create', (req) => ({ subject: String(req.body?.name).trim() })), async (req, res) => {
   try {
     const { name, publicKey } = (req.body ?? {}) as { name?: unknown; publicKey?: unknown };
     if (typeof name !== 'string' || typeof publicKey !== 'string' || !name.trim() || !publicKey.trim()) {
@@ -53,7 +54,7 @@ sshKeysRouter.post('/', async (req, res) => {
   }
 });
 
-sshKeysRouter.delete('/:id', async (req, res) => {
+sshKeysRouter.delete('/:id', logged('ssh-key.delete', async (req) => ({ subject: (await listSshKeys()).find((key) => key.id === req.params.id)?.name ?? req.params.id })), async (req, res) => {
   try {
     const ok = await deleteSshKey(req.params.id);
     if (!ok) {

@@ -9,7 +9,6 @@ import { makeFolder } from '../lib/makeFolder.js';
 import { arrivingName } from '../lib/moveFile.js';
 import { plainDashes } from '../lib/plainDashes.js';
 import { replaceFile } from '../lib/jsonFile.js';
-import { encryptSecret, decryptSecret } from '../lib/secretsCrypto.js';
 import { layerTarget } from '../lib/snapshotChain.js';
 import { validateVmUuid } from '../lib/validate.js';
 import { assertCopiesFit } from './copyRoom.js';
@@ -29,7 +28,7 @@ import { getUserSettings } from './userSettingsService.js';
 import { copyNvram, nvramOf } from './nvram.js';
 import { copyNames, planCopy } from './vmDisks.js';
 import { HOLD_DISKS, HOLD_EVERYTHING, HOLD_FROM_CHANGE, whileHolding } from './vmHold.js';
-import { getVmMeta, type VmMeta } from './vmMetaService.js';
+import { getVmMeta, opened, sealed, type VmMeta } from './vmMetaService.js';
 import { parseInterfacesFromXml } from './vmService.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -258,24 +257,10 @@ const isVmFolder = (name: string): boolean => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[
 // password in every backup directory; it is encrypted with the same key as
 // vm-metadata.json now. decryptSecret passes legacy plaintext through unchanged,
 // so manifests written before 2.7 keep working.
-function encodeMetaForManifest(meta: VmMeta | null): unknown {
-  if (!meta) return null;
-  return { ...meta, password: encryptSecret(meta.password) ?? '' };
-}
+export const encodeMetaForManifest = (meta: VmMeta | null): unknown => meta && sealed(meta);
 
-export function decodeMetaFromManifest(raw: unknown): VmMeta | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const meta = raw as VmMeta;
-  let password = '';
-  try {
-    password = decryptSecret(meta.password) ?? '';
-  } catch {
-    // A rotated ENCRYPTION_KEY must not make the whole backup unrestorable —
-    // only the credential is lost, and the caller can supply a new one.
-    password = '';
-  }
-  return { ...meta, password };
-}
+// One of another installation has its key, so the password stays unread.
+export const decodeMetaFromManifest = (raw: unknown): VmMeta | null => (raw && typeof raw === 'object' ? opened(raw as VmMeta) : null);
 
 // ─── Concurrency guard ────────────────────────────────────────────────────────
 
@@ -1515,7 +1500,8 @@ export async function getBackupAlerts(): Promise<BackupAlert[]> {
           + `this VM until ${unreadable.length === 1 ? 'that directory is' : 'those directories are'} repaired or deleted`
         : `${plural(unusable.length, 'backup directory', 'backup directories')} `
           + `${unusable.length === 1 ? 'holds' : 'hold'} ${formatBytes(unusable.reduce((sum, u) => sum + u.sizeBytes, 0))} that no backup can use, `
-          + `left behind by ${unusable.length === 1 ? 'an interrupted run' : 'interrupted runs'}`);
+          + `left behind by ${unusable.length === 1 ? 'an interrupted run' : 'interrupted runs'}. `
+          + `${unusable.length === 1 ? 'It is' : 'They are'} deleted by ${unusable.length === 1 ? 'itself' : 'themselves'} a day or so later.`);
     }
 
     const broken = backups.filter((b) => b.chainBroken);
@@ -1609,6 +1595,15 @@ async function applyRetention(vmUuid: string): Promise<void> {
   for (const id of ids) {
     await removeBackupFiles(vmUuid, id);
     await dropCheckpointFor(vmUuid, id);
+  }
+  if (ids.length > 0) {
+    await appendLog({
+      type: 'backup.sweep',
+      subject: scan.manifests.find((m) => ids.includes(m.id))?.vmName ?? vmUuid,
+      subjectUuid: vmUuid,
+      status: 'success',
+      output: `Deleted ${plural(ids.length, 'backup')} past the days ${ids.length === 1 ? 'it was' : 'they were'} to be kept: ${ids.join(', ')}`,
+    });
   }
 }
 

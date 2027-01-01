@@ -11,7 +11,7 @@ import {
   type UplinkFacts,
 } from './managedBridge.js';
 
-const spare: UplinkFacts = { exists: true, master: null, up: false, hasAddress: false, defaultRoute: false, networkd: 'none' };
+const spare: UplinkFacts = { exists: true, wifi: false, master: null, up: false, hasAddress: false, defaultRoute: false, otherRoute: false, networkd: 'none', networkManager: 'none' };
 
 describe('isManagedBridgeName', () => {
   it('takes only the names VirtPilot gives out', () => {
@@ -57,6 +57,16 @@ describe('uplinkRefusal', () => {
     expect(uplinkRefusal('eno1', 'vp1', { ...spare, master: 'bond0' })).toMatch(/part of bond0/);
   });
 
+  it('says how to free one that only has an address because NetworkManager asks for one on every NIC', () => {
+    const addressed: UplinkFacts = { ...spare, hasAddress: true, networkManager: 'busy' };
+    expect(uplinkRefusal('eno1', 'vp1', addressed)).toMatch(/has an IP address.*sudo nmcli device disconnect eno1/);
+    expect(uplinkRefusal('eno1', 'vp1', { ...addressed, defaultRoute: true, otherRoute: true })).toMatch(/sudo nmcli device disconnect eno1/);
+    expect(uplinkRefusal('eno1', 'vp1', { ...addressed, defaultRoute: true })).not.toMatch(/nmcli/);
+    expect(uplinkRefusal('eno1', 'vp1', { ...addressed, networkManager: 'none' })).not.toMatch(/nmcli/);
+    expect(uplinkRefusal('wlp2s0', 'vp1', { ...addressed, wifi: true })).not.toMatch(/nmcli/);
+    expect(uplinkRefusal('eno1', 'vp1', { ...addressed, networkManager: 'unknown' })).not.toMatch(/nmcli/);
+  });
+
   it('never takes a NIC the host may be reached through', () => {
     expect(uplinkRefusal('eno1', 'vp1', { ...spare, hasAddress: true })).toMatch(/IP address/);
     expect(uplinkRefusal('eno1', 'vp1', { ...spare, defaultRoute: true })).toMatch(/default route/);
@@ -78,6 +88,34 @@ describe('uplinkRefusal', () => {
 
   it('takes a claimed NIC once networkd has let go of it', () => {
     expect(uplinkRefusal('eno1', 'vp1', spare, { claimed: true })).toBeNull();
+  });
+
+  it('does the same under NetworkManager, where somebody disconnects it', () => {
+    expect(uplinkRefusal('eno1', 'vp1', { ...spare, networkManager: 'busy' }, { claimed: true })).toMatch(/sudo nmcli device disconnect eno1/);
+    expect(uplinkRefusal('eno1', 'vp1', { ...spare, networkManager: 'idle' }, { claimed: true })).toBeNull();
+  });
+
+  it('keeps off a NIC the host was seen using while NetworkManager has only given up for now, or does not answer', () => {
+    for (const networkManager of ['waiting', 'unplugged', 'unknown'] as const) {
+      expect(uplinkRefusal('eno1', 'vp1', { ...spare, networkManager }, { claimed: true })).toMatch(/could cut this host off/);
+      expect(uplinkRefusal('eno1', 'vp1', { ...spare, networkManager })).toBeNull();
+    }
+  });
+
+  it('keeps off another card that has the name now, until somebody lets go of it', () => {
+    const another = { another: true };
+    for (const networkManager of ['busy', 'waiting', 'unplugged', 'unknown'] as const) {
+      expect(uplinkRefusal('ens4', 'vp1', { ...spare, networkManager }, another)).toMatch(/another card than this bridge had.*sudo nmcli device/);
+    }
+    expect(uplinkRefusal('ens4', 'vp1', { ...spare, networkManager: 'idle' }, another)).toBeNull();
+    expect(uplinkRefusal('ens4', 'vp1', { ...spare, networkManager: 'busy', master: 'vp1' }, another)).toBeNull();
+  });
+
+  it('says what NetworkManager takes: it disconnects no NIC that is not active', () => {
+    for (const networkManager of ['waiting', 'unplugged'] as const) {
+      expect(uplinkRefusal('ens4', 'vp1', { ...spare, networkManager }, { claimed: true })).toMatch(/run "sudo nmcli device set ens4 autoconnect no" there\.$/);
+    }
+    expect(uplinkRefusal('ens4', 'vp1', { ...spare, networkManager: 'unknown' }, { claimed: true })).toMatch(/run "sudo nmcli device disconnect ens4" there\.$/);
   });
 
   it('takes a NIC networkd manages that the host never claimed', () => {

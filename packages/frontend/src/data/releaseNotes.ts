@@ -13,6 +13,36 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.4',
+    date: '2027-01-01',
+    changes: [
+      { type: 'fixed', text: 'Deleting a VM frees the address that was locked for it with "Lock IP". It stayed taken, with nothing to show it. What earlier versions left behind is freed as well. Everything new is under 2.18.0.' },
+      { type: 'fixed', text: 'A locked address stays locked when a port forward to it is deleted, and can be unlocked.' },
+      { type: 'fixed', text: 'Deleting a snapshot of a running VM, or cloning one, can no longer hang for a day. VirtPilot waited for libvirt to say that files were merged, and an older libvirt can stop saying anything.' },
+      { type: 'fixed', text: 'More than 64 VMs can run on a host at the same time. Every running VM takes a part of the host\'s limit for asynchronous disk I/O (fs.aio-max-nr), which Linux sets for 64 of them. It is raised now.' },
+      { type: 'fixed', text: 'A new Ubuntu 26.04 VM is there at once, and at its own address, on a LAN with a DHCP server. Many took one to three minutes, and one with a fixed address could come up with another one, until it was restarted.' },
+      { type: 'fixed', text: 'The installer gets through on a hardened host: with a strict umask for root, without IPv6, and with ufw on in another language than English. So it does beside nginx from nginx.org.' },
+      { type: 'fixed', text: 'With port 3001 taken by another program, the installer says so and changes nothing. It left nginx stopped, with every website that it served.' },
+      { type: 'fixed', text: "The uninstaller takes VMs' firewall rules and port forwards with it every time. On a host with many other rules, such as Docker's, it mostly missed them." },
+      { type: 'fixed', text: "Installing VirtPilot leaves a website alone that nginx serves already. Where that was nginx's default site, the installer switched it off." },
+      { type: 'fixed', text: 'A bridge keeps its network card on a host with NetworkManager, such as Ubuntu Desktop. After every restart of the host its VMs could be without a network. Where a card is off its bridge now, the Networks page has the command that gives it back.' },
+      { type: 'fixed', text: 'The remote hosts of a VXLAN can be changed on Ubuntu 24.04 with its newer kernel (HWE), and its tunnel no longer shows as down there.' },
+      { type: 'fixed', text: 'The Devices page answers at once on a host that has been up for long, and the list of VMs is quicker with many of them running.' },
+      { type: 'fixed', text: 'The record of a VM that virsh or virt-manager deleted, with the guest\'s password in it, goes with the disks it left. It stayed on the host for good.' },
+      { type: 'fixed', text: 'An address that libvirt keeps without VirtPilot knowing, such as one added with virsh, no longer stops Lock IP and port forwards.' },
+      { type: 'fixed', text: 'The stored passwords of VMs survive a wrong ENCRYPTION_KEY, and the VM\'s page says why it can\'t show one. The next change to any VM emptied all of them, and clones and backups were made without one.' },
+      { type: 'fixed', text: 'The user of an Alpine VM can become root, with doas. Alpine has no sudo, so nobody could install or set up anything there. If you have one already, clone it: in the clone the user can.' },
+      { type: 'fixed', text: 'VMs made from Ubuntu\'s minimal images and from Debian\'s genericcloud images for 11 and 12 come up. They had neither an address nor a user, as their kernels didn\'t find the drive with their settings in time. A VM that came up like that has to be made again.' },
+      { type: 'changed', text: 'The starter templates have openSUSE Leap 16.1 and Alpine 3.25. Leap 15.6 and Alpine 3.21 no longer get security updates, so upgrade VMs made from those inside the guest, or make new ones. On a busy host an Alpine 3.21 VM can also get stuck while it starts, which is a fault of its own: restart it.' },
+      { type: 'fixed', text: 'The user of a VM made without a password has none. On Rocky Linux, AlmaLinux and Fedora it was an empty one, with which any program in the guest could become root. New VMs are right, and so are clones with an identity of their own. In a VM you have, run sudo usermod -p \'*\' <user>: the SSH key and sudo go on working.' },
+      { type: 'fixed', text: 'A clone with "own identity" turned off has a network on Debian, Ubuntu 24.04 and Arch, too. A clone of such a clone, or of a VM whose cloud-init disc was ejected, takes the name and password you give it: it came up under its source\'s, while VirtPilot showed the new ones.' },
+      { type: 'fixed', text: 'cloud-init status --wait no longer ends with an error in new VMs, except on Alpine, whose image lacks a helper. They get their password as a hash, in a form that cloud-init goes on taking: the one before is to be dropped in 2027.' },
+      { type: 'fixed', text: 'Attach ISO works for VMs that virt-manager or virt-install made. A disc in a CD drive on USB can be ejected while the VM runs, and the VM starts again after that, with the empty drive on SATA.' },
+      { type: 'fixed', text: 'Several ISOs or templates can be downloaded from URLs at the same time, each with its own progress, also after a reload. The second one took the first one\'s place on the page, which then went on unseen.' },
+      { type: 'fixed', text: 'The Logs page shows what is done to backups, templates, ISOs, storage directories, SSH keys and settings, too, and names port forwards by their VM and ports.' },
+    ],
+  },
+  {
     version: '2.18.3',
     date: '2026-12-31',
     changes: [

@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { parseDomainDisks } from '../lib/domainDisks.js';
 import { deriveDomainXml, toHostname } from './vmDeriveService.js';
 import { parseInterfacesFromXml } from './vmService.js';
 
@@ -68,6 +69,14 @@ function derive(over: Partial<Parameters<typeof deriveDomainXml>[0]> = {}) {
 }
 
 describe('deriveDomainXml', () => {
+  // cloud-init has NICs to name in a copy as in a new VM, and the source can be from before that was seen to.
+  it("has a copy's boot image let go of its address where the copy has a seed, and once in the copy of a copy", () => {
+    const told = (xml: string) => xml.match(/network\.zzzz-virtpilot=/g) ?? [];
+    expect(told(derive())).toHaveLength(1);
+    expect(told(derive({ sourceXml: derive() }))).toHaveLength(1);
+    expect(derive({ cloudInitIsoPath: null })).not.toMatch(/sysinfo|smbios/);
+  });
+
   // The single assertion that matters most: nothing may still point at the
   // machine we copied from, or the two VMs fight over the same files.
   it('leaves no reference to the source VM anywhere', () => {
@@ -150,6 +159,67 @@ describe('deriveDomainXml', () => {
   it('ejects the inherited seed when no new one was generated', () => {
     const xml = derive({ cloudInitIsoPath: null });
     expect(xml).not.toContain('seed.iso');
+  });
+
+  it('does so on both buses, and takes away the drive that only the seed was in', () => {
+    const seed = SOURCE_XML.match(/ *<disk type='file' device='cdrom'>\s*<source file='[^']*-seed\.iso'\/>[\s\S]*?<\/disk>\n/)![0];
+    const sourceXml = SOURCE_XML.replace(seed, `${seed}${seed.replace("dev='sda' bus='sata'", "dev='sdc' bus='scsi'")}    <controller type='scsi' index='0' model='virtio-scsi'/>\n`);
+    expect(derive({ sourceXml }).match(new RegExp(`cloud-init/${NEW_UUID}-seed\\.iso`, 'g'))).toHaveLength(2);
+    const without = derive({ sourceXml, cloudInitIsoPath: null });
+    expect(without).not.toContain('seed.iso');
+    expect(without).toContain("dev='sda' bus='sata'");
+    expect(without).not.toContain('sdc');
+  });
+
+  // Up to 2.18.4 a clone went without its seed then, and came up as its source.
+  it('finds a drive for the seed where the source has none in: ejected, or a copy without one', () => {
+    const own = `<source file="/var/lib/virtpilot/cloud-init/${NEW_UUID}-seed.iso"/>`;
+    const empty = SOURCE_XML.replace(/ *<source file='[^']*-seed\.iso'\/>\n/, '');
+    expect(empty).not.toContain('seed.iso');
+    const xml = derive({ sourceXml: empty });
+    expect(xml).toMatch(new RegExp(`${own.replace(/[.]/g, '\\.')}\\s*<target dev='sda' bus='sata'/>`));
+    expect(xml.match(/seed\.iso/g)).toHaveLength(1);
+    // Every drive has somebody's disc in it.
+    const full = derive({ sourceXml: SOURCE_XML.replace(/[^/']*-seed\.iso/, 'other.iso') });
+    expect(full).toContain('/other.iso');
+    expect(full).toContain('/tools.iso');
+    expect(full).toContain(`${own}\n      <target dev="sdc" bus="sata"/>`);
+  });
+
+  it('puts it on virtio-scsi too, once, where the source has that', () => {
+    const scsi = SOURCE_XML.replace('<interface', "<controller type='scsi' index='0' model='virtio-scsi'/>\n    <interface");
+    const drives = (xml: string) => [...xml.matchAll(/<disk\b[^>]*device=['"]cdrom['"]>[\s\S]*?<\/disk>/g)].filter(([d]) => d.includes('seed.iso')).map(([d]) => d.match(/bus=['"](\w+)['"]/)![1]);
+    const once = derive({ sourceXml: scsi });
+    expect(drives(once)).toEqual(['sata', 'scsi']);
+    // And in a copy of that copy.
+    expect(drives(derive({ sourceXml: once }))).toEqual(['sata', 'scsi']);
+    expect(drives(derive())).toEqual(['sata']);
+  });
+
+  it('puts it where the source had its own, whatever the drive', () => {
+    const usb = SOURCE_XML.replace("<target dev='sda' bus='sata'/>", "<target dev='sda' bus='usb'/>");
+    const xml = derive({ sourceXml: usb });
+    expect(xml).toMatch(new RegExp(`cloud-init/${NEW_UUID}-seed\\.iso"/>\\s*<target dev='sda' bus='usb'/>`));
+    expect(xml.match(/seed\.iso/g)).toHaveLength(1);
+    // libvirt takes no empty drive on USB, so that one goes.
+    expect(derive({ sourceXml: usb, cloudInitIsoPath: null })).not.toContain("bus='usb'");
+  });
+
+  it('uses the drives that are there, and no place that an address written by hand has taken', () => {
+    const controller = "<controller type='scsi' index='0' model='virtio-scsi'/>\n    <interface";
+    const places = (xml: string) => parseDomainDisks(xml).filter((d) => d.device === 'cdrom').map((d) => `${d.target} ${d.bus} ${d.source.endsWith('seed.iso') ? 'seed' : d.source ? 'disc' : 'empty'}`);
+    // The seed ejected from both of its drives.
+    const ejected = SOURCE_XML.replace(/ *<source file='[^']*-seed\.iso'\/>\n/, '').replace('<interface', `<disk type='file' device='cdrom'>\n      <target dev='sdc' bus='scsi'/>\n      <readonly/>\n    </disk>\n    ${controller}`);
+    expect(places(derive({ sourceXml: ejected }))).toEqual(['sda sata seed', 'sdb sata disc', 'sdc scsi seed']);
+    // `sdc` would be the third on its controller, and `sdd` is there.
+    const byHand = SOURCE_XML.replace('<interface', `<disk type='file' device='disk'>\n      <source file='/srv/data.qcow2'/>\n      <target dev='sdd' bus='scsi'/>\n      <address type='drive' controller='0' bus='0' target='0' unit='2'/>\n    </disk>\n    ${controller}`);
+    expect(places(derive({ sourceXml: byHand, diskPathByTarget: new Map([['vda', '/new/disk.qcow2'], ['sdd', '/new/data.qcow2']]) }))).toEqual(['sda sata seed', 'sdb sata disc', 'sde scsi seed']);
+  });
+
+  it("takes the place of another host's seed, which is in a folder this one does not have", () => {
+    const xml = derive({ sourceXml: SOURCE_XML.replace('/var/lib/virtpilot/cloud-init/', '/srv/old-host/cloud-init/') });
+    expect(xml).not.toContain('old-host');
+    expect(xml).toContain(`cloud-init/${NEW_UUID}-seed.iso`);
   });
 
   // A shared ISO in a storage dir is read-only and safe for both VMs, so the

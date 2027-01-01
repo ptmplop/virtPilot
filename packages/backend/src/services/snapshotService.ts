@@ -427,6 +427,10 @@ export async function revertSnapshot(vmUuidRaw: string, name: string): Promise<{
     for (const image of inIt) await storageDirService.assertFileReady(image, { toRead: false });
     if (withMemory) await assertNotMistaken(inIt, name);
     const discs = await missingDiscs(record.disks);
+    const discsOnUsb = record.disks.filter((disk) => disk.bus === 'usb' && discs.includes(disk.source)).map((disk) => disk.source);
+    if (withMemory && discsOnUsb.length > 0) {
+      throw conflict(`The guest goes on from where it was, with a disc in its CD drive on USB that is not there any more: ${discsOnUsb.join(', ')}. Put the file back, and then try again.`);
+    }
     const gone = await nicsWithoutNetwork(record.domainXml);
     // Passed-through devices are the host's hardware, not the VM's state: a snapshot from before a GPU
     // was attached must not take it away, and one from before it moved to another VM must not hand it back.
@@ -473,8 +477,8 @@ export async function revertSnapshot(vmUuidRaw: string, name: string): Promise<{
         throw new HttpError(status, `${error} ${live ? await startAgain(vmUuid, trace) : await leftOff()}`);
       }
     } else {
-      // The record too, as libvirt goes by it for one with memory.
-      const fixed = moved.reduce((all, { target, file }) => withDiskSource(all, target, file), withoutDiscs(xml, discs));
+      // The record too, as libvirt goes by it for one with memory. It won't take it with a drive on another bus.
+      const fixed = moved.reduce((all, { target, file }) => withDiskSource(all, target, file), withoutDiscs(xml, discs.filter((disc) => !discsOnUsb.includes(disc))));
       if (withMemory) {
         // The guest in the memory has the NIC, so that can't be left out, and libvirt won't bring it back
         // on a network that has gone: on a tap connected to nothing it comes back as it was.

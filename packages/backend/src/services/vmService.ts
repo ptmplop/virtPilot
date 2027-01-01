@@ -3,8 +3,6 @@
 // in domain.ts, their disks are in vmDisks.ts and their snapshots in snapshotService.ts.
 
 import fs from 'fs/promises';
-import path from 'path';
-import { config } from '../config.js';
 import { listVmMetas } from './vmMetaService.js';
 import { ensureBridges, ipInCidr, listNetworks, type Network } from './networkService.js';
 import { getRecentVmCpu, guestMemory } from './vmMetricsService.js';
@@ -12,12 +10,13 @@ import type { Vm, VmNic, VmStatus, VmSummary, VmStatsSample, VmStatsResponse } f
 import { type TraceEntry, formatTrace } from './traceService.js';
 import { run, virshBatch } from './safeExec.js';
 import * as deviceService from './deviceService.js';
-import { agentAnswers } from './guestAgent.js';
+import { isSeed } from './cloudInitService.js';
+import { agentAnswers, agentMayListen } from './guestAgent.js';
 import { ALL_DAY, asFile, assertMemoryNotSaved, changeDefinition, dropSavedMemory, findVm, getWholeXml, isLive, listDomains, needVm, parseDomInfo, parseStatus, readVmDisks, virsh, type VmBasics } from './domain.js';
 import { assertNothingBuiltOn, forgetCachedChain, mergeEverything } from './imageLayers.js';
 import { assertDisksReady, getVmDisks, whyPaused } from './vmDisks.js';
 import { heldBecause, holdVm, HOLD_FROM_CHANGE } from './vmHold.js';
-import { orderForOnce, withBootOrder } from '../lib/domainEdits.js';
+import { orderForOnce, withBootOrder, withNoneEmptyOnUsb } from '../lib/domainEdits.js';
 import { stripBackingStores } from '../lib/hostdevXml.js';
 import { badRequest, conflict, failureOf, HttpError } from '../lib/httpError.js';
 import { layerTarget } from '../lib/snapshotChain.js';
@@ -49,9 +48,13 @@ export async function listVmsWithNics(networks: readonly NetworkRef[]): Promise<
 
 export async function listVmsRaw(): Promise<VmSummary[]> {
   const domains = await listDomains();
-  // `dominfo` holds all a row here needs. The rest of getVmInfo costs several processes a VM,
-  // and this is on a five second timer.
-  const infos = await virshBatch(domains.map((vm) => ['dominfo', vm.id]));
+  // `dominfo` holds all a row here needs, and a running VM's definition whether it is worth asking its
+  // agent. The rest of getVmInfo costs several processes a VM, and this is on a five second timer.
+  const on = domains.filter((vm) => vm.status === 'running');
+  const [infos, definitions] = await Promise.all([
+    virshBatch(domains.map((vm) => ['dominfo', vm.id])),
+    virshBatch(on.map((vm) => ['dumpxml', vm.id])),
+  ]);
   // Nothing at all is libvirt not answering: an error keeps the list the browser has, where
   // rows with nothing in them would say every VM has no CPUs.
   if (domains.length > 0 && infos.every((info) => info === null)) throw new Error('libvirt did not answer');
@@ -62,21 +65,10 @@ export async function listVmsRaw(): Promise<VmSummary[]> {
     return { id, name, status, cpus, memoryMb, autostart };
   });
 
-  // Fan out guest-agent pings in parallel — only meaningful for running VMs.
-  const runningVms = vms.filter((v) => v.status === 'running');
-  if (runningVms.length > 0) {
-    const results = await Promise.allSettled(
-      runningVms.map((v) => agentAnswers(v.id).then((ok) => ({ id: v.id, ok }))),
-    );
-    const agentMap = new Map(
-      results
-        .filter((r): r is PromiseFulfilledResult<{ id: string; ok: boolean }> => r.status === 'fulfilled')
-        .map((r) => [r.value.id, r.value.ok]),
-    );
-    for (const vm of vms) {
-      if (vm.status === 'running') vm.guestAgent = agentMap.get(vm.id) ?? false;
-    }
-  }
+  // One process each, side by side: an agent that hangs is given three seconds, and none waits for another.
+  const answers = new Map(await Promise.all(on.map(async ({ id }, i) =>
+    [id, agentMayListen(definitions[i] ?? '') && await agentAnswers(id)] as const)));
+  for (const vm of vms) if (vm.status === 'running') vm.guestAgent = answers.get(vm.id) ?? false;
 
   // Enrich with the source image (for client-side OS-logo derivation) and
   // recent CPU history (for roster sparklines). Best-effort: one metadata file
@@ -512,6 +504,8 @@ export async function startDomain(vmUuid: string, trace: TraceEntry[], opts: { h
   const release = opts.holding ? null : holdVm(vmUuid, 'it is starting', HOLD_FROM_CHANGE);
   try {
     await forgetCachedChain(vmUuid);
+    // Up to 2.18.3 a disc that was ejected from a CD drive on USB left that there empty, and QEMU doesn't start with one.
+    await changeDefinition(vmUuid, withNoneEmptyOnUsb, trace);
     await assertDisksReady(vmUuid);
     await deviceService.checkBeforeStart(vmUuid);
     const vm = await needVm(vmUuid);
@@ -540,9 +534,8 @@ export async function startDomain(vmUuid: string, trace: TraceEntry[], opts: { h
 export async function startVmBootOnce(nameOrId: string, device: 'cdrom' | 'hd'): Promise<string> {
   const vm = await needVm(nameOrId);
   if (isLive(vm.status)) throw conflict('The VM is running. Shut it down first: what it boots from is settled when it starts.');
-  // The cloud-init disc is in a drive too, and nothing boots from it.
-  const isSeed = (file: string) => path.dirname(file) === path.normalize(config.cloudInitDir);
   assertMemoryNotSaved(vm);
+  // The cloud-init disc is in a drive too, and nothing boots from it.
   const order = orderForOnce(await readVmDisks(vm.id, 'saved'), device === 'cdrom' ? 'cdrom' : 'disk', isSeed);
   if (!order) throw conflict(device === 'cdrom' ? 'There is no disc in its CD drive to boot from. Insert one first.' : 'This VM has no disk to boot from.');
   const trace: TraceEntry[] = [];

@@ -766,8 +766,8 @@ function VmBackupsPanel({ vmUuid, onBack }: { vmUuid: string; onBack: () => void
               <span className="font-semibold">
                 {unusableCount} backup director{unusableCount !== 1 ? 'ies' : 'y'} ({formatBytes(unusableSize)})
               </span>{' '}
-              hold data no backup can use - left by a run that was interrupted, or by a manifest that has become
-              unreadable. What an interrupted run left is cleared by the first backup of this VM a day or more later.
+              {unusableCount === 1 ? 'holds' : 'hold'} data no backup can use - left by a run that was interrupted, or by a
+              manifest that has become unreadable. What an interrupted run left is deleted by itself a day or so later.
             </p>
           </div>
         )}

@@ -189,6 +189,7 @@ const TYPE_DESCRIPTIONS: Record<string, string> = {
 export function NetworksPage() {
   const { data: networks, isLoading, error, refetch } = useNetworks();
   const { data: systemNics } = useSystemNics();
+  const freeable = (systemNics ?? []).filter((n) => n.freeable);
   const createNetwork = useCreateNetwork();
   const deleteNetwork = useDeleteNetwork();
 
@@ -602,12 +603,23 @@ export function NetworksPage() {
                   <option key={nic.name} value={nic.name} disabled={nic.hasIps || nic.inUse}>
                     {nic.name}, {nic.mac}
                     {nic.speed ? `, ${nic.speed}` : ''}
-                    {nic.hasIps ? ' ⚠ the host uses it: use Existing OS bridge instead' : nic.inUse ? ' (already in use)' : ''}
+                    {nic.wifi ? ", Wi-Fi (mostly can't be on a bridge)" : ''}
+                    {nic.freeable || (nic.wifi && nic.hasIps) ? ' ⚠ the host uses it'
+                      : nic.hasIps ? ' ⚠ the host uses it: use Existing OS bridge instead'
+                        : nic.inUse ? ' (already in use)' : ''}
                   </option>
                 ))}
               </Select>
               {!systemNics?.length && (
                 <p className="text-xs text-muted-foreground">No physical NICs detected.</p>
+              )}
+              {freeable.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  This host gives every NIC with a cable in it an address. To use {freeable.length === 1 ? freeable[0].name : 'one'} for
+                  VMs, run{' '}
+                  <code className="font-mono text-foreground">sudo nmcli device disconnect {freeable.length === 1 ? freeable[0].name : '<nic>'}</code>{' '}
+                  there first, if the host can do without it.
+                </p>
               )}
               {form.physicalNic && systemNics?.find((n) => n.name === form.physicalNic)?.hasIps && (
                 <p className="text-xs text-destructive">

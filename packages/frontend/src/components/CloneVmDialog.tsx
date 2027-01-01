@@ -37,7 +37,7 @@ export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props
           name: name.trim(),
           storageDirId: storageDirId || undefined,
           regenerateCloudInit,
-          password: password.trim() || undefined,
+          password: (regenerateCloudInit && password) || undefined,
           start: startAfter,
         })
         .then((created) => {
@@ -98,9 +98,9 @@ export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props
           <span>
             Give the clone its own identity
             <span className="mt-0.5 block text-[12.5px] leading-5 text-muted-foreground">
-              Rebuilds cloud-init so the guest boots with the new name as its hostname and its own IP address.
-              Turn this off to keep an exact copy - but a duplicated static IP will take both machines off the
-              network.
+              The guest boots with the new name as its hostname and with SSH host keys of its own. Turn this off
+              to keep both as they are. Either way it gets a new network card and a new address, but not if the
+              address was set inside the guest: change that one before both run.
             </span>
           </span>
         </label>
@@ -111,7 +111,7 @@ export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Leave blank to keep the source's password"
+            placeholder="Leave blank to keep the source's"
           />
         )}
 

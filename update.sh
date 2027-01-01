@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A stricter one, which hardened hosts give root, would keep what is written here from those who need it, apt for one.
+umask 022
+
 # ─── Colours ──────────────────────────────────────────────────────────────────
 BOLD='\033[1m'
 GREEN='\033[0;32m'
@@ -120,6 +123,9 @@ flock -n 9 || die "VirtPilot is being upgraded already."
 GIT_SAFE=(git --no-pager -c "safe.directory=$INSTALL_DIR")
 # For whoever uses git on it as root. In place of the ones there are: every upgrade before 2.18.3 added another.
 git config --system --fixed-value --replace-all safe.directory "$INSTALL_DIR" "$INSTALL_DIR" 2>/dev/null || true
+# Under a strict umask these were written for root alone until 2.18.4. Nobody else can use git then, VirtPilot included,
+# and the dashboard sees no Node.js updates.
+chmod -f a+r /etc/gitconfig /etc/apt/keyrings/nodesource.gpg /etc/apt/sources.list.d/nodesource.list || true
 
 # Force the working tree onto origin/main, regardless of how the host got into
 # its current state. The previous `git pull --ff-only` flow assumed the repo
@@ -359,7 +365,8 @@ SERVICE_USER="${SERVICE_USER:-virtpilot}"
 info "Installing npm dependencies and building VirtPilot (as ${SERVICE_USER})..."
 bash scripts/build.sh "${SERVICE_USER}" 2>&1
 # Re-fix ownership in case anything was created as root.
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/node_modules" "${INSTALL_DIR}/packages" 2>/dev/null || true
+# The repository too, as it reads from that where its upgrades come from.
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/node_modules" "${INSTALL_DIR}/packages" "${INSTALL_DIR}/.git" 2>/dev/null || true
 log "Build complete"
 
 # ─── Heal systemd unit (idempotent) ──────────────────────────────────────────
@@ -435,6 +442,28 @@ if [[ -f "${SUDOERS_FILE}" ]] && ! grep -q 'reset-failed virtpilot-apt.service' 
     '/NOPASSWD: \/usr\/bin\/apt-get -y upgrade$/d'
 fi
 
+# Every running VM takes 1024 of what fs.aio-max-nr allows the whole host, and Linux sets that to
+# 65536: with 64 VMs up, no other one starts. Raised unless it is higher already, in a file that is
+# read before all others, so that whatever those say counts again from the host's next restart on.
+raise_aio_limit() {
+  local now enough=1048576
+  now="$(cat /proc/sys/fs/aio-max-nr 2>/dev/null || echo "${enough}")"
+  # It can have 20 digits, which is more than bash counts to.
+  if (( ${#now} > 7 )) || (( now >= enough )); then return 0; fi
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/00-virtpilot.conf << EOF
+# Written by VirtPilot. Every running VM takes 1024 of these, and Linux allows 65536 on the whole
+# host unless something sets it. Any other file that does counts for more than this one.
+fs.aio-max-nr = ${enough}
+EOF
+  # Running VMs don't notice. In a container it is the host's to set.
+  if { echo "${enough}" > /proc/sys/fs/aio-max-nr; } 2>/dev/null; then
+    log "More than $((now / 1024)) VMs can run at the same time now (fs.aio-max-nr)"
+  else
+    warn "fs.aio-max-nr could not be raised from ${now}. With $((now / 1024)) VMs running, no other one will start."
+  fi
+}
+
 # The libvirt hook that puts a VM's firewall in place as it starts. It needs to know where the rules
 # are, which is the one thing it reads from .env, and it reads it rather than running it.
 install_firewall_hook() {
@@ -471,6 +500,7 @@ install_firewall_hook
 echo vfio-pci > /etc/modules-load.d/virtpilot.conf
 modprobe vfio-pci 2>/dev/null || true
 log "Passthrough helper up to date"
+raise_aio_limit
 
 # ─── Heal update.sh ownership (idempotent) ───────────────────────────────────
 # Installs made before this release left update.sh owned by ${SERVICE_USER},

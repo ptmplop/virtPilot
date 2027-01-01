@@ -94,10 +94,11 @@ describe('parseDomainDisks', () => {
   });
 
   it('knows a disk that is being merged into the image under it', () => {
-    const [disk] = parseDomainDisks(`<disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='/u-vda-one.qcow2' index='3'/>
+    const disk = `<disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='/u-vda-one.qcow2' index='3'/>
       <backingStore type='file' index='1'><format type='qcow2'/><source file='/disk.qcow2'/><backingStore/></backingStore>
-      <mirror type='file' job='active-commit' ready='yes'><format type='qcow2'/><source file='/disk.qcow2' index='1'/></mirror><target dev='vda' bus='virtio'/></disk>`);
-    expect(disk).toMatchObject({ source: '/u-vda-one.qcow2', under: ['/disk.qcow2'], merging: true });
+      <mirror type='file' job='active-commit' ready='yes'><format type='qcow2'/><source file='/disk.qcow2' index='1'/></mirror><target dev='vda' bus='virtio'/></disk>`;
+    expect(parseDomainDisks(disk)[0]).toMatchObject({ source: '/u-vda-one.qcow2', under: ['/disk.qcow2'], merging: 'copied' });
+    expect(parseDomainDisks(disk.replace(" ready='yes'", ''))[0].merging).toBe('copying');
   });
 
   it('finds none in a domain without any', () => {

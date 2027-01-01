@@ -5,6 +5,13 @@
 // All URLs were validated (HEAD 200) before being added. The bulk-download flow
 // skips entries whose URL no longer responds with HTTP 200 at run time, so a
 // dead link removed from a mirror won't abort the rest of the set.
+//
+// An image goes from the list before its distribution stops making security updates
+// for it; nothing else shows that, as links and guests go on working (before 2.18.4
+// two of them were past it, one for eight months). Until: Rocky and AlmaLinux 9 May
+// 2032, Ubuntu 26.04 May 2031 and 24.04 May 2029, Debian 13 June 2030, openSUSE Leap
+// 16.1 and Alpine 3.25 November 2028, Fedora 44 June 2027. Arch has no versions.
+// QA.md 3.5 has the check, which boots each with every firmware it can have.
 
 import { OS_LOGOS } from '@/lib/osLogos';
 
@@ -58,9 +65,9 @@ export const TEMPLATE_SET: TemplateSet = {
       logo: 'debian',
     },
     {
-      url: 'https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2',
-      filename: 'opensuse-leap-15.6.qcow2',
-      name: 'openSUSE Leap 15.6',
+      url: 'https://download.opensuse.org/distribution/leap/16.1/appliances/Leap-16.1-Minimal-VM.x86_64-Cloud.qcow2',
+      filename: 'opensuse-leap-16.1.qcow2',
+      name: 'openSUSE Leap 16.1',
       logo: 'opensuse',
     },
     {
@@ -76,11 +83,12 @@ export const TEMPLATE_SET: TemplateSet = {
       logo: 'fedora',
     },
     {
-      // UEFI variant — VirtPilot defines all VMs with `<os firmware='efi'>` (OVMF),
-      // so the BIOS image (which uses SYSLINUX in MBR with no GPT/ESP) won't boot.
-      url: 'https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/nocloud_alpine-3.21.7-x86_64-uefi-cloudinit-r0.qcow2',
-      filename: 'alpine-3.21.qcow2',
-      name: 'Alpine Linux 3.21',
+      // One image for UEFI and BIOS since 3.24.2 (Limine). Before that there is one for each,
+      // named `nocloud_...-uefi-cloudinit` and `-bios-cloudinit`, and only the first boots
+      // with UEFI, which is what a new VM has unless BIOS is chosen.
+      url: 'https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2',
+      filename: 'alpine-3.25.qcow2',
+      name: 'Alpine Linux 3.25',
       logo: 'alpinelinux',
     },
     {

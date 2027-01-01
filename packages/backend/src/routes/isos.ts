@@ -1,10 +1,11 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import fsp from 'fs/promises';
+import { logged } from '../middleware/logged.js';
 import * as storageService from '../services/storageService.js';
 import * as storageDirService from '../services/storageDirService.js';
 import type { StorageDir } from '../services/storageDirService.js';
@@ -18,6 +19,8 @@ import { badRequest, HttpError, sendFailure } from '../lib/httpError.js';
 import { arrivingName } from '../lib/moveFile.js';
 
 export const isosRouter = Router();
+
+const named = (req: Request) => ({ subject: req.params.filename });
 
 const downloads = new Downloads('iso');
 
@@ -79,7 +82,7 @@ isosRouter.get('/', async (_req, res) => {
   }
 });
 
-isosRouter.post('/upload', receiveFile(50), async (req, res) => {
+isosRouter.post('/upload', receiveFile(50), logged('iso.upload', (req) => ({ subject: isoFilename(path.basename(req.file!.originalname)) })), async (req, res) => {
   try {
     await withUpload(req, async (file) => {
       const { storageDirId, name, overwrite } = req.body as Record<string, unknown>;
@@ -110,6 +113,10 @@ isosRouter.post('/download', async (req, res) => {
   }
 });
 
+isosRouter.get('/download', (_req, res) => {
+  res.json({ downloads: downloads.running() });
+});
+
 isosRouter.get('/download/:jobId', (req, res) => {
   try {
     res.json(downloads.get(req.params.jobId));
@@ -129,7 +136,7 @@ isosRouter.delete('/download/:jobId', (req, res) => {
 
 // Move an ISO to a different storage dir. A VM with it in a drive has its whole
 // path in its definition, so one that is in use stays where it is.
-isosRouter.post('/:filename/move', async (req, res) => {
+isosRouter.post('/:filename/move', logged('iso.move', named, ({ from, to }) => `From "${(from as StorageDir).name}" to "${(to as StorageDir).name}"`), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const { storageDirId } = req.body as { storageDirId?: unknown };
@@ -143,7 +150,7 @@ isosRouter.post('/:filename/move', async (req, res) => {
   }
 });
 
-isosRouter.patch('/:filename', async (req, res) => {
+isosRouter.patch('/:filename', logged('iso.rename', (req) => ({ ...named(req), output: `Shown as "${String((req.body as { name?: unknown }).name).trim()}"` })), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const { name } = req.body as { name?: unknown };
@@ -155,7 +162,7 @@ isosRouter.patch('/:filename', async (req, res) => {
   }
 });
 
-isosRouter.delete('/:filename', async (req, res) => {
+isosRouter.delete('/:filename', logged('iso.delete', named), async (req, res) => {
   try {
     const filename = validateFilename(req.params.filename);
     const from = folderOf(req);

@@ -1,7 +1,10 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
+import { logged } from '../middleware/logged.js';
+import { findVm } from '../services/domain.js';
 import * as networkService from '../services/networkService.js';
+import type { Network } from '../services/networkService.js';
 import * as portForwardService from '../services/portForwardService.js';
-import * as logService from '../services/logService.js';
+import type { PortForward } from '../services/portForwardService.js';
 import * as vmService from '../services/vmService.js';
 import { listVmMetas } from '../services/vmMetaService.js';
 import { isManagedBridge, readBridgeRuntime } from '../services/bridgeService.js';
@@ -96,27 +99,25 @@ networksRouter.get('/connected', async (_req, res) => {
   }
 });
 
+/** For the activity log: a network, a VM and a port forward by what people call them. */
+const ofNetwork = async (req: Request) => ({ subject: (await networkService.getNetwork(req.params.id))?.name ?? req.params.id });
+const vmNamed = async (uuid: string) => ({ subject: (await findVm(uuid).catch(() => null))?.name ?? uuid, subjectUuid: uuid });
+const ofVm = (req: Request) => vmNamed(String(req.body?.vmUuid));
+const inWords = ({ hostPort, protocol, vmIp, vmPort, description }: PortForward) => `Host port ${hostPort}/${protocol} to ${vmIp}:${vmPort}${description ? ` (${description})` : ''}`;
+const ofForward = async (req: Request) => {
+  const forward = (await portForwardService.listPortForwards()).find((f) => f.id === req.params.forwardId);
+  return forward ? { ...await vmNamed(forward.vmUuid), output: inWords(forward) } : { subject: req.params.forwardId };
+};
+
 // Remote hosts are the one thing about a VXLAN that changes after it is made.
-networksRouter.put('/:id/peers', async (req, res) => {
-  const start = Date.now();
-  const { id } = req.params;
+networksRouter.put('/:id/peers', logged('network.vxlan.peers', ofNetwork, ({ network }) => `Remote hosts: ${(network as Network).peers?.join(', ') || 'none'}`), async (req, res) => {
   try {
     const { peers } = req.body as { peers?: unknown };
     // Missing is not "none": emptying the list takes a tunnel down.
     if (peers === undefined || peers === null) return res.status(400).json({ error: 'peers is required: a list of IPv4 addresses, empty for none' });
-    const network = await networkService.updateVxlanPeers(id, peers);
-    void logService.appendLog({
-      type: 'network.vxlan.peers',
-      subject: network.name,
-      status: 'success',
-      output: `remote hosts: ${network.peers?.length ? network.peers.join(', ') : 'none'}`,
-      durationMs: Date.now() - start,
-    });
-    res.json({ network });
+    res.json({ network: await networkService.updateVxlanPeers(req.params.id, peers) });
   } catch (err: unknown) {
-    const { status, error } = failureOf(err);
-    void logService.appendLog({ type: 'network.vxlan.peers', subject: id, status: 'error', output: error, durationMs: Date.now() - start });
-    res.status(status).json({ error });
+    sendFailure(res, err);
   }
 });
 
@@ -140,8 +141,13 @@ networksRouter.get('/:id', async (req, res) => {
   }
 });
 
-networksRouter.post('/', async (req, res) => {
-  const start = Date.now();
+const asMade = ({ network }: Record<string, unknown>) => {
+  const { type, vni, vxlanPort, mtu, ipMode, cidr, peers } = network as Network;
+  return type === 'vxlan'
+    ? `type=vxlan id=${vni} port=${vxlanPort ?? VXLAN_DEFAULT_PORT} mtu=${mtu} addresses=${ipMode}${cidr ? ` cidr=${cidr}` : ''} remote hosts=${peers?.length ?? 0}`
+    : `type=${type}${cidr ? ` cidr=${cidr}` : ''}`;
+};
+networksRouter.post('/', logged('network.create', (req) => ({ subject: String(req.body?.name) }), asMade), async (req, res) => {
   try {
     const { name, type, cidr, gateway, dns, ipMode, physicalNic, bridge: existingBridgeName, vni, peers, mtu, port } = req.body;
     // A VXLAN can do without a CIDR: with ipMode "none" it has no addresses at all.
@@ -191,48 +197,18 @@ networksRouter.post('/', async (req, res) => {
       return res.status(400).json({ error: 'type must be "nat", "bridge", "existing-bridge", or "vxlan"' });
     }
 
-    void logService.appendLog({
-      type: 'network.create',
-      subject: name,
-      status: 'success',
-      output: network.type === 'vxlan'
-        ? `type=vxlan id=${network.vni} port=${network.vxlanPort ?? VXLAN_DEFAULT_PORT} mtu=${network.mtu} addresses=${network.ipMode}${network.cidr ? ` cidr=${network.cidr}` : ''} remote hosts=${network.peers?.length ?? 0}`
-        : `type=${type} cidr=${cidr}`,
-      durationMs: Date.now() - start,
-    });
-
     res.status(201).json({ network });
   } catch (err: unknown) {
-    const { status, error } = failureOf(err);
-    void logService.appendLog({
-      type: 'network.create',
-      subject: (req.body as { name?: string }).name ?? 'unknown',
-      status: 'error',
-      output: error,
-      durationMs: Date.now() - start,
-    });
-    res.status(status).json({ error });
+    sendFailure(res, err);
   }
 });
 
-networksRouter.delete('/:id', async (req, res) => {
-  const start = Date.now();
-  const { id } = req.params;
+networksRouter.delete('/:id', logged('network.delete', ofNetwork), async (req, res) => {
   try {
-    // Fetch name before deleting for the log subject
-    const network = await networkService.getNetwork(id);
-    await networkService.deleteNetwork(id);
-    void logService.appendLog({
-      type: 'network.delete',
-      subject: network?.name ?? id,
-      status: 'success',
-      durationMs: Date.now() - start,
-    });
+    await networkService.deleteNetwork(req.params.id);
     res.json({ ok: true });
   } catch (err: unknown) {
-    const { status, error } = failureOf(err);
-    void logService.appendLog({ type: 'network.delete', subject: id, status: 'error', output: error, durationMs: Date.now() - start });
-    res.status(status).json({ error });
+    sendFailure(res, err);
   }
 });
 
@@ -247,8 +223,7 @@ networksRouter.get('/:id/port-forwards', async (req, res) => {
   }
 });
 
-networksRouter.post('/:id/port-forwards', async (req, res) => {
-  const start = Date.now();
+networksRouter.post('/:id/port-forwards', logged('network.port-forward.create', ofVm, ({ forward }) => inWords(forward as PortForward)), async (req, res) => {
   try {
     const { vmUuid, mac, protocol, hostPort, vmPort, description, sourceNat } = req.body;
     if (!vmUuid || !mac || !protocol || !hostPort || !vmPort) {
@@ -267,63 +242,36 @@ networksRouter.post('/:id/port-forwards', async (req, res) => {
       description,
       sourceNat: typeof sourceNat === 'boolean' ? sourceNat : undefined,
     });
-    void logService.appendLog({
-      type: 'network.port-forward.create',
-      subject: vmUuid,
-      subjectUuid: vmUuid,
-      status: 'success',
-      output: `${protocol} :${hostPort} → ${vmUuid}:${vmPort}${description ? ` (${description})` : ''}`,
-      durationMs: Date.now() - start,
-    });
     res.status(201).json({ forward });
   } catch (err: unknown) {
-    void logService.appendLog({
-      type: 'network.port-forward.create',
-      subject: (req.body as { vmUuid?: string }).vmUuid ?? 'unknown',
-      status: 'error',
-      output: failureOf(err).error,
-      durationMs: Date.now() - start,
-    });
     sendFailure(res, err);
   }
 });
 
-networksRouter.patch('/:id/port-forwards/:forwardId', async (req, res) => {
-  const start = Date.now();
-  const { forwardId } = req.params;
+const seenFrom = ({ forward }: Record<string, unknown>) => ((forward as PortForward).sourceNat
+  ? "The VM sees the network's gateway as the client, and answers through this NIC"
+  : "The VM sees the client's address, and answers by its own routes");
+networksRouter.patch('/:id/port-forwards/:forwardId', logged('network.port-forward.update', ofForward, seenFrom), async (req, res) => {
   const { sourceNat } = req.body as { sourceNat?: unknown };
   if (typeof sourceNat !== 'boolean') return res.status(400).json({ error: 'sourceNat must be true or false' });
   try {
-    const forward = await portForwardService.setForwardSourceNat(forwardId, sourceNat);
-    void logService.appendLog({
-      type: 'network.port-forward.update',
-      subject: forward.vmUuid,
-      subjectUuid: forward.vmUuid,
-      status: 'success',
-      output: `Port ${forward.hostPort}/${forward.protocol}: the VM ${sourceNat ? "sees the network's gateway as the client, and answers through this NIC" : "sees the client's address, and answers by its own routes"}`,
-      durationMs: Date.now() - start,
-    });
-    res.json({ forward });
+    res.json({ forward: await portForwardService.setForwardSourceNat(req.params.forwardId, sourceNat) });
   } catch (err: unknown) {
-    void logService.appendLog({ type: 'network.port-forward.update', subject: forwardId, status: 'error', output: failureOf(err).error, durationMs: Date.now() - start });
     sendFailure(res, err);
   }
 });
 
-networksRouter.delete('/:id/port-forwards/:forwardId', async (req, res) => {
-  const start = Date.now();
-  const { forwardId } = req.params;
+networksRouter.delete('/:id/port-forwards/:forwardId', logged('network.port-forward.delete', ofForward), async (req, res) => {
   try {
-    await portForwardService.deletePortForward(forwardId);
-    void logService.appendLog({ type: 'network.port-forward.delete', subject: forwardId, status: 'success', durationMs: Date.now() - start });
+    await portForwardService.deletePortForward(req.params.forwardId);
     res.json({ ok: true });
   } catch (err: unknown) {
-    void logService.appendLog({ type: 'network.port-forward.delete', subject: forwardId, status: 'error', output: failureOf(err).error, durationMs: Date.now() - start });
     sendFailure(res, err);
   }
 });
 
-networksRouter.post('/:id/reserve', async (req, res) => {
+// Undone with DELETE /api/vms/:uuid/reservations/:mac.
+networksRouter.post('/:id/reserve', logged('vm.nic.lock-ip', ofVm, ({ ip }) => `${ip as string} is reserved for it`), async (req, res) => {
   try {
     const { vmUuid, mac } = req.body as { vmUuid: string; mac: string };
     if (!vmUuid || !mac) return res.status(400).json({ error: 'vmUuid and mac are required' });

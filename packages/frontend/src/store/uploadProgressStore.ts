@@ -8,6 +8,9 @@ export interface ActiveJob {
   job: DownloadJob;
 }
 
+/** As in the API's addresses. */
+export type DownloadKind = 'isos' | 'templates';
+
 // Per-item state for the starter template-set bulk download. Lives in the
 // store (not the component) so the run survives navigation away from the
 // Templates page — same pattern as the single-template/single-ISO download
@@ -25,24 +28,26 @@ export interface TemplateBulkState {
 interface UploadProgressState {
   templateUploadPct: number | null;
   templateUploadName: string;
-  templateActiveJob: ActiveJob | null;
   templateUploadAbort: (() => void) | null;
   isoUploadPct: number | null;
   isoUploadName: string;
-  isoActiveJob: ActiveJob | null;
   isoUploadAbort: (() => void) | null;
+  /** What the server is fetching by URL, in the order it was asked to. */
+  downloads: Record<DownloadKind, ActiveJob[]>;
   templateBulk: TemplateBulkState | null;
   templateBulkCancelled: boolean;
 
   setTemplateUploadPct: (pct: number | null) => void;
   setTemplateUploadName: (name: string) => void;
-  setTemplateActiveJob: (job: ActiveJob | null) => void;
   setTemplateUploadAbort: (fn: (() => void) | null) => void;
 
   setIsoUploadPct: (pct: number | null) => void;
   setIsoUploadName: (name: string) => void;
-  setIsoActiveJob: (job: ActiveJob | null) => void;
   setIsoUploadAbort: (fn: (() => void) | null) => void;
+
+  /** Adds one, or says how far it is. */
+  putDownload: (kind: DownloadKind, active: ActiveJob) => void;
+  dropDownload: (kind: DownloadKind, jobId: string) => void;
 
   setTemplateBulk: (b: TemplateBulkState | null) => void;
   updateTemplateBulk: (updater: (prev: TemplateBulkState | null) => TemplateBulkState | null) => void;
@@ -61,24 +66,30 @@ export const useUploadProgressStore = create<UploadProgressState>()(
     (set) => ({
       templateUploadPct: null,
       templateUploadName: '',
-      templateActiveJob: null,
       templateUploadAbort: null,
       isoUploadPct: null,
       isoUploadName: '',
-      isoActiveJob: null,
       isoUploadAbort: null,
+      downloads: { isos: [], templates: [] },
       templateBulk: null,
       templateBulkCancelled: false,
 
       setTemplateUploadPct: (pct) => set({ templateUploadPct: pct }),
       setTemplateUploadName: (name) => set({ templateUploadName: name }),
-      setTemplateActiveJob: (job) => set({ templateActiveJob: job }),
       setTemplateUploadAbort: (fn) => set({ templateUploadAbort: fn }),
 
       setIsoUploadPct: (pct) => set({ isoUploadPct: pct }),
       setIsoUploadName: (name) => set({ isoUploadName: name }),
-      setIsoActiveJob: (job) => set({ isoActiveJob: job }),
       setIsoUploadAbort: (fn) => set({ isoUploadAbort: fn }),
+
+      putDownload: (kind, active) => set(({ downloads }) => {
+        const there = downloads[kind];
+        const known = there.some((d) => d.jobId === active.jobId);
+        return { downloads: { ...downloads, [kind]: known ? there.map((d) => (d.jobId === active.jobId ? active : d)) : [...there, active] } };
+      }),
+      dropDownload: (kind, jobId) => set(({ downloads }) => ({
+        downloads: { ...downloads, [kind]: downloads[kind].filter((d) => d.jobId !== jobId) },
+      })),
 
       setTemplateBulk: (b) => set({ templateBulk: b }),
       updateTemplateBulk: (updater) => set((s) => ({ templateBulk: updater(s.templateBulk) })),

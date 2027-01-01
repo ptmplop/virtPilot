@@ -200,7 +200,9 @@ export function NetworkGuide({ open, onClose }: { open: boolean; onClose: () => 
 
               <Callout variant="tip">
                 In the NIC picker, any interface that currently has an IP address is greyed out and
-                cannot be selected. If all your NICs are greyed out, use Option 3 instead.
+                cannot be selected. Ubuntu Desktop gives every NIC with a cable in it one:{' '}
+                <code>sudo nmcli device disconnect &lt;nic&gt;</code> on the host frees a NIC for VMs. If
+                all your NICs are greyed out and the host needs them, use Option 3 instead.
               </Callout>
 
               <Steps>

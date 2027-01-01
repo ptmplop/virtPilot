@@ -47,7 +47,7 @@ const FIRST = [
     `dpkg --force-confdef --force-confold --configure -a; apt-get ${[...APT_OPTIONS, ...APT_REPAIR].join(' ')}; fi`,
 ];
 
-const UPGRADES: Record<Upgrade, { unit: string; log: string; run: string[] }> = {
+const UPGRADES: Record<Upgrade, { unit: string; log: logService.LogType; run: string[] }> = {
   virtpilot: {
     unit: 'virtpilot-update',
     log: 'system.virtpilot.upgrade',

@@ -419,7 +419,12 @@ async function readZfsArcReclaimableKb(): Promise<number> {
   return Math.max(0, Math.floor((field('size') - field('c_min')) / 1024));
 }
 
-async function readJournal(): Promise<string[]> {
+/**
+ * What the kernel has said of virtualisation since the host started. That is a search through its whole log, and
+ * took 3.5 s once the host had started some thousand VMs (measured: twenty lines each, and a firewall that logs
+ * what it drops writes more), so never for what a page asks for every few seconds.
+ */
+export async function readKernelLog(): Promise<string[]> {
   // The service runs in the systemd-journal group, so this needs no sudo.
   const out = await runSafe('journalctl', [
     '-k', '-b', '-o', 'cat', '--no-pager', '-q',
@@ -429,20 +434,24 @@ async function readJournal(): Promise<string[]> {
   return out.split('\n').map((l) => l.trim()).filter(Boolean).slice(-60);
 }
 
+// Said as the host started, so once is enough.
+let saidAtBoot: Promise<string[]> | null = null;
+
 async function scanHost(fresh: boolean): Promise<HostFacts> {
   const kernel = (await readText('/proc/sys/kernel/osrelease')) ?? 'unknown';
   const cmdline = (await readText('/proc/cmdline')) ?? '';
-  const [cpu, kvm, dmar, ivrs, groups, interrupts, unsafe, vfioPci, journal, meminfo, arc, pci, usb, block, net, drm] =
+  const kvm = await exists('/dev/kvm');
+  if (!kvm && (fresh || !saidAtBoot)) saidAtBoot = readKernelLog();
+  const [cpu, dmar, ivrs, groups, interrupts, unsafe, vfioPci, journal, meminfo, arc, pci, usb, block, net, drm] =
     await Promise.all([
       readCpu(),
-      exists('/dev/kvm'),
       exists('/sys/firmware/acpi/tables/DMAR'),
       exists('/sys/firmware/acpi/tables/IVRS'),
       listDir('/sys/kernel/iommu_groups'),
       readText('/proc/interrupts'),
       readAllowUnsafe(cmdline),
       readVfioPci(kernel),
-      readJournal(),
+      kvm ? [] : saidAtBoot!,
       readText('/proc/meminfo'),
       readZfsArcReclaimableKb(),
       scanPci(fresh),

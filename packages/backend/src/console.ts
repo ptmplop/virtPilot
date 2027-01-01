@@ -4,6 +4,7 @@ import * as pty from 'node-pty';
 import { config } from './config.js';
 import { validateVmUuid } from './lib/validate.js';
 import { Backlog, CLOSE_VM_DOWN, consoleExit, createBannerFilter, stripInput, type BannerFilter } from './lib/serialConsole.js';
+import { toolEnv } from './services/safeExec.js';
 
 // Liveness flag hung off each socket by the heartbeat below.
 type AliveSocket = WebSocket & { isAlive?: boolean };
@@ -82,7 +83,7 @@ function openHub(vmUuid: string): ConsoleHub {
     cols: 220,
     rows: 50,
     cwd: process.env.HOME ?? '/',
-    env: process.env as Record<string, string>,
+    env: toolEnv() as Record<string, string>,
   });
   const hub: ConsoleHub = {
     vmUuid,

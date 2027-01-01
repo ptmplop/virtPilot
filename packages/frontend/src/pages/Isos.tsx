@@ -2,7 +2,7 @@ import { useRef, useState, useEffect } from 'react';
 import { Disc, Download, Pencil, Trash2, Upload, X, FolderInput } from 'lucide-react';
 import { toast } from 'sonner';
 import { Layout } from '@/components/layout/Layout';
-import { formatBytes, formatDisk } from '@/lib/format';
+import { formatDisk } from '@/lib/format';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
@@ -10,15 +10,16 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { Spinner } from '@/components/ui/Spinner';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
 import { LoadFailed } from '@/components/ui/LoadFailed';
+import { ProgressBar } from '@/components/ui/ProgressBar';
 import { UnavailableNote } from '@/components/UnavailableNote';
 import { apiErrorMessage, failureMessage } from '@/lib/api';
 import { sourceKey } from '@/lib/sourceFile';
 import type { Iso } from '@/types';
 import {
   useIsos, useIsosUnavailable, useDeleteIso, useUploadIso, useRenameIso,
-  useDownloadIsoFromUrl, useCancelIsoDownload, useMoveIso,
+  useDownloadIsoFromUrl, useMoveIso,
 } from '@/hooks/useIsos';
-import { useFollowDownload } from '@/hooks/useFollowDownload';
+import { Downloads } from '@/components/Downloads';
 import { MoveDialog } from '@/components/MoveDialog';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { OsLogoPicker, VmLogo } from '@/components/ui/OsLogoPicker';
@@ -41,21 +42,6 @@ function deriveIsoFilename(clientName: string): string {
   else if (lower.endsWith('.gz')) name = name.slice(0, -'.gz'.length);
   if (!name.toLowerCase().endsWith('.iso')) name += '.iso';
   return name;
-}
-
-function ProgressBar({ pct, indeterminate = false }: { pct?: number; indeterminate?: boolean }) {
-  return (
-    <div className="relative h-[5px] w-full overflow-hidden rounded-[2px] bg-gauge-track">
-      {indeterminate ? (
-        <div className="absolute inset-y-0 left-0 w-1/3 animate-[vp-progress_1.4s_ease-in-out_infinite] bg-[#4F7CAC] dark:bg-[#86AEDA]" />
-      ) : (
-        <div
-          className="h-full bg-[#4F7CAC] transition-[width] duration-200 dark:bg-[#86AEDA]"
-          style={{ width: `${pct ?? 0}%` }}
-        />
-      )}
-    </div>
-  );
 }
 
 function InlineName({ iso }: { iso: Iso }) {
@@ -120,11 +106,10 @@ export function IsosPage() {
   const {
     isoUploadPct: uploadPct,
     isoUploadName: uploadingName,
-    isoActiveJob: activeJob,
     isoUploadAbort: uploadAbort,
     setIsoUploadPct: setUploadPct,
     setIsoUploadName: setUploadingName,
-    setIsoActiveJob: setActiveJob,
+    putDownload,
     setIsoUploadAbort: setUploadAbort,
   } = useUploadProgressStore();
 
@@ -177,7 +162,6 @@ export function IsosPage() {
   const [downloadLogoSlug, setDownloadLogoSlug] = useState<string | null>(null);
   const [downloadStorageDirId, setDownloadStorageDirId] = useState('');
   const downloadFromUrl = useDownloadIsoFromUrl();
-  const cancelDownload = useCancelIsoDownload();
 
   const resetUrlDialog = () => {
     setUrlDialogOpen(false);
@@ -198,20 +182,13 @@ export function IsosPage() {
       });
       if (downloadLogoSlug) setIsoLogo(result.filename, downloadLogoSlug);
       resetUrlDialog();
-      setActiveJob({ jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
+      putDownload('isos', { jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
     } catch (err) {
       toast.error(apiErrorMessage(err, 'Failed to start download'), { duration: 12_000 });
     }
   };
 
-  useFollowDownload('isos', activeJob, setActiveJob);
-
   const totalIsoGb = isos?.reduce((s, i) => s + i.sizeGb, 0) ?? 0;
-
-  const finishing = activeJob?.job.status === 'processing';
-  const downloadPct = activeJob?.job.totalBytes
-    ? Math.round((activeJob.job.bytesDownloaded / activeJob.job.totalBytes) * 100)
-    : undefined;
 
   return (
     <Layout
@@ -224,8 +201,8 @@ export function IsosPage() {
             <Download size={14} /> From URL
           </Button>
           <Tooltip label="Accepts .iso, .iso.gz and .iso.tar.gz - compressed files are unpacked on upload">
-            <Button onClick={() => fileRef.current?.click()} disabled={uploadIso.isPending}>
-              {uploadIso.isPending ? <Spinner className="h-3.5 w-3.5" /> : <Upload size={14} />}
+            <Button onClick={() => fileRef.current?.click()} disabled={uploadPct !== null}>
+              {uploadPct !== null ? <Spinner className="h-3.5 w-3.5" /> : <Upload size={14} />}
               Upload ISO
             </Button>
           </Tooltip>
@@ -255,35 +232,7 @@ export function IsosPage() {
         </div>
       )}
 
-      {/* URL download progress */}
-      {activeJob && (
-        <div className="mb-5 rounded-xl border border-border bg-card px-5 py-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-2 text-xs font-medium text-foreground">
-              <Spinner className="h-3 w-3" />
-              {finishing ? `Unpacking ${activeJob.job.filename} and putting it in its place` : `Downloading ${activeJob.job.filename}`}
-            </span>
-            {!finishing && (
-              <div className="ml-4 flex shrink-0 items-center gap-3">
-                <span className="font-mono text-xs text-muted-foreground">
-                  {activeJob.job.totalBytes > 0
-                    ? `${formatBytes(activeJob.job.bytesDownloaded)} / ${formatBytes(activeJob.job.totalBytes)}`
-                    : formatBytes(activeJob.job.bytesDownloaded)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => cancelDownload.mutate(activeJob.jobId)}
-                  title="Cancel download"
-                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            )}
-          </div>
-          <ProgressBar pct={downloadPct} indeterminate={finishing || downloadPct === undefined} />
-        </div>
-      )}
+      <Downloads what="isos" />
 
       {/* ISO list */}
       <UnavailableNote reasons={unavailable} />
@@ -447,7 +396,7 @@ export function IsosPage() {
             label="Filename on disk (optional)"
             value={downloadFilename}
             onChange={(e) => setDownloadFilename(e.target.value)}
-            placeholder="Leave blank to use filename from URL"
+            placeholder="Leave blank to use the URL's name"
           />
           <StorageDirSelect purpose="isos" value={downloadStorageDirId} onChange={setDownloadStorageDirId} />
           <OsLogoPicker

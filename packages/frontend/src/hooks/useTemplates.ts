@@ -70,14 +70,6 @@ export function useDownloadTemplateFromUrl() {
   });
 }
 
-export function useCancelTemplateDownload() {
-  return useMutation({
-    mutationFn: async (jobId: string) => {
-      await api.delete(`/api/templates/download/${jobId}`);
-    },
-  });
-}
-
 export function useMoveTemplate() {
   const qc = useQueryClient();
   return useMutation({

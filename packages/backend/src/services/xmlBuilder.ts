@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { execSync } from 'child_process';
+import { withNoBootAddress } from '../lib/domainEdits.js';
 import { escapeXml } from '../lib/validate.js';
 
 export function kvmAvailable(): boolean {
@@ -122,6 +123,24 @@ interface DomainXmlOptions {
   vtpm?: boolean;
 }
 
+/** A CD drive, with a disc in it or empty. */
+export function buildDriveXml({ target, bus, file }: { target: string; bus: 'sata' | 'scsi'; file?: string }): string {
+  return `    <disk type="file" device="cdrom">
+      <driver name="qemu" type="raw"/>${file ? `\n      <source file="${escapeXml(file)}"/>` : ''}
+      <target dev="${escapeXml(target)}" bus="${bus}"/>
+      <readonly/>
+    </disk>`;
+}
+
+/**
+ * For the seed a second time. cloud-init looks for it as soon as the guest's root is there, and sees only
+ * what the kernel or its initramfs has a driver for by then. Debian's cloud kernels before 13 have none for
+ * SATA, and in Ubuntu's minimal images it is loaded too late, so up to 2.18.3 such a guest came up with
+ * neither an address nor a user (measured). Others know only SATA by then: Windows without the driver, an
+ * image made from a VM that had nothing else. cloud-init takes the first it finds.
+ */
+const VIRTIO_SCSI = '    <controller type="scsi" index="0" model="virtio-scsi"/>';
+
 export function buildDomainXml(opts: DomainXmlOptions): string {
   // Callers only truthiness-check cpus/memoryMb, so a NaN can reach here and be
   // spliced into XML that virsh define persists. Coerce at the sink instead of
@@ -163,7 +182,7 @@ export function buildDomainXml(opts: DomainXmlOptions): string {
   const isIsoInstall = !!opts.installIsoPath;
   const primaryCdromPath = isIsoInstall ? opts.installIsoPath! : opts.cloudInitIsoPath!;
 
-  return `<domain type="${domainType}">
+  const xml = `<domain type="${domainType}">
   <name>${escapeXml(opts.name)}</name>
   <uuid>${escapeXml(opts.uuid)}</uuid>
   <memory unit="KiB">${memKb}</memory>
@@ -210,19 +229,11 @@ export function buildDomainXml(opts: DomainXmlOptions): string {
     <controller type="pci" index="12" model="pcie-root-port"/>
     <controller type="pci" index="13" model="pcie-root-port"/>
     <controller type="pci" index="14" model="pcie-root-port"/>
+    <controller type="pci" index="15" model="pcie-root-port"/>
 ${buildDiskXml({ file: opts.diskPath, target: 'vda' })}
-    <disk type="file" device="cdrom">
-      <driver name="qemu" type="raw"/>
-      <source file="${escapeXml(primaryCdromPath)}"/>
-      <target dev="sda" bus="sata"/>
-      <readonly/>
-    </disk>
-    <disk type="file" device="cdrom">
-      <driver name="qemu" type="raw"/>
-      <target dev="sdb" bus="sata"/>
-      <readonly/>
-    </disk>
-${nicsXml}
+${buildDriveXml({ target: 'sda', bus: 'sata', file: primaryCdromPath })}
+${buildDriveXml({ target: 'sdb', bus: 'sata' })}
+${isIsoInstall ? '' : `${VIRTIO_SCSI}\n${buildDriveXml({ target: 'sdc', bus: 'scsi', file: primaryCdromPath })}\n`}${nicsXml}
     <serial type="pty">
       <target type="isa-serial" port="0">
         <model name="isa-serial"/>
@@ -251,6 +262,7 @@ ${nicsXml}
     </tpm>` : ''}
   </devices>
 </domain>`;
+  return isIsoInstall ? xml : withNoBootAddress(xml);
 }
 
 /** Generate a QEMU-compatible MAC address (52:54:00 OUI prefix) */

@@ -76,6 +76,12 @@ jobs:
           shellcheck --version
           shellcheck bootstrap.sh install.sh update.sh uninstall.sh scripts/*.sh
 
+      # grep -q stops reading at the first match. What still writes to it then fails, and with pipefail the
+      # test says that nothing was found: the uninstaller left VMs' firewall rules in force that way.
+      - name: No test through a pipe into grep -q
+        run: |
+          if grep -nE '\|[^|]*grep -[a-zA-Z]*q' bootstrap.sh install.sh update.sh uninstall.sh scripts/*.sh; then exit 1; fi
+
   versions:
     name: Version consistency
     runs-on: ubuntu-24.04

@@ -46,6 +46,18 @@ export async function defineLibvirtNetwork(libvirtName: string, xml: string, opt
   }
 }
 
+let definitionChanges: Promise<unknown> = Promise.resolve();
+
+/**
+ * One change to the networks' definitions at a time: one that is read, changed and saved whole takes back an
+ * address that libvirt was told to keep, or to let go, in between.
+ */
+export function changingDefinitions<T>(work: () => Promise<T>): Promise<T> {
+  const run = definitionChanges.then(work, work);
+  definitionChanges = run.catch(() => {});
+  return run;
+}
+
 /** Saves a changed definition of a network that exists. The XML has its <uuid>, and a running network keeps the one it started with. */
 export async function redefineLibvirtNetwork(xml: string): Promise<void> {
   const file = path.join(os.tmpdir(), `vp-net-${randomUUID()}.xml`);

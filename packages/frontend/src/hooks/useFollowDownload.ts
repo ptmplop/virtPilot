@@ -3,21 +3,20 @@ import { useEffect } from 'react';
 import { toast } from 'sonner';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, apiErrorMessage } from '@/lib/api';
-import type { ActiveJob } from '@/store/uploadProgressStore';
+import { useUploadProgressStore, type DownloadKind } from '@/store/uploadProgressStore';
 import type { DownloadJob } from '@/types';
 
 const ASK_EVERY_MS = 800;
 
 /** Follows a file the server is fetching until it is in its place, or isn't going to be, and says which. */
-export function useFollowDownload(what: 'templates' | 'isos', active: ActiveJob | null, setActive: (job: ActiveJob | null) => void): void {
+export function useFollowDownload(what: DownloadKind, jobId: string): void {
   const qc = useQueryClient();
-  const jobId = active?.jobId;
   useEffect(() => {
-    if (!jobId) return;
+    const { putDownload, dropDownload } = useUploadProgressStore.getState();
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const ended = (say: () => void) => {
-      setActive(null);
+      dropDownload(what, jobId);
       qc.invalidateQueries({ queryKey: [what] });
       qc.invalidateQueries({ queryKey: ['storage-dirs'] });
       say();
@@ -29,7 +28,7 @@ export function useFollowDownload(what: 'templates' | 'isos', active: ActiveJob 
         if (job.status === 'done') return ended(() => toast.success(`${job.filename} downloaded`));
         if (job.status === 'cancelled') return ended(() => toast.info('Download cancelled'));
         if (job.status === 'error') return ended(() => toast.error(`${job.filename} was not downloaded: ${job.error}`, { duration: 15_000 }));
-        setActive({ jobId, job });
+        putDownload(what, { jobId, job });
       } catch (err) {
         if (stopped) return;
         // The server no longer knows of it: it was restarted, and the download ended with it. Anything else can pass.
@@ -42,5 +41,5 @@ export function useFollowDownload(what: 'templates' | 'isos', active: ActiveJob 
       stopped = true;
       clearTimeout(timer);
     };
-  }, [what, jobId, setActive, qc]);
+  }, [what, jobId, qc]);
 }

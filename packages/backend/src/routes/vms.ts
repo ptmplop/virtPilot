@@ -77,7 +77,7 @@ async function nameOf(uuid: string): Promise<string> {
 }
 
 /** Something done to a VM. `type` is what the activity log files it under. */
-function does(type: string | ((req: Request) => string), work: (uuid: string, req: Request, trace: TraceEntry[]) => Promise<Done | void>): RequestHandler {
+function does(type: logService.LogType | ((req: Request) => logService.LogType), work: (uuid: string, req: Request, trace: TraceEntry[]) => Promise<Done | void>): RequestHandler {
   return async (req, res) => {
     const start = Date.now();
     const { uuid } = req.params;
@@ -152,13 +152,15 @@ vmsRouter.get('/:uuid/meta', tells(async (uuid) => {
   const ip = await vmService.resolveVmIp(uuid).catch(() => null);
   if (!meta) return { meta: null, ip };
   // The guest's password is only for whoever asks for it, at /credentials. This is polled, cached and logged.
-  const { password: _withheld, ...rest } = meta;
+  const { password: _withheld, sealedPassword: _unread, ...rest } = meta;
   return { meta: rest, ip };
 }));
 
 vmsRouter.get('/:uuid/credentials', tells(async (uuid) => {
   const meta = await vmMetaService.getVmMeta(uuid);
   if (!meta) throw notFound('Nothing is on record about how to log in to this VM.');
+  if (meta.sealedPassword) throw conflict("This password can't be shown: it was stored with another ENCRYPTION_KEY than the one in packages/backend/.env now. The VM still has it, and with the earlier key back in place it can be read again.");
+  if (!meta.password) throw notFound('No password is on record for this VM.');
   return { username: meta.username, password: meta.password };
 }));
 
@@ -360,11 +362,11 @@ vmsRouter.post('/:uuid/disk-files/:filename/download-ticket', tells(async (uuid,
 // ─── CD drives and what it boots from ────────────────────────────────────────
 
 vmsRouter.post('/:uuid/cdrom', does('vm.cdrom.attach', async (uuid, req) => {
-  const { isoFilename, storageDirId, target = 'sdb' } = fields(req);
+  const { isoFilename, storageDirId, target } = fields(req);
   if (typeof isoFilename !== 'string' || !isoFilename) throw badRequest('isoFilename is required.');
   assertNotHeld(uuid);
   const iso = await storageService.resolveIsoPath(isoFilename, typeof storageDirId === 'string' ? storageDirId : undefined);
-  return { output: await vmDisks.insertDisc(uuid, iso, target as string) };
+  return { output: await vmDisks.insertDisc(uuid, iso, target as string | undefined) };
 }));
 
 vmsRouter.delete('/:uuid/cdrom/:target', does('vm.cdrom.detach', async (uuid, req) => {
@@ -414,8 +416,7 @@ vmsRouter.post('/:uuid/nics', does('vm.nic.attach', async (uuid, req) => {
       if (ip) await networkService.deallocateByMac(mac).catch(() => {});
       throw err;
     }
-    const meta = await vmMetaService.getVmMeta(uuid);
-    if (meta) await vmMetaService.saveVmMeta({ ...meta, networks: [...(meta.networks ?? []), { networkId, mac, ip, isPrimary: false }] });
+    await vmMetaService.changeVmMetaNetworks(uuid, (networks) => [...networks, { networkId, mac, ip, isPrimary: false }]);
     firewallSync.syncFirewall(uuid);
     return { output, answer: { mac } };
   } finally {
@@ -427,8 +428,7 @@ vmsRouter.post('/:uuid/nics', does('vm.nic.attach', async (uuid, req) => {
 async function forgetNic(uuid: string, mac: string): Promise<void> {
   await portForwardService.deletePortForwardsForNic(uuid, mac);
   await networkService.deallocateByMac(mac);
-  const meta = await vmMetaService.getVmMeta(uuid);
-  if (meta?.networks) await vmMetaService.saveVmMeta({ ...meta, networks: meta.networks.filter((n) => n.mac.toLowerCase() !== mac) });
+  await vmMetaService.changeVmMetaNetworks(uuid, (networks) => networks.filter((n) => n.mac.toLowerCase() !== mac));
 }
 
 vmsRouter.delete('/:uuid/nics/:mac', does('vm.nic.detach', async (uuid, req) => {
@@ -444,6 +444,10 @@ vmsRouter.delete('/:uuid/nics/:mac', does('vm.nic.detach', async (uuid, req) => 
   if (!pending) firewallSync.syncFirewall(uuid);
   return { output, answer: { pending } };
 }));
+
+vmsRouter.delete('/:uuid/reservations/:mac', does('vm.nic.unlock-ip', async (uuid, req) => ({
+  output: `${await portForwardService.unlockVmIp(uuid, req.params.mac)} is no longer reserved for ${req.params.mac}`,
+})));
 
 vmsRouter.put('/:uuid/nics/:mac/bandwidth', does('vm.nic.bandwidth', async (uuid, req) => {
   const limits = limitsIn(fields(req));

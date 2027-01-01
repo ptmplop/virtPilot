@@ -148,6 +148,16 @@ function pinnedLookup(pinned: LookupAddress[]): LookupFunction {
   };
 }
 
+/** An address for the logs: without the name and password that can be in it, nor what follows it, which can be a key to the file. */
+export function plainUrl(raw: string): string {
+  try {
+    const { protocol, host, pathname } = new URL(raw);
+    return `${protocol}//${host}${pathname}`;
+  } catch {
+    return 'an address that is none';
+  }
+}
+
 export async function assertSafeDownloadUrl(raw: string): Promise<SafeDownloadTarget> {
   let u: URL;
   try {

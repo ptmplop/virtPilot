@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Cpu,
   HardDrive,
   Network,
   RefreshCw,
   Server,
+  Settings,
   Shield,
   Terminal,
   Trash2,
@@ -28,8 +30,7 @@ import type { LogEntry } from '@/types';
 
 // ─── Display metadata ─────────────────────────────────────────────────────────
 
-// Every type the backend writes (grep appendLog in packages/backend). An unknown type
-// still shows, as its raw key, so a new one is visible rather than silently dropped.
+// One for each of the backend's LOG_TYPES (services/logService.ts), whose test looks for them here.
 const LOG_TYPE_LABELS: Record<string, string> = {
   'vm.create': 'Create VM',
   'vm.clone': 'Clone VM',
@@ -55,8 +56,11 @@ const LOG_TYPE_LABELS: Record<string, string> = {
   'vm.nic.attach': 'Attach NIC',
   'vm.nic.detach': 'Detach NIC',
   'vm.nic.bandwidth': 'Set NIC rate limit',
+  'vm.nic.lock-ip': 'Lock IP',
+  'vm.nic.unlock-ip': 'Unlock IP',
   'vm.device.attach': 'Attach device',
   'vm.device.detach': 'Detach device',
+  'vm.device.keep': 'Keep device for VMs',
   'vm.snapshot.create': 'Create snapshot',
   'vm.snapshot.delete': 'Delete snapshot',
   'vm.snapshot.revert': 'Revert snapshot',
@@ -71,12 +75,37 @@ const LOG_TYPE_LABELS: Record<string, string> = {
   'backup.verify': 'Verify backup',
   'backup.restore': 'Restore backup',
   'backup.restore.new': 'Restore to new VM',
+  'backup.delete': 'Delete backup',
   'backup.sweep': 'Prune backups',
+  'backup.schedule.set': 'Set backup schedule',
+  'backup.schedule.delete': 'Delete schedule',
   'network.create': 'Create network',
   'network.delete': 'Delete network',
+  'network.vxlan.peers': 'Set remote hosts',
   'network.port-forward.create': 'Create port forward',
   'network.port-forward.update': 'Change port forward',
   'network.port-forward.delete': 'Delete port forward',
+  'template.upload': 'Upload template',
+  'template.download': 'Download template',
+  'template.move': 'Move template',
+  'template.rename': 'Rename template',
+  'template.delete': 'Delete template',
+  'iso.upload': 'Upload ISO',
+  'iso.download': 'Download ISO',
+  'iso.move': 'Move ISO',
+  'iso.rename': 'Rename ISO',
+  'iso.delete': 'Delete ISO',
+  'storage.create': 'Add storage',
+  'storage.update': 'Change storage',
+  'storage.delete': 'Remove storage',
+  'host.device.keep': 'Keep device for VMs',
+  'host.device.release': 'Give device back',
+  'host.device.vfs': 'Set virtual functions',
+  'ssh-key.create': 'Add SSH key',
+  'ssh-key.delete': 'Delete SSH key',
+  'settings.update': 'Change settings',
+  'settings.2fa.on': 'Switch on 2FA',
+  'settings.2fa.off': 'Switch off 2FA',
   'system.apt.upgrade': 'System upgrade (apt)',
   'system.virtpilot.upgrade': 'Upgrade VirtPilot',
 };
@@ -94,18 +123,21 @@ function TypeIcon({ type, className }: { type: string; className?: string }) {
   if (type.startsWith('vm.')) return <Server className={cls} />;
   if (type.startsWith('backup.')) return <Archive className={cls} />;
   if (type.startsWith('network.')) return <Network className={cls} />;
-  if (type.startsWith('system.apt')) return <Terminal className={cls} />;
+  if (/^(template|iso|storage)\./.test(type)) return <HardDrive className={cls} />;
+  if (type.startsWith('host.')) return <Cpu className={cls} />;
+  if (/^(settings|ssh-key)\./.test(type)) return <Settings className={cls} />;
   return <Terminal className={cls} />;
 }
 
 // ─── Filter categories shown in the type filter ──────────────────────────────────
 
-const TYPE_GROUPS = [
-  { label: 'VMs', prefix: 'vm.' },
-  { label: 'Backups', prefix: 'backup.' },
-  { label: 'Networks', prefix: 'network.' },
-  { label: 'System', prefix: 'system.' },
-] as const;
+const TYPE_GROUPS: ReadonlyArray<{ label: string; prefixes: readonly string[] }> = [
+  { label: 'VMs', prefixes: ['vm.'] },
+  { label: 'Backups', prefixes: ['backup.'] },
+  { label: 'Networks', prefixes: ['network.'] },
+  { label: 'Storage', prefixes: ['template.', 'iso.', 'storage.'] },
+  { label: 'System', prefixes: ['system.', 'host.', 'settings.', 'ssh-key.'] },
+];
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -198,12 +230,12 @@ export function LogsPage() {
   const clearLogs = useClearLogs();
 
   const [search, setSearch] = useState('');
-  const [groupFilter, setGroupFilter] = useState<string | null>(null);
+  const [group, setGroup] = useState<(typeof TYPE_GROUPS)[number] | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
   const [clearOpen, setClearOpen] = useState(false);
 
   const filtered = (logs ?? []).filter((e) => {
-    if (groupFilter && !e.type.startsWith(groupFilter)) return false;
+    if (group && !group.prefixes.some((prefix) => e.type.startsWith(prefix))) return false;
     if (statusFilter !== 'all' && e.status !== statusFilter) return false;
     if (search) {
       const q = search.toLowerCase();
@@ -248,29 +280,30 @@ export function LogsPage() {
   return (
     <Layout
       title="Logs"
-      subtitle="A record of every action taken in VirtPilot."
+      subtitle="A record of what was changed in VirtPilot, and how it went."
       actions={actions}
     >
       {/* Filters */}
       <div className="mb-4 flex flex-wrap items-center gap-2.5">
         <SearchInput
-          className="max-w-[19rem]"
+          className="sm:max-w-[16rem]"
           value={search}
           onChange={setSearch}
-          placeholder="Search by type, subject or output…"
+          placeholder="Type, subject or output…"
           label="Search logs"
         />
 
-        <div className="segmented" role="group" aria-label="Filter by type">
-          <button type="button" aria-pressed={groupFilter === null} onClick={() => setGroupFilter(null)}>
+        {/* All of them in view on a phone too. */}
+        <div className="segmented max-sm:[&>button]:px-1.5" role="group" aria-label="Filter by type">
+          <button type="button" aria-pressed={group === null} onClick={() => setGroup(null)}>
             All
           </button>
           {TYPE_GROUPS.map((g) => (
             <button
               type="button"
-              key={g.prefix}
-              aria-pressed={groupFilter === g.prefix}
-              onClick={() => setGroupFilter(groupFilter === g.prefix ? null : g.prefix)}
+              key={g.label}
+              aria-pressed={group === g}
+              onClick={() => setGroup(group === g ? null : g)}
             >
               {g.label}
             </button>

@@ -45,12 +45,12 @@ curl -fsSL https://raw.githubusercontent.com/ptmplop/virtPilot/main/bootstrap.sh
 `install.sh`:
 
 1. Installs APT dependencies - `qemu-kvm`, `libvirt-daemon-system`, `libvirt-clients`, `virtinst`, `ovmf`, `swtpm`, `swtpm-tools`, `genisoimage`, `bridge-utils`, `iptables`, `nftables`, `conntrack`, `curl`, `openssl`, `build-essential`, `pciutils`, `python3`, `nginx`
-2. Installs Node.js 24 from NodeSource (skipped if 22 or newer is there already)
+2. Installs Node.js 24 from NodeSource, in place of an older one (skipped if 22 or newer is there already)
 3. Makes the system user `virtpilot`, which the service runs as, and starts `libvirtd`
 4. `npm ci` and `npm run build` for both packages
 5. Creates `/var/lib/virtpilot/{templates,isos,vms,cloud-init,backups}` and a self-signed TLS certificate
 6. Prompts for a web-UI password (8+ chars) and writes `packages/backend/.env` with fresh secrets
-7. Puts nginx in front, on port 3001 with TLS
+7. Puts nginx in front, on port 3001 with TLS. Sites it serves already stay as they are
 8. Installs and starts the `virtpilot.service` systemd unit, and makes a first NAT network, `myNet`, on a range the host doesn't use
 
 When it finishes you get:
@@ -262,7 +262,9 @@ On the host it is a libvirt network with no forwarding and no address (`virsh ne
 
 **It won't cut your host off.** A NIC with an IP address or the host's default route, in IPv4 or IPv6, is never taken, when you create the network or at any time later. A NIC that has picked one up since, that belongs to another bridge or bond, or that has gone from the host, stays off the bridge: the Networks page says why, VMs on the bridge can only reach each other in the meantime, and the NIC goes back on once it is free.
 
-**Leave the NIC out of netplan.** If netplan names it, systemd-networkd takes it off the bridge whenever it reconfigures it, and it can look as if an address is still coming: VirtPilot then holds it off the bridge for two and a half minutes, each boot, in case one is. With none by then it goes on the bridge. A NIC that does get an address stays with the host, even if it loses the address for a while (a cable pulled, a DHCP server down), until it is taken out of netplan. These checks are for systemd-networkd, the Ubuntu Server default: on a NetworkManager host a NIC whose DHCP is slower than the service starting could be taken, so don't leave a network naming a NIC the host now uses.
+**Leave the NIC out of netplan.** If netplan names it, systemd-networkd takes it off the bridge whenever it reconfigures it, and it can look as if an address is still coming: VirtPilot then holds it off the bridge for two and a half minutes, each boot, in case one is. With none by then it goes on the bridge. A NIC that does get an address stays with the host, even if it loses the address for a while (a cable pulled, a DHCP server down), until it is taken out of netplan.
+
+**On Ubuntu Desktop, and wherever NetworkManager looks after the network,** every NIC with a cable in it gets an address by itself. Free the one for VMs first, with `sudo nmcli device disconnect <nic>`, and then make the bridge. From then on NetworkManager leaves that NIC alone, and VirtPilot's bridges too: VirtPilot tells it to, in `/etc/NetworkManager/conf.d/virtpilot.conf`. Delete the network, and the NIC goes back to NetworkManager; `sudo nmcli device connect <nic>` has the host use it again. After a restart it is VirtPilot that brings that NIC up, so on a host that is itself reached through a VLAN on it, make the bridge in the host's own settings and choose **Existing OS bridge** instead. A Wi-Fi card can't be on a bridge, as Linux mostly doesn't allow it: VMs on a NAT network can use it.
 
 **Upgrading from before 2.16.3.** A bridge already running isn't rebuilt and keeps its VMs, so the upgrade doesn't interrupt them; its libvirt network takes over at the next reboot. If its NIC was down or off it, the NIC goes on and comes up at the upgrade, so those VMs reach that network from then on. A bridge lost to an earlier reboot comes back when the upgraded service starts. An address you added to a bridge by hand doesn't carry over: libvirt's rules for a network with no forwarding block routing through it, so use an OS bridge (**Existing OS bridge**) for that.
 
@@ -320,7 +322,8 @@ On the host each VXLAN is a libvirt network with no forwarding (`virsh net-list`
 ## Host requirements
 
 - Ubuntu 24.04 (the installer refuses other distributions)
-- Root access (the installer needs to install packages, write `/etc/systemd/system`, and create `/var/lib/virtpilot`)
+- Root access (the installer needs to install packages, write `/etc/systemd/system`, create `/var/lib/virtpilot`, and raise `fs.aio-max-nr`, as Linux by itself has room for 64 running VMs)
+- TCP ports 3001 (the dashboard) and 3002 (the backend, on `127.0.0.1` only) free. The installer looks before it changes anything
 - A CPU with hardware virtualisation (VT-x / AMD-V) switched on in the firmware. Without it VMs fall back to software emulation, which is far too slow for real work, and nothing can be passed through; the Devices page says which setting to change
 - A pre-existing host bridge if you want to bridge VMs onto the NIC the host itself uses - typically `br0`. Set `DEFAULT_BRIDGE` in `.env` if you use a different name. NAT bridges, and bridges on a spare NIC, are managed by VirtPilot itself and need no setup.
 
@@ -372,7 +375,7 @@ packages/frontend/  Vite + React 18 + TypeScript + Tailwind CSS
 - **Live state from libvirt.** `virsh` is the source of truth for VMs, networks, and snapshots. There is no shadow database to fall out of sync.
 - **One small SQLite file** at `${STORAGE_ROOT}/virtpilot.db` for state libvirt doesn't track itself: metrics history, storage directories and which disk is on which, and sessions signed out early. See [DATABASE.md](DATABASE.md) for the schema and migration pattern. Networks, port forwards, schedules and settings are JSON files beside it.
 - **Console** - `/ws/console?vm=<uuid>` over WebSocket → one shared `virsh console` per VM through `node-pty` (a VM's serial port takes one reader, so every viewer shares it); `/ws/ssh` → `ssh2` into the guest; `/ws/vnc` → QEMU's VNC socket for noVNC.
-- **Cloud-init** - `meta-data` and `user-data` written under `cloud-init/<vm>/`, packed into `seed.iso` with `genisoimage`, attached as a virtual CD on first boot.
+- **Cloud-init** - `meta-data` and `user-data` written under `cloud-init/<vm>/`, packed into `seed.iso` with `genisoimage`, attached as a virtual CD on first boot. On two drives, SATA and virtio-scsi, as some guests see only one of them in time. The guest's password is in it as a hash.
 
 ---
 

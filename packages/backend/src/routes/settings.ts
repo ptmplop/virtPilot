@@ -4,6 +4,7 @@ import { badRequest, sendFailure } from '../lib/httpError.js';
 import { isAllowlistEntry, isIpAllowed, plainIp } from '../lib/ipAllowlist.js';
 import { getUserSettings, MAX_LOGS, MAX_RETENTION_DAYS, MIN_LOGS, saveUserSettings, type SettingsUpdate, type UserSettings } from '../services/userSettingsService.js';
 import { kvmAvailable } from '../services/xmlBuilder.js';
+import { logged } from '../middleware/logged.js';
 
 export const settingsRouter = Router();
 
@@ -59,7 +60,19 @@ function allowlist(v: unknown, clientIp: string | undefined): string[] {
   return list;
 }
 
-settingsRouter.put('/', async (req, res) => {
+/** What was set to what. Not that somebody closed the starter templates' card. */
+function changed(req: Request) {
+  const { maxLogs, ipWhitelist, backup } = (req.body ?? {}) as { maxLogs?: number; ipWhitelist?: string[]; backup?: { retentionDays?: number; compression?: boolean } };
+  const said = [
+    maxLogs !== undefined && `Log entries kept: ${maxLogs}`,
+    ipWhitelist !== undefined && `IP allowlist: ${ipWhitelist.join(', ') || 'none, any address can sign in'}`,
+    backup?.retentionDays !== undefined && `Days backups are kept: ${backup.retentionDays || 'for good'}`,
+    backup?.compression !== undefined && `Backups compressed: ${backup.compression ? 'yes' : 'no'}`,
+  ].filter(Boolean);
+  return said.length > 0 ? { subject: 'settings', output: said.join('\n') } : null;
+}
+
+settingsRouter.put('/', logged('settings.update', changed), async (req, res) => {
   try {
     if (!isObject(req.body)) throw badRequest('Settings must be an object.');
     const { maxLogs, ipWhitelist, backup, templateSetDismissed } = req.body;

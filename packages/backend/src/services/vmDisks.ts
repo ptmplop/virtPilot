@@ -7,11 +7,12 @@ import type { VmDisk } from '../types.js';
 import { type TraceEntry, formatTrace } from './traceService.js';
 import { copyName, nextDiskTarget } from '../lib/diskNames.js';
 import { isImage, type DomainDisk } from '../lib/domainDisks.js';
-import { withBootOrder } from '../lib/domainEdits.js';
+import { withBootOrder, withEmptyDrive } from '../lib/domainEdits.js';
 import { badRequest, conflict, failureOf, ifClosed, ImageClosed, notFound, StorageAway } from '../lib/httpError.js';
 import { readQcow2Header } from '../lib/qcow2.js';
 import { layerTarget } from '../lib/snapshotChain.js';
 import { validateDiskTarget, validateFilename, validatePositiveInt, validateVmName, validateVmUuid } from '../lib/validate.js';
+import { isSeed } from './cloudInitService.js';
 import { chainOf, fileExists, mayBeThere, onImage, openDisks } from './diskChain.js';
 import { assertNoOtherVm } from './diskUseService.js';
 import { asFile, assertMemoryNotSaved, changeDefinition, needVm, readDefinitions, readVmDisks, virsh, type Definitions } from './domain.js';
@@ -352,30 +353,54 @@ export async function detachDisk(vmUuidRaw: string, targetRaw: string): Promise<
 
 // ─── CD drives ───────────────────────────────────────────────────────────────
 
-/** Which definitions have this drive, and have it as asked, as flags for virsh. */
-async function driveFlags(name: string, targetRaw: string, wants: (drive: DomainDisk) => boolean): Promise<{ target: string; flags: string[] }> {
-  const target = validateDiskTarget(targetRaw);
-  const { live, now, saved } = await readDefinitions(name);
-  const drive = (disks: readonly DomainDisk[]) => disks.find((d) => d.target === target && d.device === 'cdrom');
-  const [inNow, inSaved] = [live ? drive(now) : undefined, drive(saved)];
-  if (!inNow && !inSaved) throw notFound(`This VM has no CD drive ${target}.`);
-  return { target, flags: [...(inNow && wants(inNow) ? ['--live'] : []), ...(inSaved && wants(inSaved) ? ['--config'] : [])] };
+/** The drive a disc goes into when none is named. VirtPilot's own VMs have `sdb` for that, and another tool's what they were made with. */
+export function driveForDisc(disks: readonly DomainDisk[]): string | undefined {
+  const drives = disks.filter((disk) => disk.device === 'cdrom' && !isSeed(disk.source));
+  return (drives.find((drive) => drive.target === 'sdb') ?? drives.find((drive) => !drive.source) ?? drives[0])?.target;
 }
 
-export async function insertDisc(nameOrId: string, isoPath: string, targetDev = 'sdb'): Promise<string> {
+/** A CD drive, as the VM has it while it runs and as it is saved. */
+async function findDrive(name: string, targetRaw?: string): Promise<{ target: string; now?: DomainDisk; saved?: DomainDisk }> {
+  const named = targetRaw === undefined ? undefined : validateDiskTarget(targetRaw);
+  const definitions = await readDefinitions(name);
+  const target = named ?? driveForDisc(mergeDiskDefinitions(definitions));
+  if (!target) throw conflict('This VM has no CD drive to put a disc in. Give it one first, with virt-manager or virsh edit.');
+  const drive = (disks: readonly DomainDisk[]) => disks.find((d) => d.target === target && d.device === 'cdrom');
+  const found = { target, now: definitions.live ? drive(definitions.now) : undefined, saved: drive(definitions.saved) };
+  if (!found.now && !found.saved) throw notFound(`This VM has no CD drive ${target}.`);
+  return found;
+}
+
+/** The flags for what is done to both definitions, for each call it takes: libvirt refuses it in one for a drive that is on another bus in each. */
+export function callsFor(now?: DomainDisk, saved?: DomainDisk): string[][] {
+  const flags = [...(now ? ['--live'] : []), ...(saved ? ['--config'] : [])];
+  return now && saved && now.bus !== saved.bus ? flags.map((flag) => [flag]) : flags.length > 0 ? [flags] : [];
+}
+
+export async function insertDisc(nameOrId: string, isoPath: string, targetDev?: string): Promise<string> {
   const name = validateVmName(nameOrId);
-  const { target, flags } = await driveFlags(name, targetDev, () => true);
+  const { target, now, saved } = await findDrive(name, targetDev);
   const trace: TraceEntry[] = [];
-  await virsh(['change-media', name, target, isoPath, ...flags], trace);
+  for (const flags of callsFor(now, saved)) {
+    await virsh(['change-media', name, target, isoPath, ...flags], trace).catch((err: unknown) => {
+      throw /is not removable/.test(failureOf(err).error) ? conflict(`The CD drive ${target} is on USB, so its disc can only be changed while the VM is off. Shut it down first.`) : err;
+    });
+  }
   return formatTrace(trace);
 }
 
-export async function ejectDisc(nameOrId: string, targetDev = 'sdb'): Promise<string> {
+export async function ejectDisc(nameOrId: string, targetDev: string): Promise<string> {
   const name = validateVmName(nameOrId);
-  const { target, flags } = await driveFlags(name, targetDev, (drive) => drive.source !== '');
-  if (flags.length === 0) throw conflict('There is no disc in that drive.');
+  const { target, now, saved } = await findDrive(name, targetDev);
+  if (!now?.source && !saved?.source) throw conflict('There is no disc in that drive.');
   const trace: TraceEntry[] = [];
-  await virsh(['change-media', name, target, '--eject', ...flags], trace);
+  // QEMU doesn't let go of a disc on USB alone, nor start with a drive that is empty there. So the drive goes
+  // from a running VM, and is back at its next start, empty and on SATA.
+  const onUsb = (drive?: DomainDisk) => !!drive?.source && drive.bus === 'usb';
+  const elsewhere = (drive?: DomainDisk) => (drive?.source && drive.bus !== 'usb' ? drive : undefined);
+  if (onUsb(now)) await virsh(['detach-disk', name, target, '--live'], trace);
+  for (const flags of callsFor(elsewhere(now), elsewhere(saved))) await virsh(['change-media', name, target, '--eject', ...flags], trace);
+  if (onUsb(saved)) await changeDefinition(name, (xml) => withEmptyDrive(xml, target), trace);
   return formatTrace(trace);
 }
 
@@ -400,6 +425,8 @@ export async function resizeDisk(vmUuidRaw: string, targetRaw: string, addGbRaw:
     const info = JSON.parse(await onImage(disk.source, ['info', '-U', '-f', disk.format, '--output=json', disk.source], { timeout: 60_000 })) as { 'virtual-size': number };
     const bytes = info['virtual-size'] + addGb * GB;
     if (bytes > MAX_GB * GB) throw badRequest(`A disk can be at most ${MAX_GB} GB.`);
+    // What was being merged when VirtPilot was last stopped is at it until somebody ends that (`fold`), and QEMU doesn't grow a disk meanwhile.
+    if (running?.merging && layerTarget(running.source, vmUuid)) await virsh(['blockjob', vmUuid, target, '--abort'], trace, 120_000);
     if (running) await virsh(['blockresize', vmUuid, target, `${bytes}b`], trace, 120_000);
     else await onImage(disk.source, ['resize', '-f', disk.format, disk.source, String(bytes)], { timeout: 120_000, trace });
     return formatTrace(trace);

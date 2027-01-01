@@ -2,6 +2,7 @@ import { Router } from 'express';
 import QRCode from 'qrcode';
 import { badRequest, conflict, sendFailure } from '../lib/httpError.js';
 import { generateSecret, verifyTotp, totpUri } from '../lib/totp.js';
+import { logged } from '../middleware/logged.js';
 import { requireCode } from '../middleware/stepUp.js';
 import { getUserSettings, saveUserSettings } from '../services/userSettingsService.js';
 
@@ -29,7 +30,7 @@ totpRouter.post('/setup', async (_req, res) => {
 });
 
 // Confirm the pending secret with a valid TOTP code, activating 2FA.
-totpRouter.post('/enable', async (req, res) => {
+totpRouter.post('/enable', logged('settings.2fa.on', () => ({ subject: 'settings' })), async (req, res) => {
   try {
     const code = codeIn(req.body);
     if (!code) throw badRequest('code is required');
@@ -51,7 +52,7 @@ totpRouter.post('/enable', async (req, res) => {
 
 // Disable 2FA and clear the stored secret. It takes a code, as signing in and upgrading do: a stolen
 // session could otherwise switch the second factor off and then do both.
-totpRouter.delete('/', requireCode('remove two-factor authentication', (req) => codeIn(req.body)), async (_req, res) => {
+totpRouter.delete('/', logged('settings.2fa.off', () => ({ subject: 'settings' })), requireCode('remove two-factor authentication', (req) => codeIn(req.body)), async (_req, res) => {
   try {
     await saveUserSettings({
       totpEnabled: false,

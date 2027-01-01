@@ -29,6 +29,7 @@ import {
   type BackupSchedule,
   type BackupScheduleMode,
 } from '../services/backupService.js';
+import { logged } from '../middleware/logged.js';
 import { findVm } from '../services/domain.js';
 import * as logService from '../services/logService.js';
 import { createVmFromBackup } from '../services/vmDeriveService.js';
@@ -101,9 +102,19 @@ async function nameOf(vmUuid: string): Promise<string> {
   return vm.name || (await vmMetaService.getVmMeta(vmUuid).catch(() => null))?.name || vmUuid;
 }
 
+/** For the activity log: what its VM is called, or was. */
+const ofVm = async (req: Request) => {
+  const { vmUuid } = req.params;
+  const backed = async () => (await listBackupsForVm(vmUuid)).find((b) => b.vmName)?.vmName;
+  return { subject: await nameOf(vmUuid).catch(() => backed()).catch(() => undefined) ?? vmUuid, subjectUuid: vmUuid };
+};
+
 backupsRouter.get('/schedules/:vmUuid', answers(async (req) => ({ schedule: await getSchedule(req.params.vmUuid) })));
 
-backupsRouter.put('/schedules/:vmUuid', answers(async (req) => {
+backupsRouter.put('/schedules/:vmUuid', logged('backup.schedule.set', ofVm, ({ schedule }) => {
+  const { frequency, mode, enabled } = schedule as BackupSchedule;
+  return `${frequency[0].toUpperCase()}${frequency.slice(1)}, ${mode}${enabled ? '' : ', switched off'}`;
+}), answers(async (req) => {
   const { vmUuid } = req.params;
   const body = fields(req);
   // Refused rather than guessed at: a date worked out from any of these being wrong is due at once, and
@@ -139,7 +150,7 @@ backupsRouter.put('/schedules/:vmUuid', answers(async (req) => {
   };
 }));
 
-backupsRouter.delete('/schedules/:vmUuid', answers(async (req) => {
+backupsRouter.delete('/schedules/:vmUuid', logged('backup.schedule.delete', ofVm), answers(async (req) => {
   await deleteSchedule(req.params.vmUuid);
   return { ok: true };
 }));
@@ -171,7 +182,10 @@ backupsRouter.get('/:vmUuid/:backupId', answers(async (req) => {
   return { manifest: { ...manifest, vmMeta, ...(manifest.notes ? { notes: manifest.notes.map(plainDashes) } : {}) } };
 }));
 
-backupsRouter.delete('/:vmUuid/:backupId', async (req, res) => {
+backupsRouter.delete('/:vmUuid/:backupId', logged('backup.delete', async (req) => ({
+  ...await ofVm(req),
+  output: `Backup ${req.params.backupId}${req.query.cascade === 'true' ? ', and those built on it' : ''}`,
+})), async (req, res) => {
   try {
     await deleteBackup(req.params.vmUuid, req.params.backupId, { cascade: req.query.cascade === 'true' });
     res.json({ ok: true });

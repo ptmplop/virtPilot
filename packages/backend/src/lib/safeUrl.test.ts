@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { assertSafeDownloadUrl } from './safeUrl.js';
+import { assertSafeDownloadUrl, plainUrl } from './safeUrl.js';
 
 // The download endpoints fetch operator-supplied URLs from inside the host, so
 // this guard is what stops them becoming a generic egress proxy onto the cloud
@@ -60,5 +60,21 @@ describe('assertSafeDownloadUrl', () => {
     expect(target.url.hostname).toBe('10.0.1.1');
     // Nothing to pin when the check is lifted.
     expect(target.lookup).toBeUndefined();
+  });
+});
+
+describe('plainUrl', () => {
+  it('leaves out who signs in, and what follows the address', () => {
+    expect(plainUrl('https://example.com:8443/images/x.iso')).toBe('https://example.com:8443/images/x.iso');
+    expect(plainUrl('https://user:secret@example.com/x.iso?token=secret#secret')).toBe('https://example.com/x.iso');
+  });
+
+  // All of them are addresses to `new URL`, and the download uses them.
+  it.each(['https://user:p@secret@example.com/x.iso', 'https:\\\\user:secret@example.com/x.iso', 'https:user:secret@example.com/x.iso', ' https://secret@example.com/x.iso'])('nor in %s', (raw) => {
+    expect(plainUrl(raw)).toBe('https://example.com/x.iso');
+  });
+
+  it('says so of one that is none', () => {
+    expect(plainUrl('secret')).toBe('an address that is none');
   });
 });

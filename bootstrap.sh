@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A stricter one, which hardened hosts give root, would keep what is written here from those who need it, apt for one.
+umask 022
+
 # ─── Colours ──────────────────────────────────────────────────────────────────
 BOLD='\033[1m'
 GREEN='\033[0;32m'

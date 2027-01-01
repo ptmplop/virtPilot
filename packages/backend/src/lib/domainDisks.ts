@@ -16,8 +16,8 @@ export interface DomainDisk {
   bootOrder?: number;
   /** What a running VM's disk is layered on, nearest first, as far as libvirt has looked. */
   under: string[];
-  /** What is written to it is being merged into the image underneath. */
-  merging?: true;
+  /** What is written to it is being merged into the image underneath, which has all of it once this says 'copied'. */
+  merging?: 'copying' | 'copied';
   /** The element itself. */
   xml: string;
 }
@@ -62,6 +62,7 @@ export function parseDomainDisks(xml: string): DomainDisk[] {
     if (!name) continue;
     const order = Number(attribute(own.match(/<boot\b[^>]*>/)?.[0], 'order'));
     const from = own.match(/<source\b[^>]*>/)?.[0];
+    const mirror = block.match(/<mirror\b[^>]*>/)?.[0];
     disks.push({
       target: name,
       device,
@@ -72,7 +73,7 @@ export function parseDomainDisks(xml: string): DomainDisk[] {
       ...(order > 0 ? { bootOrder: order } : {}),
       ...(attribute(from, 'startupPolicy') === 'optional' ? { optional: true } : {}),
       under: [...chain.matchAll(/<source\b[^>]*>/g)].map(([tag]) => sourceOf(tag)).filter(Boolean),
-      ...(attribute(block.match(/<mirror\b[^>]*>/)?.[0], 'job') === 'active-commit' ? { merging: true } : {}),
+      ...(attribute(mirror, 'job') === 'active-commit' ? { merging: attribute(mirror, 'ready') === 'yes' ? 'copied' : 'copying' } : {}),
       xml: block,
     });
   }

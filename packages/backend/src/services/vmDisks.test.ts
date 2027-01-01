@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { DomainDisk } from '../lib/domainDisks.js';
-import { mergeDiskDefinitions, pauseInWords, planCopy } from './vmDisks.js';
+import { callsFor, driveForDisc, mergeDiskDefinitions, pauseInWords, planCopy } from './vmDisks.js';
 
 const disk = (target: string, source: string, over: Partial<DomainDisk> = {}): DomainDisk =>
   ({ target, source, device: 'disk', bus: 'virtio', sourceType: 'file', format: 'qcow2', under: [], xml: '', ...over });
@@ -22,6 +22,33 @@ describe('mergeDiskDefinitions', () => {
     const now = [{ ...vda, bootOrder: 2 }, { ...cd('sdb', '/isos/a.iso'), bootOrder: 1 }];
     const rows = mergeDiskDefinitions({ live: true, now, saved: [vda, cd('sdb', '/isos/a.iso')], others: [] });
     expect(rows.map((row) => row.bootOrder)).toEqual([1, undefined]);
+  });
+});
+
+describe('driveForDisc', () => {
+  const seed = '/var/lib/virtpilot/cloud-init/0a1b2c3d-0000-4000-8000-000000000001-seed.iso';
+
+  it('is sdb in a VM made here, whatever is in it and beside it', () => {
+    expect(driveForDisc([cd('sda', seed), vda, cd('sdb'), cd('sdc', seed)])).toBe('sdb');
+    expect(driveForDisc([cd('sda'), vda, cd('sdb', '/isos/a.iso')])).toBe('sdb');
+  });
+
+  it('is the one that another tool gave the VM, and of several an empty one', () => {
+    expect(driveForDisc([vda, cd('sda', '/isos/a.iso')])).toBe('sda');
+    expect(driveForDisc([cd('hda', '/isos/a.iso'), cd('hdb'), disk('sdb', '/vms/x/data.qcow2')])).toBe('hdb');
+  });
+
+  it('is never the drive with the cloud-init seed', () => {
+    expect(driveForDisc([cd('sda', seed), vda])).toBeUndefined();
+  });
+});
+
+describe('callsFor', () => {
+  it('asks libvirt once for both definitions, unless the drive is on another bus in each', () => {
+    const usb = { ...cd('sdd'), bus: 'usb' };
+    expect(callsFor(cd('sdd'), cd('sdd'))).toEqual([['--live', '--config']]);
+    expect(callsFor(usb, cd('sdd'))).toEqual([['--live'], ['--config']]);
+    expect([callsFor(usb, undefined), callsFor(undefined, usb), callsFor()]).toEqual([[['--live']], [['--config']], []]);
   });
 });
 

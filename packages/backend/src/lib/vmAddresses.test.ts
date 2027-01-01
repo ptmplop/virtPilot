@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseArpingReply, parseDhcpLeases, parseDomIfAddr, parseNeighbours, pickVmIp } from './vmAddresses.js';
+import { parseArpingReply, parseDhcpLeases, parseDomIfAddr, parseKeptAddresses, parseNeighbours, pickVmIp } from './vmAddresses.js';
 
 // `virsh domifaddr <vm> --source agent` on an Ubuntu guest with two NICs.
 const AGENT = ` Name       MAC address          Protocol     Address
@@ -54,6 +54,29 @@ describe('parseDhcpLeases', () => {
 
   it('finds nothing in an empty table', () => {
     expect(parseDhcpLeases('').size).toBe(0);
+  });
+});
+
+describe('parseKeptAddresses', () => {
+  const xml = (dhcp: string) => `<network><name>virtpilot-1</name>
+  <dns><forwarder addr='1.1.1.1'/><host ip='10.0.1.9'><hostname>printer</hostname></host></dns>
+  <ip address='10.0.1.1' netmask='255.255.255.0'>${dhcp}</ip></network>`;
+
+  it('lists what is kept, by whatever it is kept for', () => {
+    expect(parseKeptAddresses(xml(`<dhcp>
+      <range start='10.0.1.2' end='10.0.1.254'/>
+      <host mac='52:54:00:AA:BB:01' ip='10.0.1.20'/>
+      <host mac='52:54:00:aa:bb:02' name='web' ip='10.0.1.21'>
+        <lease expiry='1' unit='hours'/>
+      </host>
+      <host name='db' ip="10.0.1.22"/>
+    </dhcp>`))).toEqual([{ mac: '52:54:00:aa:bb:01', ip: '10.0.1.20' }, { mac: '52:54:00:aa:bb:02', ip: '10.0.1.21' }, { mac: undefined, ip: '10.0.1.22' }]);
+  });
+
+  it('is empty for a network that keeps none, has no DHCP, or could not be read', () => {
+    expect(parseKeptAddresses(xml("<dhcp><range start='10.0.1.2' end='10.0.1.254'/></dhcp>"))).toEqual([]);
+    expect(parseKeptAddresses(xml(''))).toEqual([]);
+    expect(parseKeptAddresses('')).toEqual([]);
   });
 });
 

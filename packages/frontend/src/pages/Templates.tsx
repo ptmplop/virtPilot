@@ -3,7 +3,7 @@ import { Download, HardDrive, PackageOpen, Pencil, Trash2, Upload, X, FolderInpu
 import { toast } from 'sonner';
 import { useQueryClient } from '@tanstack/react-query';
 import { Layout } from '@/components/layout/Layout';
-import { formatDate, formatBytes, formatDisk } from '@/lib/format';
+import { formatDate, formatDisk } from '@/lib/format';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { Input } from '@/components/ui/Input';
@@ -11,16 +11,17 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { Spinner } from '@/components/ui/Spinner';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
 import { LoadFailed } from '@/components/ui/LoadFailed';
+import { ProgressBar } from '@/components/ui/ProgressBar';
 import { UnavailableNote } from '@/components/UnavailableNote';
 import { api, apiErrorMessage, failureMessage } from '@/lib/api';
 import { sourceKey } from '@/lib/sourceFile';
 import type { Template } from '@/types';
 import {
   useTemplates, useTemplatesUnavailable, useUploadTemplate, useRenameTemplate,
-  useDownloadTemplateFromUrl, useCancelTemplateDownload, useMoveTemplate,
+  useDownloadTemplateFromUrl, useMoveTemplate,
 } from '@/hooks/useTemplates';
-import { useFollowDownload } from '@/hooks/useFollowDownload';
 import { DeleteTemplateDialog } from '@/components/DeleteTemplateDialog';
+import { Downloads } from '@/components/Downloads';
 import { MoveDialog } from '@/components/MoveDialog';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { useSettings, useDismissTemplateSet } from '@/hooks/useSettings';
@@ -29,21 +30,6 @@ import { useLogoStore } from '@/store/logoStore';
 import { useUploadProgressStore, type TemplateBulkState } from '@/store/uploadProgressStore';
 import { TEMPLATE_SET, osSlugFromImage } from '@/data/templateSets';
 import { startTemplateSetDownload, cancelTemplateSetDownload } from '@/lib/templateSetDownloader';
-
-function ProgressBar({ pct, indeterminate = false }: { pct?: number; indeterminate?: boolean }) {
-  return (
-    <div className="relative h-[5px] w-full overflow-hidden rounded-[2px] bg-gauge-track">
-      {indeterminate ? (
-        <div className="absolute inset-y-0 left-0 w-1/3 animate-[vp-progress_1.4s_ease-in-out_infinite] bg-[#4F7CAC] dark:bg-[#86AEDA]" />
-      ) : (
-        <div
-          className="h-full bg-[#4F7CAC] transition-[width] duration-200 dark:bg-[#86AEDA]"
-          style={{ width: `${pct ?? 0}%` }}
-        />
-      )}
-    </div>
-  );
-}
 
 function InlineName({ template }: { template: Template }) {
   const { name } = template;
@@ -226,11 +212,10 @@ export function TemplatesPage() {
   const {
     templateUploadPct: uploadPct,
     templateUploadName: uploadingName,
-    templateActiveJob: activeJob,
     templateUploadAbort: uploadAbort,
     setTemplateUploadPct: setUploadPct,
     setTemplateUploadName: setUploadingName,
-    setTemplateActiveJob: setActiveJob,
+    putDownload,
     setTemplateUploadAbort: setUploadAbort,
   } = useUploadProgressStore();
 
@@ -283,7 +268,6 @@ export function TemplatesPage() {
   const [downloadLogoSlug, setDownloadLogoSlug] = useState<string | null>(null);
   const [downloadStorageDirId, setDownloadStorageDirId] = useState('');
   const downloadFromUrl = useDownloadTemplateFromUrl();
-  const cancelDownload = useCancelTemplateDownload();
   const qc = useQueryClient();
 
   const resetUrlDialog = () => {
@@ -305,13 +289,11 @@ export function TemplatesPage() {
       });
       if (downloadLogoSlug) setTemplateLogo(result.filename, downloadLogoSlug);
       resetUrlDialog();
-      setActiveJob({ jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
+      putDownload('templates', { jobId: result.jobId, job: { filename: result.filename, bytesDownloaded: 0, totalBytes: 0, status: 'downloading' } });
     } catch (err) {
       toast.error(apiErrorMessage(err, 'Failed to start download'), { duration: 12_000 });
     }
   };
-
-  useFollowDownload('templates', activeJob, setActiveJob);
 
   // ── Starter template-set card ────────────────────────────────────────────
   // Bulk-download state lives in the upload-progress store (not local React
@@ -358,11 +340,6 @@ export function TemplatesPage() {
 
   const totalTemplateGb = templates?.reduce((s, t) => s + t.sizeGb, 0) ?? 0;
 
-  const finishing = activeJob?.job.status === 'processing';
-  const downloadPct = activeJob?.job.totalBytes
-    ? Math.round((activeJob.job.bytesDownloaded / activeJob.job.totalBytes) * 100)
-    : undefined;
-
   return (
     <Layout
       title="Templates"
@@ -373,8 +350,8 @@ export function TemplatesPage() {
           <Button variant="secondary" onClick={() => setUrlDialogOpen(true)}>
             <Download size={14} /> From URL
           </Button>
-          <Button onClick={() => fileRef.current?.click()} disabled={uploadTemplate.isPending}>
-            {uploadTemplate.isPending ? <Spinner className="h-3.5 w-3.5" /> : <Upload size={14} />}
+          <Button onClick={() => fileRef.current?.click()} disabled={uploadPct !== null}>
+            {uploadPct !== null ? <Spinner className="h-3.5 w-3.5" /> : <Upload size={14} />}
             Upload template
           </Button>
         </>
@@ -414,35 +391,7 @@ export function TemplatesPage() {
         </div>
       )}
 
-      {/* URL download progress */}
-      {activeJob && (
-        <div className="mb-5 rounded-xl border border-border bg-card px-5 py-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-2 text-xs font-medium text-foreground">
-              <Spinner className="h-3 w-3" />
-              {finishing ? `Checking ${activeJob.job.filename} and putting it in its place` : `Downloading ${activeJob.job.filename}`}
-            </span>
-            {!finishing && (
-              <div className="ml-4 flex shrink-0 items-center gap-3">
-                <span className="font-mono text-xs text-muted-foreground">
-                  {activeJob.job.totalBytes > 0
-                    ? `${formatBytes(activeJob.job.bytesDownloaded)} / ${formatBytes(activeJob.job.totalBytes)}`
-                    : formatBytes(activeJob.job.bytesDownloaded)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => cancelDownload.mutate(activeJob.jobId)}
-                  title="Cancel download"
-                  className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            )}
-          </div>
-          <ProgressBar pct={downloadPct} indeterminate={finishing || downloadPct === undefined} />
-        </div>
-      )}
+      <Downloads what="templates" />
 
       {/* Template list */}
       <UnavailableNote reasons={unavailable} />

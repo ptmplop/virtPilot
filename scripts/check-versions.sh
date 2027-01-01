@@ -34,7 +34,7 @@ grep -qE "version: '${backend}'" "$notes" \
 
 # The newest CHANGELOG heading should be the version we are shipping, so a
 # stale top entry can't slip through while the four above all agree.
-newest=$(grep -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | head -1 | tr -d '#[] ')
+newest=$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '#[] ')
 [[ "$newest" == "$backend" ]] \
   || note "newest CHANGELOG entry is ${newest}, expected ${backend}"
 

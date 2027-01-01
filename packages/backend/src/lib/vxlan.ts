@@ -72,6 +72,14 @@ export function vxlanBridgeName(vni: number): string {
   return `vpbr${vni}`;
 }
 
+/**
+ * What `ip link` then says of the device, for whoever finds it there, and where its port is read from again:
+ * `ip` can't be asked for a VXLAN's details (readVxlanLinks in services/vxlanService.ts).
+ */
+export function vxlanAlias(vni: number, port: number): string {
+  return `VirtPilot: VXLAN ${vni}, UDP port ${port}`;
+}
+
 /** A whole number, as a number or as text from a form. NaN for anything else: `true` is not 1 here. */
 function wholeNumber(raw: unknown): number {
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\s*\d+\s*$/.test(raw) ? Number(raw) : NaN;
@@ -225,8 +233,10 @@ export function tunnelsListening(tunnels: readonly VxlanTunnel[]): VxlanTunnel[]
 
 export interface VxlanLink {
   name: string;
-  vni: number;
-  port: number;
+  /** From the alias, or else the name, for one of ours. Null for anybody else's. */
+  vni: number | null;
+  /** From the alias. Null for one that has none, as it was made before 2.18.4, or by somebody else. */
+  port: number | null;
   mtu: number;
   master?: string;
   up: boolean;
@@ -234,24 +244,22 @@ export interface VxlanLink {
   txBytes: number;
 }
 
-/** `ip -d -s -j link show type vxlan`. Unreadable output reads as no devices. */
+/** `ip -s -j link show type vxlan`, where devices of another kind can be empty entries. Throws for what isn't JSON. */
 export function parseVxlanLinks(json: string): VxlanLink[] {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(json || '[]');
-  } catch {
-    return [];
-  }
+  const raw: unknown = JSON.parse(json.trim() || '[]');
   if (!Array.isArray(raw)) return [];
   const links: VxlanLink[] = [];
   for (const entry of raw as Array<Record<string, unknown>>) {
-    const info = (entry.linkinfo as { info_data?: { id?: unknown; port?: unknown } } | undefined)?.info_data;
-    if (typeof entry.ifname !== 'string' || typeof info?.id !== 'number') continue;
+    if (typeof entry?.ifname !== 'string') continue;
+    const named = /^vpx(\d+)$/.exec(entry.ifname)?.[1];
+    const alias = named === undefined ? null : /^VirtPilot: VXLAN (\d+), UDP port (\d+)$/.exec(String(entry.ifalias ?? ''));
+    const vni = alias?.[1] ?? named;
+    const port = alias?.[2];
     const stats = entry.stats64 as { rx?: { bytes?: number }; tx?: { bytes?: number } } | undefined;
     links.push({
       name: entry.ifname,
-      vni: info.id,
-      port: typeof info.port === 'number' ? info.port : VXLAN_DEFAULT_PORT,
+      vni: vni === undefined ? null : Number(vni),
+      port: port === undefined ? null : Number(port),
       mtu: typeof entry.mtu === 'number' ? entry.mtu : 0,
       master: typeof entry.master === 'string' ? entry.master : undefined,
       up: Array.isArray(entry.flags) && entry.flags.includes('UP'),
@@ -260,6 +268,17 @@ export function parseVxlanLinks(json: string): VxlanLink[] {
     });
   }
   return links;
+}
+
+/** The ID and the port in `ip -d -j link show dev <device>`, or null if it doesn't say. */
+export function parseVxlanDetails(json: string): { vni: number; port: number } | null {
+  try {
+    const [entry] = JSON.parse(json) as Array<{ linkinfo?: { info_data?: { id?: unknown; port?: unknown } } }>;
+    const { id, port } = entry?.linkinfo?.info_data ?? {};
+    return typeof id === 'number' && typeof port === 'number' ? { vni: id, port } : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface FdbView {
@@ -317,7 +336,7 @@ export interface TunnelStep {
 }
 
 export interface TunnelPlan {
-  /** Someone else's device has this name: touch nothing and say so. */
+  /** The device of this name is another one: touch nothing and say so. */
   conflict?: string;
   steps: TunnelStep[];
 }
@@ -339,9 +358,9 @@ const fdb = (verb: 'append' | 'del', device: string, peer: string): TunnelStep =
  */
 export function planTunnel(want: TunnelWanted, have: VxlanLink | undefined, havePeers: readonly string[]): TunnelPlan {
   const device = vxlanDeviceName(want.vni);
-  if (have && (have.vni !== want.vni || have.port !== want.port)) {
+  if (have && have.port !== null && (have.vni !== want.vni || have.port !== want.port)) {
     return {
-      conflict: `Interface ${device} on this host is VXLAN ID ${have.vni} on port ${have.port}, not ID ${want.vni} on port ${want.port}. Remove it (ip link delete ${device}) and VirtPilot will put the right one back.`,
+      conflict: `Interface ${device} on this host is VXLAN ID ${have.vni} on UDP port ${have.port}, not ID ${want.vni} on port ${want.port}. Remove it (ip link delete ${device}) and VirtPilot will put the right one back.`,
       steps: [],
     };
   }
@@ -350,7 +369,10 @@ export function planTunnel(want: TunnelWanted, have: VxlanLink | undefined, have
   const steps: TunnelStep[] = [];
 
   if (have?.up && !shouldBeUp) steps.push(ip('link', 'set', device, 'down'));
-  if (!have) steps.push(ip('link', 'add', device, 'type', 'vxlan', 'id', String(want.vni), 'dstport', String(want.port)));
+  if (!have) {
+    steps.push(ip('link', 'add', device, 'type', 'vxlan', 'id', String(want.vni), 'dstport', String(want.port)));
+    steps.push(ip('link', 'set', device, 'alias', vxlanAlias(want.vni, want.port)));
+  }
   if (!have || have.mtu !== want.mtu) steps.push(ip('link', 'set', device, 'mtu', String(want.mtu)));
   if (want.bridge && have?.master !== want.bridge) steps.push(ip('link', 'set', device, 'master', want.bridge));
 

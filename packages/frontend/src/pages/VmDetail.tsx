@@ -42,7 +42,7 @@ import { VmDevicesTab } from '@/components/devices/VmDevicesTab';
 import { RowAction } from '@/components/ui/RowAction';
 import { apiErrorMessage } from '@/lib/api';
 import { LoadFailed } from '@/components/ui/LoadFailed';
-import { useVmPortForwards, useCreatePortForward, useDeletePortForward, useSetForwardSourceNat, useReserveIp } from '@/hooks/usePortForwards';
+import { useVmPortForwards, useCreatePortForward, useDeletePortForward, useSetForwardSourceNat, useReserveIp, useUnlockIp } from '@/hooks/usePortForwards';
 import { useIsos, useIsosUnavailable } from '@/hooks/useIsos';
 import { useNetworks, useNetwork } from '@/hooks/useNetworks';
 import { NicConfigHelp } from '@/components/networks/NicConfigHelp';
@@ -1006,8 +1006,8 @@ function DisksTab({
     }
   };
 
-  // sdb cdrom with an ISO mounted — eligible for boot-once
-  const isoSlot = disks.find((d) => d.target === 'sdb' && d.type === 'cdrom' && d.source);
+  // A CD drive with an ISO in it: eligible for boot-once.
+  const isoSlot = disks.find((d) => d.type === 'cdrom' && isListedDisk(d));
 
   return (
     <div className="space-y-6">
@@ -2009,8 +2009,21 @@ function IpCell({
   const displayIp = staticMetaIp ?? liveIp ?? reservation?.ip;
   const isReserved = !!reservation;
   const canReserve = networkType === 'nat' && !!networkId && !!liveIp && !isReserved && !nic.onlyIn;
+  // A port forward needs its address to stay, and gives it back by itself.
+  const { data: forwards } = useVmPortForwards(vmUuid);
+  const canUnlock = isReserved && !!forwards && !forwards.some((f) => f.mac === nic.mac);
 
   const reserveIp = useReserveIp(networkId ?? '', vmUuid);
+  const unlockIp = useUnlockIp(vmUuid);
+
+  const handleUnlock = async () => {
+    try {
+      await unlockIp.mutateAsync(nic.mac);
+      toast.success('IP unlocked - the VM may get another address when it next starts');
+    } catch (err: unknown) {
+      toast.error(apiErrorMessage(err, 'Failed to unlock IP'), { duration: 10_000 });
+    }
+  };
 
   const handleReserve = async () => {
     try {
@@ -2051,6 +2064,18 @@ function IpCell({
             className="-my-1 rounded-md px-1.5 py-1 text-[12px] font-medium text-primary transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
           >
             {reserveIp.isPending ? 'Reserving…' : 'Lock IP'}
+          </button>
+        </Tooltip>
+      )}
+      {canUnlock && (
+        <Tooltip label="Let the network give this VM another address">
+          <button
+            type="button"
+            onClick={handleUnlock}
+            disabled={unlockIp.isPending}
+            className="-my-1 rounded-md px-1.5 py-1 text-[12px] font-medium text-primary transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {unlockIp.isPending ? 'Unlocking…' : 'Unlock'}
           </button>
         </Tooltip>
       )}

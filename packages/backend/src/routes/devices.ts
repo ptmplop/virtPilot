@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { VERSION } from '../config.js';
 import * as deviceService from '../services/deviceService.js';
-import { getHostFacts } from '../services/hostScan.js';
+import { getHostFacts, readKernelLog } from '../services/hostScan.js';
 import * as logService from '../services/logService.js';
 import { formatTrace, type TraceEntry } from '../services/traceService.js';
 import { buildPassthroughReport } from '../lib/passthroughReport.js';
@@ -25,8 +25,8 @@ devicesRouter.get('/', async (req, res) => {
 // the host's addresses and the VMs' names left out.
 devicesRouter.get('/report', async (_req, res) => {
   try {
-    const [inventory, facts] = await Promise.all([deviceService.getDeviceInventory(true), getHostFacts()]);
-    res.type('text/plain').send(buildPassthroughReport(inventory, facts, VERSION));
+    const [inventory, facts, journal] = await Promise.all([deviceService.getDeviceInventory(true), getHostFacts(), readKernelLog()]);
+    res.type('text/plain').send(buildPassthroughReport(inventory, { ...facts, journal }, VERSION));
   } catch (err) {
     sendFailure(res, err);
   }

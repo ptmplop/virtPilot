@@ -26,6 +26,12 @@ describe('buildDomainXml', () => {
     expect(xml).toContain('<domain type="qemu">');
   });
 
+  // cloud-init gives the NICs their names, and some guests are quicker. `withNoBootAddress` has the details.
+  it("has the guest's boot image let go of its address, unless it is installed from an ISO", () => {
+    expect(buildDomainXml(base).match(/network\.zzzz-virtpilot=/g)).toHaveLength(1);
+    expect(buildDomainXml({ ...base, cloudInitIsoPath: undefined, installIsoPath: '/iso/a.iso' })).not.toMatch(/sysinfo|smbios/);
+  });
+
   // 2.6.0: nicModel reached the generated XML unescaped, so a crafted value
   // could close the attribute and append devices — an extra <disk> pointing at
   // a host block device, say — into a domain that virsh define then persisted.
@@ -40,8 +46,8 @@ describe('buildDomainXml', () => {
     });
     expect(xml).not.toContain('<source dev="/dev/sda"/>');
     expect(xml).toContain('&quot;');
-    // Exactly the disks the builder is supposed to emit: one disk, two cdroms.
-    expect(xml.match(/<disk /g)).toHaveLength(3);
+    // Exactly the disks the builder is supposed to emit: one disk, the seed on two buses, and an empty drive.
+    expect(xml.match(/<disk /g)).toHaveLength(4);
   });
 
   it('escapes a bridge name and a disk path containing XML metacharacters', () => {
@@ -76,6 +82,17 @@ describe('buildDomainXml', () => {
     });
     expect(xml).toContain('<source file="/var/lib/virtpilot/isos/qa.iso"/>');
     expect(xml).toContain('<boot dev="cdrom"/>');
+    expect(xml).not.toContain('scsi');
+  });
+
+  it('has its seed on SATA and on virtio-scsi, as not every guest sees the same one in time', () => {
+    const xml = buildDomainXml(base);
+    const drives = [...xml.matchAll(/<disk type="file" device="cdrom">([\s\S]*?)<\/disk>/g)].map((drive) => drive[1]!);
+    expect(drives.map((drive) => [drive.match(/<target (.*)\/>/)![1], drive.includes(base.cloudInitIsoPath)])).toEqual([
+      ['dev="sda" bus="sata"', true], ['dev="sdb" bus="sata"', false], ['dev="sdc" bus="scsi"', true],
+    ]);
+    // Without a model, libvirt takes one that few guests have a driver for.
+    expect(xml).toContain('<controller type="scsi" index="0" model="virtio-scsi"/>');
   });
 
   it('includes the guest-agent channel every VM relies on', () => {
