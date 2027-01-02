@@ -26,6 +26,7 @@
 import { toast } from 'sonner';
 import { api, apiErrorMessage } from '@/lib/api';
 import { queryClient } from '@/main';
+import { UNTIL_CLOSED } from '@/lib/toasts';
 import { TEMPLATE_SET, type TemplateSetItem } from '@/data/templateSets';
 import { useUploadProgressStore } from '@/store/uploadProgressStore';
 import { useLogoStore } from '@/store/logoStore';
@@ -186,9 +187,9 @@ async function runOrchestrator(): Promise<void> {
       ? `Starter set failed: ${failed} download${failed === 1 ? '' : 's'} failed`
       : `Starter set partial: ${succeeded} done, ${failed} failed`;
     if (succeeded === 0) {
-      toast.error(headline, { description, duration: Infinity });
+      toast.error(headline, { description, ...UNTIL_CLOSED });
     } else {
-      toast.warning(headline, { description, duration: Infinity });
+      toast.warning(headline, { description, ...UNTIL_CLOSED });
     }
   }
 }

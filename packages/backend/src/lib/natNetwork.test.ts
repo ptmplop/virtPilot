@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { natNetworkXml, parseDnsServers, parseHostRoutes, parseNetworkTitle, rangesOf, routeInTheWay, withClientIdsIgnored } from './natNetwork.js';
+import { asksByMachineId, goesByNics, natNetworkXml, parseDnsServers, parseHostRoutes, parseNetworkTitle, rangesOf, routeInTheWay, withClientIdsIgnored } from './natNetwork.js';
 
 const base = { libvirtName: 'virtpilot-1a2b3c4d', bridge: 'vp1', gateway: '10.0.2.1', prefix: 24, start: '10.0.2.2', end: '10.0.2.254', dns: [], ignoreClientIds: true };
 
@@ -59,6 +59,29 @@ describe('withClientIdsIgnored', () => {
     expect(next).toContain("value='dhcp-ignore-clid'");
     expect(next.match(/xmlns:dnsmasq/g)).toHaveLength(1);
     expect(next.match(/<dnsmasq:options>/g)).toHaveLength(1);
+  });
+});
+
+describe('goesByNics', () => {
+  it('is so for what is made now, and for what was brought up to date and started again', () => {
+    const before = natNetworkXml({ ...base, ignoreClientIds: false });
+    expect(goesByNics(natNetworkXml(base))).toBe(true);
+    expect(goesByNics(before)).toBe(false);
+    expect(goesByNics(withClientIdsIgnored(before)!)).toBe(true);
+  });
+});
+
+describe('asksByMachineId', () => {
+  it('is so for a guest that gets no seed of ours', () => {
+    expect(asksByMachineId(null)).toBe(true);
+    expect(asksByMachineId({ username: '' })).toBe(true);
+    expect(asksByMachineId({ username: 'ubuntu', sourceTemplateFilename: 'ubuntu-24.04.img' })).toBe(false);
+    expect(asksByMachineId({ username: 'ubuntu' })).toBe(false);
+  });
+
+  it('is so for Arch, seed or not', () => {
+    for (const file of ['arch-latest.qcow2', 'Arch-Linux-x86_64-cloudimg.qcow2', 'archlinux.qcow2']) expect(asksByMachineId({ username: 'arch', sourceTemplateFilename: file })).toBe(true);
+    expect(asksByMachineId({ username: 'me', sourceTemplateFilename: 'archive.qcow2' })).toBe(false);
   });
 });
 

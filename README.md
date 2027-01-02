@@ -233,6 +233,9 @@ Only `libvirt-backup` can produce incrementals. With the QEMU guest agent in the
   definition: new UUID, new MAC addresses, a fresh IP where the original held a
   static one, its own NVRAM, and a regenerated cloud-init seed so the guest
   boots under the new name. Works even if the original VM has been deleted.
+  A guest that was installed by hand, from an ISO for example, has no seed: it
+  keeps its name, login and machine ID, and the result says what to do before
+  it runs beside the original.
 
 Both flatten any incremental chain, so the restored VM gets one standalone image.
 

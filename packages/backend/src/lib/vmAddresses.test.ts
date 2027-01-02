@@ -52,6 +52,23 @@ describe('parseDhcpLeases', () => {
     expect(leases.size).toBe(2);
   });
 
+  it('goes by the lease that lasts longer where a guest has two, whichever comes first', () => {
+    const now = ' 2027-01-01 20:50:32   52:54:00:52:d9:e6   ipv4       10.0.1.180/24   web             ff:56:50:4d:98:00:02:00:00:ab:11:87:4d:fe:96:96:0c:21:39';
+    const before = ' 2027-01-01 20:50:12   52:54:00:52:d9:e6   ipv4       10.0.1.37/24    -               ff:56:50:4d:98:00:02:00:00:ab:11:7a:f2:f7:e5:ae:a9:62:c2';
+    expect(parseDhcpLeases([now, before].join('\n'))).toEqual(new Map([['52:54:00:52:d9:e6', '10.0.1.180']]));
+    expect(parseDhcpLeases([before, now].join('\n'))).toEqual(new Map([['52:54:00:52:d9:e6', '10.0.1.180']]));
+  });
+
+  it('takes the last of several that never run out, and one that does before them', () => {
+    // Measured: libvirt lists leases without an end as from 1970 in local time, the newest last.
+    const row = (expiry: string, ip: string) => ` ${expiry}   52:54:00:52:d9:e6   ipv4       ${ip}/24   web   ff:56:50:4d:98`;
+    const older = row('1970-01-01 00:00:00', '10.77.0.20');
+    const newer = row('1970-01-01 00:00:00', '10.77.0.10');
+    expect(parseDhcpLeases([older, newer].join('\n'))).toEqual(new Map([['52:54:00:52:d9:e6', '10.77.0.10']]));
+    const ends = row('2027-01-01 20:50:32', '10.77.0.30');
+    expect(parseDhcpLeases([older, ends, newer].join('\n'))).toEqual(new Map([['52:54:00:52:d9:e6', '10.77.0.30']]));
+  });
+
   it('finds nothing in an empty table', () => {
     expect(parseDhcpLeases('').size).toBe(0);
   });

@@ -8,9 +8,10 @@ import { randomUUID } from 'crypto';
 import type { Vm, VmStatus } from '../types.js';
 import type { TraceEntry } from './traceService.js';
 import { virsh as safeVirsh, virshBatch } from './safeExec.js';
-import { otherTargets, parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
+import { otherTargets, parseDomainDisks, volumeAt, type DomainDisk } from '../lib/domainDisks.js';
 import { conflict, notFound } from '../lib/httpError.js';
 import { validateVmName } from '../lib/validate.js';
+import { isBatchWord } from '../lib/virshBatch.js';
 
 // Every function here takes a VM's name or its UUID, as virsh does: the pattern for a name
 // allows a UUID too.
@@ -188,6 +189,31 @@ export async function changeDefinition(nameOrId: string, change: (xml: string) =
 /** A VM's disks and drives, as it has them now or as it will at its next start. Throws if libvirt can't say. */
 export async function readVmDisks(nameOrId: string, which: 'now' | 'saved' = 'now'): Promise<DomainDisk[]> {
   return parseDomainDisks(await virsh(['dumpxml', validateVmName(nameOrId), ...(which === 'saved' ? ['--inactive'] : [])]));
+}
+
+/** What every VM here starts with next, or every other than `but`, as libvirt wrote it, where it can say. */
+export async function savedDefinitions(but?: string): Promise<string[]> {
+  const answers = await virshBatch((await listDomains()).filter(({ id }) => id !== but).map(({ id }) => ['dumpxml', id, '--inactive']));
+  return answers.flatMap((xml) => xml ?? []);
+}
+
+/** How virsh wants a volume in one of libvirt's storage pools named, for one that a disk is given by as `pool/volume`. */
+export function volumeArgs(source: string): string[] {
+  const [pool, ...volume] = source.split('/');
+  return [volume.join('/'), '--pool', pool];
+}
+
+/**
+ * VMs' disks, those given by a pool and a volume by the path that has: another VM can have the same one by
+ * that. What libvirt can't find, as in a pool that isn't started, stays as it is.
+ */
+export async function byPath(vms: readonly DomainDisk[][]): Promise<DomainDisk[][]> {
+  const volumes = [...new Set(vms.flat().filter((disk) => disk.sourceType === 'volume').map((disk) => disk.source))];
+  const plain = volumes.filter((volume) => volumeArgs(volume).every(isBatchWord));
+  const answers = await virshBatch(plain.map((volume) => ['vol-path', ...volumeArgs(volume)]));
+  const paths = new Map(plain.map((volume, i) => [volume, answers[i]]));
+  for (const volume of volumes.filter((v) => !paths.has(v))) paths.set(volume, await virsh(['vol-path', ...volumeArgs(volume)]).catch(() => null));
+  return vms.map((disks) => disks.map((disk) => (disk.sourceType === 'volume' ? volumeAt(disk, paths.get(disk.source)?.trim() ?? '') : disk)));
 }
 
 export interface Definitions {

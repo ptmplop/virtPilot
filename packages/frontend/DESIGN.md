@@ -153,6 +153,8 @@ ring is the left square of a 90:26 box, because the collapsed sidebar crops to i
 - **The dashboard reads in one order**: the status band; the Host and Virtual machines panels (their
   feet share rules); Host metrics; then one Updates panel — VirtPilot's own row, then the host's
   packages. A fact the band states (acceleration, the version's state) is not repeated beside it.
+- **A toast goes by itself**, after 3.5 seconds, or some 10 to 15 for a failure. One that leaves somebody something to do
+  (a command to run, a file to delete) stays until it is closed, with a button for that: `UNTIL_CLOSED` in `lib/toasts.ts`.
 - **A VM's page is its instrument**: its OS mark beside the name, live readings on the Overview while it
   runs (the allocation as sub-lines; the allocation itself once stopped), and every power state has a
   control (Force off for paused or crashed).

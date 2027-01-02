@@ -844,8 +844,8 @@ async function takeBackup(vm: VmBasics, id: string, opts: CreateBackupOptions): 
     const definitions = await readDefinitions(vmUuid);
     const { live } = definitions;
     await openDisks(definitions.saved, trace);
-    const { images, rest, notes: without } = planCopy(definitions, 'this backup');
-    if (images.length === 0) throw conflict("None of this VM's disks is kept in an image file, so there is nothing to back up.");
+    const { images, rest, notes: without, none } = planCopy(definitions, 'this backup');
+    if (images.length === 0) throw conflict(none);
     notes.push(...without);
     const names = await copyNames(vmUuid, images);
     // What a restore builds a VM from is the definition this one starts with next.

@@ -6,7 +6,6 @@ import { Router, type Request, type RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
 import path from 'path';
 import { config } from '../config.js';
-import { isImage } from '../lib/domainDisks.js';
 import { badRequest, conflict, failureForLog, failureOf, notFound, sendFailure } from '../lib/httpError.js';
 import { HOSTDEV_KEY_RE } from '../lib/hostdevXml.js';
 import { validateMac, validateNicModel, validatePositiveInt, validateRate, validateVmName, validateVmUuid } from '../lib/validate.js';
@@ -224,22 +223,27 @@ vmsRouter.put('/:uuid/rename', does('vm.rename', async (uuid, req) => {
 
 // `deleteStorage=false` keeps its disks. `forget=true` deletes a VM whose storage can't be reached,
 // and with it the record of what is there: for a volume that is never coming back.
-vmsRouter.delete('/:uuid', does('vm.delete', (uuid, req) => whileHolding(uuid, 'it is being deleted', HOLD_EVERYTHING, async () => {
+vmsRouter.delete('/:uuid', does('vm.delete', (uuid, req, trace) => whileHolding(uuid, 'it is being deleted', HOLD_EVERYTHING, async () => {
   const deleteStorage = req.query.deleteStorage !== 'false';
   const forget = req.query.forget === 'true';
   await needVm(uuid);
+  const elsewhere = deleteStorage ? await vmDiskFiles.disksElsewhere(uuid) : [];
   if (deleteStorage) {
     if (!forget) await storageService.assertVmDisksReachable(uuid);
-    await vmDiskFiles.assertDisksFree(uuid, (await readVmDisks(uuid, 'saved')).filter(isImage).map((disk) => disk.source));
+    await vmDiskFiles.assertDisksFree(uuid);
   }
 
-  const output = await vmService.deleteVm(uuid, deleteStorage);
+  await vmService.deleteVm(uuid, { keepDisks: !deleteStorage }, trace);
   // It is gone from here on. What was kept for it goes too, each on its own: one that fails must
   // not leave the rest, such as firewall rules on an address the next VM is given.
   const problems: string[] = [];
+  const left: string[] = [];
   if (deleteStorage) {
-    const left = await storageService.deleteVmDir(uuid, { forget }).then((result) => result.left, (err: unknown) => [failureOf(err).error]);
-    if (left.length > 0) problems.push(`Some of its files could not be deleted. ${left.join(' ')}`);
+    const inFolders = await storageService.deleteVmDir(uuid, { forget }).then((result) => result.left, (err: unknown) => [failureOf(err).error]);
+    const others = await vmDiskFiles.deleteElsewhere(elsewhere, trace);
+    const undeleted = [...inFolders, ...others.failed];
+    if (undeleted.length > 0) problems.push(`Some of its files could not be deleted. ${undeleted.join(' ')}`);
+    left.push(...others.left);
   }
   const cleanUp: Array<readonly [string, () => unknown]> = [
     ['Its cloud-init files', () => deleteCloudInitArtifacts(uuid)],
@@ -261,9 +265,9 @@ vmsRouter.delete('/:uuid', does('vm.delete', (uuid, req) => whileHolding(uuid, '
     }
   }
   return {
-    output: [output, ...problems].filter(Boolean).join('\n\n'),
+    output: [...problems, ...left].join('\n\n'),
     incomplete: problems.length > 0,
-    answer: problems.length > 0 ? { warning: `The VM is deleted. ${problems.join(' ')}` } : {},
+    answer: problems.length + left.length > 0 ? { warning: `The VM is deleted. ${[...problems, ...left].join(' ')}` } : {},
   };
 })));
 

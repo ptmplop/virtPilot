@@ -404,6 +404,14 @@ if [[ -f "${UNIT_FILE}" ]] && grep -q '^RestrictSUIDSGID=' "${UNIT_FILE}"; then
   sed -i '/^RestrictSUIDSGID=/d' "${UNIT_FILE}"
   UNIT_CHANGED=true
 fi
+# 2.18.0 brought VirtPilot 64 threads for files that don't answer, and glibc gives each a store of
+# memory of its own, which keeps what it has been given: 16 MB for every password that was checked in
+# it, a gigabyte after some 64 sign-ins. Since 2.18.5 they share two (see the unit in install.sh).
+if [[ -f "${UNIT_FILE}" ]] && ! grep -q 'MALLOC_ARENA_MAX' "${UNIT_FILE}"; then
+  info "Limiting the memory that VirtPilot holds on to"
+  sed -i '/^\[Service\]/a Environment=MALLOC_ARENA_MAX=2' "${UNIT_FILE}"
+  UNIT_CHANGED=true
+fi
 if [[ "${UNIT_CHANGED}" == true ]]; then
   systemctl daemon-reload
   log "Unit file healed"

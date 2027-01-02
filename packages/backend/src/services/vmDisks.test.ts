@@ -74,7 +74,7 @@ describe('pauseInWords', () => {
 describe('planCopy', () => {
   it('takes every image and leaves out the drives without a word', () => {
     expect(planCopy({ live: true, now: [vda, cd('sda', '/seed.iso'), vdb], saved: [vda, cd('sda', '/seed.iso'), vdb], others: [] }, 'the clone'))
-      .toEqual({ images: [vda, vdb], rest: ['sda'], notes: [] });
+      .toMatchObject({ images: [vda, vdb], rest: ['sda'], notes: [] });
   });
 
   it('says which disks can\'t come, and names every one of them for libvirt, which would copy them otherwise', () => {
@@ -82,7 +82,13 @@ describe('planCopy', () => {
     const plan = planCopy({ live: false, now: [], saved: [vda, lun], others: ['sdz'] }, 'this backup');
     expect(plan.images).toEqual([vda]);
     expect(plan.rest).toEqual(['vdc', 'sdz']);
-    expect(plan.notes).toEqual(['vdc and sdz are not in this backup, as they are not image files.']);
+    expect(plan.notes).toEqual(['vdc (the device /dev/vg0/data) and sdz are not in this backup: VirtPilot copies only disks that a VM has as image files.']);
+  });
+
+  it('says what there is where there is nothing to copy', () => {
+    const volume = disk('vda', 'default/web.qcow2', { sourceType: 'volume' });
+    expect(planCopy({ live: false, now: [], saved: [volume], others: [] }, 'the clone').none).toBe('VirtPilot copies only disks that a VM has as image files, and this one has vda (a volume in the storage pool default).');
+    expect(planCopy({ live: false, now: [], saved: [cd('sda', '/seed.iso')], others: [] }, 'the clone').none).toMatch(/and this one has none\.$/);
   });
 
   it('leaves out a disk that a running VM has in only one of its definitions', () => {

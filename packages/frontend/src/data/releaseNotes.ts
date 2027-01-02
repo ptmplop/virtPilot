@@ -13,6 +13,21 @@ export interface ReleaseEntry {
 
 export const releaseNotes: ReleaseEntry[] = [
   {
+    version: '2.18.5',
+    date: '2027-01-02',
+    changes: [
+      { type: 'fixed', text: 'Signing in no longer costs VirtPilot memory that it never gives back. Since 2.18.0 each sign-in could leave it with another 16 MB, up to a gigabyte on a large host, and its pages got slower with it. Everything new is under 2.18.0, and most of the fixes since are under 2.18.4.' },
+      { type: 'fixed', text: 'Deleting a VM no longer takes a disk that another VM needs, where the disk was given by storage pool and volume, as Terraform does it. It stays, and the answer names it and the VM that needs it.' },
+      { type: 'fixed', text: "A clone of a VM that was installed from an ISO, or made with another tool, says so when it can end up at its source's address, with the command that gives it an ID of its own. Where a DHCP server goes by the machine ID, both got one address and the source lost its connection." },
+      { type: 'fixed', text: 'A VM that was installed anew shows the address it has. For up to an hour it can have two DHCP leases, and VirtPilot went by the older one, for Lock IP and port forwards too.' },
+      { type: 'fixed', text: 'Deleting a VM with its storage is done in full when libvirt can\'t delete one of its disks. VirtPilot said that it had failed, with the VM gone, and its port forwards, firewall rules, locked address and backup schedule stayed. A disk that is still there is named now, with the reason.' },
+      { type: 'fixed', text: 'A copy of a VM that another tool gave a named tap device, a fixed port, a vsock number or a serial log starts beside its source now, and says what it goes without.' },
+      { type: 'fixed', text: "A share that the host mounts when it is used isn't said to be away any more when the host took it off a moment after VirtPilot had looked at it." },
+      { type: 'fixed', text: "A VM's Live charts start over when its page is opened again after a while. They went on from the last visit, with a line drawn across the time between." },
+      { type: 'changed', text: 'A message that leaves you something to do, after a clone, a restore or a deletion, stays until you close it.' },
+    ],
+  },
+  {
     version: '2.18.4',
     date: '2027-01-01',
     changes: [

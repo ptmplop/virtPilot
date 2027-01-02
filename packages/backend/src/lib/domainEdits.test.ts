@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { orderForOnce, withNoBootAddress, withBootOrder, withDiskSource, withEmptyDrive, withNoneEmptyOnUsb, withoutDiscs } from './domainEdits.js';
+import { orderForOnce, withNoBootAddress, withBootOrder, withDiskSource, withEmptyDrive, withNoneEmptyOnUsb, withNvramAt, withoutDiscs, withoutClaims } from './domainEdits.js';
 import { parseDomainDisks } from './domainDisks.js';
 
 const VM = `<domain type='kvm'>
@@ -57,6 +57,25 @@ describe('withDiskSource', () => {
 
   it('changes nothing for a disk the VM does not have', () => {
     expect(withDiskSource(VM, 'vdz', '/x.qcow2')).toBe(VM);
+  });
+});
+
+describe('withNvramAt', () => {
+  const at = (nvram: string) => withNvramAt(`<os>${nvram}</os>`, '/vms/R&D/$1.fd');
+
+  it('changes the file, and keeps what it was made from', () => {
+    expect(at('<nvram>/vms/a.fd</nvram>')).toBe('<os><nvram>/vms/R&amp;D/$1.fd</nvram></os>');
+    expect(at("<nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd' format='raw'>/vms/a.fd</nvram>")).toBe("<os><nvram template='/usr/share/OVMF/OVMF_VARS_4M.fd' format='raw'>/vms/R&amp;D/$1.fd</nvram></os>");
+  });
+
+  it('puts one in a file that the source has given in the other form, or on a device, which two VMs can\'t share', () => {
+    expect(at("<nvram template='/v.fd' type='file'>\n      <source file='/vms/a.fd'/>\n    </nvram>")).toBe("<os><nvram template='/v.fd'>/vms/R&amp;D/$1.fd</nvram></os>");
+    expect(at("<nvram type='block'>\n      <source dev='/dev/vg/a_vars'/>\n    </nvram>")).toBe('<os><nvram>/vms/R&amp;D/$1.fd</nvram></os>');
+  });
+
+  it('leaves one alone that libvirt has yet to give a file, and a VM with a BIOS', () => {
+    expect(at("<nvram template='/v.fd'/>")).toBe("<os><nvram template='/v.fd'/></os>");
+    expect(at("<type arch='x86_64'>hvm</type>")).toBe("<os><type arch='x86_64'>hvm</type></os>");
   });
 });
 
@@ -195,5 +214,90 @@ describe('withNoBootAddress', () => {
     for (const vm of [VM.replace('  </os>', "    <smbios mode='host'/>\n  </os>"), withTables('', SERIAL), withTables("    <smbios mode='emulate'/>\n", SERIAL)]) {
       expect(withNoBootAddress(vm)).toBe(vm);
     }
+  });
+});
+
+describe('withoutClaims', () => {
+  const NEW = '9b3db5ff-2c6c-4588-9256-64fe25654997';
+  const vm = (devices: string, top = '') => `<domain type='kvm'>\n  <name>a</name>\n${top}  <devices>\n${devices}\n  </devices>\n</domain>`;
+  const on = (devices: string, top = '') => {
+    const { xml, taps, ports } = withoutClaims(vm(devices, top), NEW);
+    return { xml, taps, ports };
+  };
+
+  it('leaves a tap device its source has named, and says which', () => {
+    const nic = (target: string, type = 'bridge') => `    <interface type='${type}'>\n      <source bridge='br0'/>\n      ${target}\n      <model type='virtio'/>\n    </interface>`;
+    const copy = on([nic("<target dev='web0'/>"), nic("<target dev='vnet3'/>"), nic("<target dev='macvtap0'/>", 'direct'), nic("<target dev='mine' managed='no'/>", 'ethernet')].join('\n'));
+    expect(copy.taps).toEqual(['web0']);
+    expect(copy.xml.match(/<target\b[^>]*>/g)).toEqual(["<target dev='mine' managed='no'/>"]);
+    // A disk's target is its name in the guest.
+    const disk = "    <disk type='file' device='disk'>\n      <source file='/a'/>\n      <target dev='vda' bus='virtio'/>\n    </disk>";
+    expect(on(disk)).toEqual({ xml: expect.stringContaining(disk), taps: [], ports: [] });
+  });
+
+  it('gives a serial port that listens, or is written to a file, a pty, and its console with it', () => {
+    const port = (kind: string, source: string, type: string) => `    <${kind} type='${type}'>\n      ${source}\n      <target type='serial' port='0'/>\n    </${kind}>`;
+    for (const [type, source, name] of [
+      ['tcp', "<source mode='bind' host='127.0.0.1' service='4555' tls='no'/>\n      <protocol type='telnet'/>", '127.0.0.1:4555'],
+      ['udp', "<source mode='bind' host='127.0.0.1' service='4555'/>\n      <source mode='connect' host='10.0.0.1' service='4556'/>", '127.0.0.1:4555'],
+      ['unix', "<source mode='bind' path='/run/a&amp;b.sock'/>", '/run/a&b.sock'],
+      ['unix', "<source mode='bind' path='/run/a.sock'>\n        <seclabel model='dac' relabel='no'/>\n      </source>", '/run/a.sock'],
+      ['file', "<source path='/var/log/a.log'/>", '/var/log/a.log'],
+      ['dev', "<source path='/dev/ttyS0'/>", '/dev/ttyS0'],
+    ]) {
+      const copy = on(['serial', 'console'].map((kind) => port(kind, source, type)).join('\n'));
+      expect(copy.ports).toEqual([name]);
+      expect(copy.xml).toBe(on(['serial', 'console'].map((kind) => port(kind, '', 'pty').replace(/ {6}\n/, '')).join('\n')).xml);
+    }
+  });
+
+  it('takes the log file away from one that is a pty already', () => {
+    const pty = "    <serial type='pty'>\n      <log file='/var/log/a.log' append='on'/>\n      <target port='0'/>\n    </serial>";
+    expect(on(pty)).toEqual({ xml: on(pty.replace(/ *<log.*\n/, '')).xml, taps: [], ports: ['/var/log/a.log'] });
+  });
+
+  it('has libvirt make the socket of a channel, without a word', () => {
+    const channel = "    <channel type='unix'>\n      <source mode='bind' path='/var/lib/libvirt/qemu/a.sock'/>\n      <target type='virtio' name='org.qemu.guest_agent.0'/>\n    </channel>";
+    expect(on(channel)).toEqual({ xml: on(channel.replace(/ *<source.*\n/, '')).xml, taps: [], ports: [] });
+  });
+
+  it('leaves what two VMs can have as it is', () => {
+    const both = ["    <serial type='tcp'>\n      <source mode='connect' host='10.0.0.1' service='4555'/>\n      <protocol type='raw'/>\n      <target port='0'/>\n    </serial>",
+      "    <serial type='pty'>\n      <source path='/dev/pts/3'/>\n      <target port='1'/>\n    </serial>",
+      "    <channel type='spicevmc'>\n      <target type='virtio' name='com.redhat.spice.0'/>\n    </channel>",
+      "    <channel type='unix'>\n      <source mode='bind' path='/run/fwd.sock'/>\n      <target type='guestfwd' address='10.0.2.1' port='4600'/>\n    </channel>"].join('\n');
+    expect(on(both)).toEqual({ xml: expect.stringContaining(both), taps: [], ports: [] });
+  });
+
+  it('has libvirt pick the ports and the socket of its display', () => {
+    const shown = (graphics: string) => on(`    ${graphics}`).xml.split('\n').slice(3, -2).join('\n').trim();
+    expect(shown("<graphics type='vnc' port='5977' autoport='no' websocket='5777' listen='127.0.0.1'/>")).toBe("<graphics type='vnc' port=\"-1\" autoport=\"yes\" websocket=\"-1\" listen='127.0.0.1'/>");
+    expect(shown("<graphics type='vnc' socket='/run/a.sock'>\n      <listen type='socket' socket='/run/a.sock'/>\n    </graphics>")).toBe("<graphics autoport=\"yes\" type='vnc'>\n      <listen type='socket'/>\n    </graphics>");
+  });
+
+  it('leaves the copy what no other VM has any more, and says what there is to have', () => {
+    const top = "  <title>Accounts</title>\n";
+    const devices = ["    <interface type='bridge'>\n      <source bridge='br0'/>\n      <target dev='web0'/>\n    </interface>",
+      "    <serial type='tcp'>\n      <source mode='bind' host='127.0.0.1' service='4555'/>\n      <protocol type='raw'/>\n      <target port='0'/>\n    </serial>",
+      "    <serial type='pty'>\n      <log file='/var/log/a.log' append='on'/>\n      <target port='1'/>\n    </serial>",
+      "    <graphics type='vnc' port='-1' autoport='yes' websocket='5777'/>",
+      "    <vsock model='virtio'>\n      <cid auto='no' address='77'/>\n    </vsock>"].join('\n');
+    const claims = ['tap web0', 'port 4555', '/var/log/a.log', 'port 5777', 'vsock 77', '<title>Accounts</title>'];
+    const alone = withoutClaims(vm(devices, top), NEW, () => false);
+    expect({ ...alone, xml: alone.xml.replace('port="-1" autoport="yes"', "port='-1' autoport='yes'") }).toEqual({ xml: vm(devices, top), taps: [], ports: [], claims: expect.arrayContaining(claims) });
+    expect(alone.claims).toHaveLength(claims.length);
+    // Only what somebody has.
+    const beside = withoutClaims(vm(devices, top), NEW, (claim) => claim === 'port 4555');
+    expect(beside).toMatchObject({ taps: [], ports: ['127.0.0.1:4555'] });
+    expect(beside.xml).toContain("<target dev='web0'/>");
+    expect(beside.xml).not.toContain('4555');
+  });
+
+  it('gives its guest another number on vsock, and tells it that it is another machine', () => {
+    const copy = on("    <vsock model='virtio'>\n      <cid auto='no' address='77'/>\n    </vsock>", "  <genid>43dc0cf8-809b-4adb-9bea-a9abb5f3d90e</genid>\n  <title>Accounts</title>\n  <metadata>\n    <app:title>Accounts</app:title>\n  </metadata>\n  <sysinfo type='smbios'>\n    <system>\n      <entry name='serial'>7</entry>\n      <entry name='uuid'>3633a961-f385-4494-8df1-237787710c4f</entry>\n    </system>\n  </sysinfo>\n").xml;
+    expect(copy).toContain('<cid auto="yes"/>');
+    expect(copy).toContain(`<entry name='uuid'>${NEW}</entry>`);
+    expect(copy).toMatch(/<genid>(?!43dc0cf8)[0-9a-f-]{36}<\/genid>/);
+    expect(copy.match(/<[a-z:]*title>/g)).toEqual(['<app:title>']);
   });
 });

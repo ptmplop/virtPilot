@@ -8,7 +8,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
-import { isImage, parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
+import { parseDomainDisks, type DomainDisk } from '../lib/domainDisks.js';
 import { conflict, UnlessAnyway } from '../lib/httpError.js';
 import { isForAPage } from '../lib/page.js';
 import { listed, whyNotFree, type TakenAway, type TemplateUser } from '../lib/templateUse.js';
@@ -18,15 +18,16 @@ import * as storageDirService from './storageDirService.js';
 import { identityOf } from './storageDirService.js';
 import * as storageService from './storageService.js';
 import { listVmMetas } from './vmMetaService.js';
-import { findVm, listDomains } from './domain.js';
+import { byPath, findVm, listDomains } from './domain.js';
 
+/** What a VM's disks and the discs in its drives are on, with a name for what has no path. `images` are the disks that have one. */
 export interface VmFiles { id: string; name: string; disks: string[]; discs: string[]; images: DomainDisk[] }
 
 /** The files every VM has, in what it runs with now and in what it starts with next. Throws if libvirt can't say. */
 export async function listVmFiles(): Promise<VmFiles[]> {
   const domains = await listDomains();
   const answers = await virshBatch(domains.flatMap(({ id }) => [['dumpxml', id], ['dumpxml', id, '--inactive']]));
-  const vms: VmFiles[] = [];
+  const vms: Array<{ id: string; name: string; all: DomainDisk[] }> = [];
   for (const [i, { id, name }] of domains.entries()) {
     const definitions = answers.slice(i * 2, i * 2 + 2);
     if (definitions.some((xml) => xml === null)) {
@@ -34,11 +35,15 @@ export async function listVmFiles(): Promise<VmFiles[]> {
       if (await findVm(id)) throw new Error(`libvirt could not say what disks ${name} has.`);
       continue;
     }
-    const all = definitions.flatMap((xml) => parseDomainDisks(xml!));
-    const files = (device: 'disk' | 'cdrom') => [...new Set(all.filter((d) => d.device === device).flatMap((d) => [d.source, ...d.under]).filter((f) => f.startsWith('/')))];
-    vms.push({ id, name, disks: files('disk'), discs: files('cdrom'), images: [...new Map(all.filter(isImage).map((d) => [d.source, d])).values()] });
+    vms.push({ id, name, all: definitions.flatMap((xml) => parseDomainDisks(xml!)) });
   }
-  return vms;
+  const resolved = await byPath(vms.map(({ all }) => all));
+  return vms.map(({ id, name }, i) => {
+    const on = (device: 'disk' | 'cdrom') => resolved[i].filter((d) => d.device === device && d.source);
+    const files = (disks: DomainDisk[]) => [...new Set(disks.flatMap((d) => [d.source, ...d.under]))];
+    const images = on('disk').filter((d) => d.source.startsWith('/'));
+    return { id, name, disks: files(on('disk')), discs: files(on('cdrom')), images: [...new Map(images.map((d) => [d.source, d])).values()] };
+  });
 }
 
 // By what they are, not by their paths: a folder can have two, and each disk keeps the one it was made under.
@@ -55,7 +60,7 @@ export async function vmsWithDisc(iso: string): Promise<string[]> {
 }
 
 /**
- * Every file that VMs read a disk through, by its identity, with their names. One whose disk can't be
+ * Every file that VMs read a disk or a disc through, by its identity, with their names. One whose disk can't be
  * read all the way down has at least the part that its definition names. For a page that is good enough
  * for a disk that is closed to VirtPilot too, as those are read by root, one after the other.
  */
@@ -63,7 +68,7 @@ export async function vmsByFile(vms: readonly VmFiles[]): Promise<Map<string, st
   const using = new Map<string, string[]>();
   for (const vm of vms) {
     const chains = await Promise.all(vm.images.map((image) => chainOf(image, { evenIfClosed: !isForAPage() }).catch(() => [])));
-    for (const file of await identitiesOf([...new Set([...vm.disks, ...chains.flat()])])) using.set(file, [...(using.get(file) ?? []), vm.name]);
+    for (const file of await identitiesOf([...new Set([...vm.disks, ...vm.discs, ...chains.flat()])])) using.set(file, [...(using.get(file) ?? []), vm.name]);
   }
   return using;
 }

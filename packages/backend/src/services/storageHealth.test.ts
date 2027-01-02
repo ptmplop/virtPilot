@@ -87,6 +87,16 @@ describe('folderHealth', () => {
       }
     });
 
+    it('has it mounted again when it was taken off right after somebody looked', async () => {
+      world.mounts = [root, auto(dir)];
+      mountsWhenAsked(() => [root, auto(dir), share()]);
+      expect((await health.folderHealth(inside())).state).toBe('ok');
+      world.mounts = [root, auto(dir)];
+      expect((await onAPage(() => health.folderHealth(inside()))).state).toBe('ok');
+      world.mounts = [root, auto(dir)];
+      await health.assertFileAnswers(`${dir}/vms/a.iso`);
+    });
+
     it('says so if that fails', async () => {
       world.mounts = [root, auto(dir)];
       const h = await health.folderHealth(inside());

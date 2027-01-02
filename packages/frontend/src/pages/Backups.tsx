@@ -48,6 +48,7 @@ import { CALLOUT_ATTENTION, CALLOUT_INFO } from '@/components/ui/Callout';
 import { useLogoStore } from '@/store/logoStore';
 import { osSlugFromImage } from '@/data/templateSets';
 import { cn } from '@/lib/cn';
+import { UNTIL_CLOSED } from '@/lib/toasts';
 import type {
   BackupConsistency,
   BackupEntry,
@@ -1531,7 +1532,7 @@ function RestoreDialog({
       toast.promise(
         restoreBackup.mutateAsync({ backupId: backup.id }).then(({ warnings }) => {
           onClose();
-          warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
+          warnings.forEach((w) => toast.warning(w, UNTIL_CLOSED));
         }),
         {
           loading: 'Restoring…',
@@ -1552,7 +1553,7 @@ function RestoreDialog({
         })
         .then((created) => {
           onClose();
-          created.warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
+          created.warnings.forEach((w) => toast.warning(w, UNTIL_CLOSED));
           navigate(`/vms/${created.uuid}`);
           return created;
         }),

@@ -6,7 +6,7 @@ import path from 'path';
 import type { VmDisk } from '../types.js';
 import { type TraceEntry, formatTrace } from './traceService.js';
 import { copyName, nextDiskTarget } from '../lib/diskNames.js';
-import { isImage, type DomainDisk } from '../lib/domainDisks.js';
+import { isImage, whatItIs, type DomainDisk } from '../lib/domainDisks.js';
 import { withBootOrder, withEmptyDrive } from '../lib/domainEdits.js';
 import { badRequest, conflict, failureOf, ifClosed, ImageClosed, notFound, StorageAway } from '../lib/httpError.js';
 import { readQcow2Header } from '../lib/qcow2.js';
@@ -147,22 +147,24 @@ export async function whyPaused(nameOrId: string): Promise<string | undefined> {
  * `notes` says in words which disks that leaves out of `what`. The copy is defined from what the VM
  * starts with next, so a disk only in one of a running VM's definitions is not for it.
  */
-export function planCopy({ live, now, saved, others }: Definitions, what: string): { images: DomainDisk[]; rest: string[]; notes: string[] } {
+export function planCopy({ live, now, saved, others }: Definitions, what: string): { images: DomainDisk[]; rest: string[]; notes: string[]; none: string } {
   const attached = live ? now : saved;
   const stays = (disk: DomainDisk) => saved.some((d) => d.target === disk.target && d.source === disk.source);
   const images = attached.filter((disk) => isImage(disk) && stays(disk));
   const rest = [...attached.filter((disk) => !images.includes(disk)).map((disk) => disk.target), ...others];
 
   const isAre = (targets: readonly string[]) => (targets.length === 1 ? 'is' : 'are');
-  const noImage = [...attached.filter((disk) => disk.device === 'disk' && !isImage(disk)).map((disk) => disk.target), ...others];
+  const noImage = [...attached.filter((disk) => disk.device === 'disk' && !isImage(disk)).map(whatItIs), ...others];
+  const only = 'VirtPilot copies only disks that a VM has as image files';
   const pending = [...attached.filter((disk) => isImage(disk) && !stays(disk)), ...(live ? saved.filter((disk) => isImage(disk) && !now.some((d) => d.target === disk.target)) : [])].map((disk) => disk.target);
   return {
     images,
     rest,
     notes: [
-      ...(noImage.length > 0 ? [`${listed(noImage)} ${isAre(noImage)} not in ${what}, as ${noImage.length === 1 ? 'it is not an image file' : 'they are not image files'}.`] : []),
+      ...(noImage.length > 0 ? [`${listed(noImage)} ${isAre(noImage)} not in ${what}: ${only}.`] : []),
       ...(pending.length > 0 ? [`${listed(pending)} ${isAre(pending)} not in ${what}, as ${pending.length === 1 ? 'it is' : 'they are'} only attached or detached when the VM next starts.`] : []),
     ],
+    none: `${only}, and this one has ${noImage.length > 0 ? listed(noImage) : 'none'}.`,
   };
 }
 
@@ -415,7 +417,7 @@ export async function resizeDisk(vmUuidRaw: string, targetRaw: string, addGbRaw:
     const running = live ? now.find((d) => d.target === target) : undefined;
     const disk = running ?? saved.find((d) => d.target === target);
     if (!disk) throw notFound(`This VM has no disk ${target}.`);
-    if (!isImage(disk)) throw badRequest(disk.device === 'cdrom' ? `${target} is a CD drive, not a disk.` : `${target} is not kept in a file, so it can't be grown here.`);
+    if (!isImage(disk)) throw badRequest(disk.device === 'cdrom' ? `${target} is a CD drive, not a disk.` : `${whatItIs(disk)} can't be grown here, as VirtPilot grows only image files.`);
     if (!live) assertMemoryNotSaved({ memorySaved });
     await storageDirService.assertFileReady(disk.source, { toRead: false });
 

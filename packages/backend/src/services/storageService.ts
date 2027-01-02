@@ -410,6 +410,11 @@ async function dirsOf(vmUuid: string): Promise<StorageDir[]> {
   return (await storageDirService.listDirs()).filter((dir) => ids.has(dir.id));
 }
 
+/** The folders that are deleted with a VM, whether they can be reached or not. */
+export async function ownFolders(vmUuid: string): Promise<string[]> {
+  return [getSystemVmDir(vmUuid), ...(await dirsOf(vmUuid)).map((dir) => path.join(storageDirService.getVmDisksSubdir(dir), vmUuid))];
+}
+
 /** Refuses, in words, while a folder holding one of a VM's disks can't be written to: its disks couldn't be deleted, only forgotten. */
 export async function assertVmDisksReachable(vmUuidRaw: string): Promise<void> {
   for (const dir of await dirsOf(validateVmUuid(vmUuidRaw))) await storageDirService.assertReady(dir, 'vmDisks');
@@ -422,7 +427,8 @@ export async function assertVmDisksReachable(vmUuidRaw: string): Promise<void> {
  */
 export async function deleteVmDir(vmUuidRaw: string, opts: { forget?: boolean } = {}): Promise<{ left: string[] }> {
   const vmUuid = validateVmUuid(vmUuidRaw);
-  const left: string[] = [];
+  /** By its path, why each file is still there. */
+  const left = new Map<string, string>();
   const folders = new Set<string>();
   for (const loc of await storageDirService.listDiskLocationsForVm(vmUuid)) {
     const dir = await storageDirService.getDir(loc.storageDirId);
@@ -434,17 +440,32 @@ export async function deleteVmDir(vmUuidRaw: string, opts: { forget?: boolean } 
         folders.add(folder);
       }
     } catch (err) {
-      left.push(`${loc.diskFilename}: ${err instanceof Error ? err.message : String(err)}`);
+      left.set(folder ? path.join(folder, loc.diskFilename) : loc.diskFilename, failureOf(err).error);
       if (!opts.forget) continue;
     }
     await storageDirService.deleteDiskLocation(vmUuid, loc.diskFilename);
   }
   // The layers its snapshots made are in there too, and are on no record.
-  for (const folder of folders) await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
+  for (const folder of folders) await removeFolder(folder, left);
 
   // System-root vmDir holds NVRAM + name.txt. The name is all that says whose a disk left behind is.
-  if (left.length === 0 || opts.forget) await fs.rm(getSystemVmDir(vmUuid), { recursive: true, force: true }).catch(() => {});
-  return { left };
+  if (left.size === 0 || opts.forget) await removeFolder(getSystemVmDir(vmUuid), left);
+  return { left: [...left].map(([file, why]) => (why.includes(file) ? why : `${file}: ${why}`)) };
+}
+
+/** Deletes a folder with all that is in it, as far as that goes, and adds what is left to `left`, by its path and with the reason. */
+async function removeFolder(folder: string, left: Map<string, string>): Promise<void> {
+  const before = left.size;
+  const keep = (file: string) => (err: NodeJS.ErrnoException) => {
+    // NFS gives a file that somebody still has open a name like this, and takes it away once they are done.
+    if (err.code !== 'ENOENT' && !left.has(file) && !path.basename(file).startsWith('.nfs')) left.set(file, failureOf(err).error);
+  };
+  for (const entry of await fs.readdir(folder, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => (keep(folder)(err), []))) {
+    const file = path.join(folder, entry.name);
+    if (entry.isDirectory()) await removeFolder(file, left);
+    else await fs.unlink(file).catch(keep(file));
+  }
+  if (left.size === before) await fs.rmdir(folder).catch((err: NodeJS.ErrnoException) => err.code === 'ENOTEMPTY' || keep(folder)(err));
 }
 
 // NVRAM and name.txt live on the system root, not on a registered storage

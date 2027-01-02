@@ -15,15 +15,17 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { config } from '../config.js';
 import { otherTargets, parseDomainDisks } from '../lib/domainDisks.js';
-import { withNoBootAddress, withoutDiscs } from '../lib/domainEdits.js';
+import { withNoBootAddress, withNvramAt, withoutClaims, withoutDiscs } from '../lib/domainEdits.js';
 import { parseHostdevs, stripBackingStores, stripHostdevs } from '../lib/hostdevXml.js';
 import { conflict, failureOf, HttpError } from '../lib/httpError.js';
+import { asksByMachineId } from '../lib/natNetwork.js';
+import { listed } from '../lib/templateUse.js';
 import { validateVmName, validateVmUuid, validateMac, escapeXml } from '../lib/validate.js';
 import * as backupService from './backupService.js';
 import { buildCloudInitIso, buildNetworkSeed, isSeed, LONGEST_PASSWORD, nicCloudInitFor, validateGuestPassword, type NicCloudInit } from './cloudInitService.js';
 import { openDisks } from './diskChain.js';
 import { copyVmDisks } from './diskCopyService.js';
-import { findVm, getVmXml, isLive, needVm, readDefinitions, virsh } from './domain.js';
+import { findVm, getVmXml, isLive, needVm, readDefinitions, savedDefinitions, virsh } from './domain.js';
 import { hostKey } from './hostKey.js';
 import { settleLayers } from './imageLayers.js';
 import * as networkService from './networkService.js';
@@ -51,6 +53,8 @@ export interface DeriveDomainXmlOptions {
   /** libvirt disk target (`vda`) -> absolute path of the new VM's image, always a qcow2. A disk with none is left out. */
   diskPathByTarget: Map<string, string>;
   nicMacs: DerivedNic[];
+  /** Whether another VM here has something that only one can: see `withoutClaims`. */
+  taken?: (claim: string) => boolean;
   /** Where the new VM's UEFI variables live. Omit for a BIOS domain. */
   nvramPath?: string;
   /** The new VM's own seed. Null for one that has none, whose source had none VirtPilot made. */
@@ -79,7 +83,7 @@ function nameForDrive(xml: string, bus: 'sata' | 'scsi'): string {
  *
  * Everything a host enforces uniqueness on has to change, or the define will be
  * rejected (name, UUID) or the two VMs will fight at runtime (MAC addresses,
- * NVRAM, VNC port, tap device names).
+ * NVRAM, VNC port and the rest: see `withoutClaims`).
  */
 export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
   let xml = opts.sourceXml;
@@ -95,8 +99,7 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
   // regenerates both for a new domain anyway.
   xml = xml.replace(/[ \t]*<seclabel\b[^>]*(?:\/>|>[\s\S]*?<\/seclabel>)\n?/g, '');
   xml = xml.replace(/[ \t]*<alias\s+name=['"][^'"]*['"]\s*\/>\n?/g, '');
-  // Tap device names are per-host, and two domains claiming `vnet0` collide.
-  xml = xml.replace(/[ \t]*<target\s+dev=['"]vnet\d+['"]\s*\/>\n?/g, '');
+  xml = withoutClaims(xml, opts.newUuid, opts.taken).xml;
   // Passed-through devices are one machine's hardware. A copy that kept them
   // would claim the original's GPU or USB key, and whichever VM started second
   // would fail (or, for USB, quietly take it).
@@ -105,21 +108,7 @@ export function deriveDomainXml(opts: DeriveDomainXmlOptions): string {
   xml = xml.replace(/<name>[^<]*<\/name>/, () => `<name>${escapeXml(opts.newName)}</name>`);
   xml = xml.replace(/<uuid>[^<]*<\/uuid>/, () => `<uuid>${escapeXml(opts.newUuid)}</uuid>`);
 
-  if (opts.nvramPath) {
-    xml = xml.replace(
-      /(<nvram\b[^>]*>)[^<]*(<\/nvram>)/,
-      (_m, open: string, close: string) => `${open}${escapeXml(opts.nvramPath!)}${close}`,
-    );
-  }
-
-  // A fixed VNC port would clash with the source VM the moment both run.
-  xml = xml.replace(/<graphics\b[^>]*>/g, (tag) => {
-    let out = tag.replace(/\bport=['"][^'"]*['"]/, 'port="-1"');
-    out = /\bautoport=/.test(out)
-      ? out.replace(/\bautoport=['"][^'"]*['"]/, 'autoport="yes"')
-      : out.replace(/^<graphics\b/, '<graphics autoport="yes"');
-    return out;
-  });
+  if (opts.nvramPath) xml = withNvramAt(xml, opts.nvramPath);
 
   xml = xml.replace(/<mac\s+address=['"]([^'"]+)['"]\s*\/>/g, (whole, mac: string) => {
     const mapped = opts.nicMacs.find((n) => n.oldMac.toLowerCase() === mac.toLowerCase());
@@ -192,6 +181,8 @@ interface DerivedNetworking {
   cloudInitNics: NicCloudInit[];
   metaNetworks: vmMetaService.VmNetworkAlloc[];
   warnings: string[];
+  /** On one of its networks the DHCP server isn't known to go by NICs, and may take the copy for its source. */
+  mistakable: boolean;
 }
 
 /**
@@ -200,7 +191,7 @@ interface DerivedNetworking {
  * network.
  */
 async function deriveNetworking(
-  sourceNics: Array<{ mac: string }>,
+  sourceNics: Array<{ mac: string; source: string }>,
   sourceMeta: vmMetaService.VmMeta | null,
   newUuid: string,
 ): Promise<DerivedNetworking> {
@@ -208,6 +199,7 @@ async function deriveNetworking(
   const cloudInitNics: NicCloudInit[] = [];
   const metaNetworks: vmMetaService.VmNetworkAlloc[] = [];
   const warnings: string[] = [];
+  let mistakable = false;
 
   for (const [index, nic] of sourceNics.entries()) {
     const oldMac = validateMac(nic.mac);
@@ -253,6 +245,7 @@ async function deriveNetworking(
     } else {
       cloudInitNics.push(network ? nicCloudInitFor(network, newMac, isPrimary) : { mac: newMac, isPrimary, ipConfig: { mode: 'dhcp' } });
       if (alloc?.networkId) metaNetworks.push({ networkId: alloc.networkId, mac: newMac, isPrimary });
+      mistakable ||= nic.source !== '-' && !(await networkService.tellsCopiesApart(nic.source));
     }
   }
 
@@ -263,7 +256,7 @@ async function deriveNetworking(
     if (metaNetworks[0]) metaNetworks[0].isPrimary = true;
   }
 
-  return { nicMacs, cloudInitNics, metaNetworks, warnings };
+  return { nicMacs, cloudInitNics, metaNetworks, warnings, mistakable };
 }
 
 // ─── Core provisioning ────────────────────────────────────────────────────────
@@ -356,6 +349,13 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       warnings.push(`The source's ${passedThrough === 1 ? 'passed-through device stays' : `${passedThrough} passed-through devices stay`} with it: the new VM has none. Attach others on its Devices tab.`);
     }
 
+    // A source that has gone, as with a VM that is restored after it was deleted, has left what it had to the new one.
+    const claims = new Set((await savedDefinitions()).flatMap((xml) => withoutClaims(xml, uuid).claims));
+    const taken = (claim: string) => claims.has(claim);
+    const { taps, ports } = withoutClaims(opts.sourceXml, uuid, taken);
+    if (taps.length > 0) warnings.push(`The new VM has no tap device named ${listed(taps)}, as only one VM can have that. Firewall rules on this host that go by the name don't count for it.`);
+    if (ports.length > 0) warnings.push(`The new VM has a plain serial port in place of ${listed(ports)}, which only one VM can use.`);
+
     // ── cloud-init ──────────────────────────────────────────────────────────
     // The seed's instance-id is the VM UUID, so a new UUID makes cloud-init
     // treat the guest as a new instance and re-apply hostname, network config
@@ -371,6 +371,9 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
     if (unread) warnings.push("The guest keeps the password it has, which can't be shown here: it was stored with another ENCRYPTION_KEY than the one in packages/backend/.env now.");
     if (opts.regenerateCloudInit && !meta?.username) {
       warnings.push('The source has no cloud-init credentials recorded, so no new seed was generated - the guest keeps its original hostname and login.');
+    }
+    if (net.mistakable && asksByMachineId(meta)) {
+      warnings.push('The copy of a Linux guest has the machine ID of its source. Some DHCP servers go by that, and give both VMs one address. To run them side by side, give the copy an ID of its own in its console: sudo rm -f /etc/machine-id /var/lib/dbus/machine-id && sudo systemd-machine-id-setup, then restart it.');
     }
     if (canRegenerate) {
       const ours = (await hostKey())?.publicKey;
@@ -409,6 +412,7 @@ async function provisionDerivedVm(opts: ProvisionOptions): Promise<ProvisionResu
       newName,
       diskPathByTarget: new Map(placements.map((p) => [p.target, p.destPath])),
       nicMacs: net.nicMacs,
+      taken,
       nvramPath,
       cloudInitIsoPath,
     });
@@ -462,8 +466,8 @@ export async function cloneVm(opts: CloneVmOptions): Promise<ProvisionResult & {
     const definitions = await readDefinitions(sourceUuid);
     const { live } = definitions;
     await openDisks(definitions.saved, before);
-    const { images, rest, notes: without } = planCopy(definitions, 'the clone');
-    if (images.length === 0) throw conflict("None of this VM's disks is an image file, so there is nothing to clone.");
+    const { images, rest, notes: without, none } = planCopy(definitions, 'the clone');
+    if (images.length === 0) throw conflict(none);
     const names = await copyNames(sourceUuid, images);
     const sourceXml = await getVmXml(sourceUuid);
     const sourceMeta = await vmMetaService.getVmMeta(sourceUuid);

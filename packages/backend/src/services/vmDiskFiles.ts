@@ -5,18 +5,19 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { isImage } from '../lib/domainDisks.js';
+import { isImage, type DomainDisk } from '../lib/domainDisks.js';
 import { withDiskSource } from '../lib/domainEdits.js';
 import { badRequest, conflict, failureOf, HttpError, ifClosed, notFound } from '../lib/httpError.js';
 import { arrivingName } from '../lib/moveFile.js';
 import { layerTarget } from '../lib/snapshotChain.js';
+import { listed } from '../lib/templateUse.js';
 import { validateVmUuid } from '../lib/validate.js';
 import { deleteCloudInitArtifacts } from './cloudInitService.js';
 import { assertCopiesFit } from './copyRoom.js';
-import { chainOf, fileExists } from './diskChain.js';
+import { chainOf, fileExists, mayBeThere } from './diskChain.js';
 import { assertNoOtherVm, listVmFiles, vmsByFile, type VmFiles } from './diskUseService.js';
-import { ALL_DAY, assertMemoryNotSaved, changeDefinition, findVm, isLive, listDomains, readDefinitions, readVmDisks } from './domain.js';
-import { builtOn, mergeEverything } from './imageLayers.js';
+import { ALL_DAY, assertMemoryNotSaved, byPath, changeDefinition, findVm, isLive, listDomains, readDefinitions, readVmDisks, virsh, volumeArgs } from './domain.js';
+import { builtOn, mergeEverything, partsOf } from './imageLayers.js';
 import { qemuImg } from './safeExec.js';
 import { namesOf, readSnapshots } from './snapshotRecords.js';
 import * as storageDirService from './storageDirService.js';
@@ -126,12 +127,108 @@ export async function listDiskFiles(): Promise<ListedDisk[]> {
 // ─── What a deleted VM left ──────────────────────────────────────────────────
 
 /**
- * Refuses to delete what a VM has in its folders, and any disk in `also`, while another VM has its own
- * disk on one: made by hand from a disk that was kept, or shared between the two on purpose.
+ * Refuses to delete what a VM has in its folders while another VM has its own disk on one: made by hand
+ * from a disk that was kept, or shared between the two on purpose.
  */
-export async function assertDisksFree(vmUuid: string, also: readonly string[] = []): Promise<void> {
+export async function assertDisksFree(vmUuid: string): Promise<void> {
   const own = (await storageService.vmFolders(vmUuid)).flatMap(({ folder, files }) => files.map((name) => path.join(folder, name)));
-  await assertNoOtherVm(vmUuid, [...own, ...also], 'deleted');
+  await assertNoOtherVm(vmUuid, own, 'deleted');
+}
+
+/** A disk that isn't in its VM's own folders, as another tool made it, or somebody put it there. */
+export interface DiskElsewhere {
+  /** A file or a device, or what the definition calls it if it has no path. */
+  image: string;
+  /** What snapshots started on it, and goes with the VM: nobody else needs it. */
+  layers: string[];
+  /** Every file beside it that goes by the name of a layer of this VM's. What of them doesn't go has to be named. */
+  beside: string[];
+  /** What it is built on that nothing else here needs. */
+  under: string[];
+  /** The other VMs that have it. */
+  usedBy: string[];
+  /** What virsh calls it, if it goes with its VM: one of libvirt's storage pools has it, and nobody else does. */
+  volume?: string[];
+}
+
+/** The disks a VM has outside the folders that go with it. Asked while it is there, as nothing says so afterwards. */
+export async function disksElsewhere(vmUuid: string): Promise<DiskElsewhere[]> {
+  const { now, saved } = await readDefinitions(vmUuid);
+  const all = [...saved, ...now].filter((disk, i, both) => disk.device === 'disk' && disk.source && both.findIndex(({ source }) => source === disk.source) === i);
+  const [disks] = await byPath([all]);
+  // One that it has only until it stops isn't its own, and isn't deleted either.
+  const passing = new Set(disks.filter((_disk, i) => !saved.includes(all[i])));
+  const own = await Promise.all((await storageService.ownFolders(vmUuid)).map(identityOf));
+  const folders = await Promise.all(disks.map((disk) => identityOf(path.dirname(disk.source))));
+  const elsewhere = disks.filter((_disk, i) => !own.includes(folders[i]));
+  if (elsewhere.length === 0) return [];
+
+  const using = await vmsByFile((await listVmFiles()).filter((vm) => vm.id !== vmUuid));
+  const usersOf = async (file: string) => using.get(await identityOf(file)) ?? [];
+  const nobodyNeeds = async (files: readonly string[]) => {
+    const users = await Promise.all(files.map(usersOf));
+    return files.filter((_file, i) => users[i].length === 0);
+  };
+  const snapshots = await readSnapshots(vmUuid);
+  const found = new Map<string, DiskElsewhere>();
+  for (const disk of elsewhere) {
+    const { image, layers, beside, under } = (path.isAbsolute(disk.source) && await partsOf(disk, vmUuid, snapshots).catch(() => null)) || { image: disk.source, layers: [], beside: [], under: [] };
+    if (found.has(image)) continue;
+    const usedBy = await usersOf(image);
+    const unused: string[] = [];
+    for (const file of await nobodyNeeds(under)) if (!await storageDirService.holding(file)) unused.push(file);
+    // What is in VirtPilot's own folders is a template, an ISO or another VM's, whatever libvirt makes of that folder.
+    const stays = usedBy.length > 0 || passing.has(disk) || await storageDirService.holding(image);
+    // What was written to a disk that isn't its own since a snapshot of this VM is as little its own.
+    found.set(image, { image, layers: passing.has(disk) ? [] : await nobodyNeeds(layers), beside, under: unused, usedBy, volume: stays ? undefined : await volumeOf(disk, image) });
+  }
+  return [...found.values()];
+}
+
+/** What virsh calls a disk that one of libvirt's storage pools has. Where libvirt can't say, it is asked to delete it, and says why it can't. */
+async function volumeOf(disk: DomainDisk, image: string): Promise<string[] | undefined> {
+  if (disk.sourceType === 'volume') return volumeArgs(image);
+  // Of what is on a server, pools only have Ceph's images by the name a VM has.
+  if (disk.sourceType === 'network' && !image.startsWith('rbd:')) return undefined;
+  const volume = [image.replace(/^rbd:/, '')];
+  return virsh(['vol-path', ...volume]).then(() => volume, (err: unknown) => (/Storage volume not found/i.test(String((err as { stderr?: unknown }).stderr)) ? undefined : volume));
+}
+
+/**
+ * Deletes what goes with a VM that has just gone of the disks it had elsewhere: what its snapshots started, and what
+ * libvirt has in a storage pool. Returns in words what should have gone and didn't, and what was left on purpose.
+ */
+export async function deleteElsewhere(disks: readonly DiskElsewhere[], trace: TraceEntry[]): Promise<{ failed: string[]; left: string[] }> {
+  const failed: string[] = [];
+  const left: string[] = [];
+  const names: string[] = [];
+  for (const { image, layers, under, usedBy, volume } of disks) {
+    try {
+      if (path.isAbsolute(image)) await storageDirService.assertFileReady(image);
+      for (const file of layers) {
+        await fs.rm(file, { force: true });
+        trace.push({ cmd: `rm ${file}`, stdout: '', stderr: '', exitCode: 0 });
+      }
+      if (path.isAbsolute(image) && !await mayBeThere(image)) failed.push(`${image} is not there right now.`);
+      else if (usedBy.length > 0) left.push(`Its disk ${image} is still there, as ${listed(usedBy)} ${usedBy.length === 1 ? 'needs' : 'need'} it.`);
+      else if (!volume) names.push(layers.length > 0 ? `${image} (as it was before its first snapshot)` : image, ...under);
+      else {
+        await virsh(['vol-delete', ...volume], trace, 120_000);
+        if (under.length > 0) left.push(`What its disk ${path.basename(image)} was built on is still there: ${listed(under)}.`);
+      }
+    } catch (err) {
+      // libvirt names it in both halves of its message, and it has been named here.
+      const why = failureOf(err).error.replace(`Failed to delete vol ${volume?.[0]} `, '').replace(` '${image}'`, '');
+      failed.push(`${image}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`);
+    }
+  }
+  const layers: string[] = [];
+  for (const file of new Set(disks.flatMap((disk) => disk.beside))) if (await fileExists(file).catch(() => false)) layers.push(file);
+  const [disk, are, it] = names.length === 1 ? ['disk', 'is', 'it'] : ['disks', 'are', 'them'];
+  if (names.length > 0) left.push(`Its ${disk} ${names.join(', ')} ${are} still there. VirtPilot didn't make ${it} for this VM, so delete ${it} by hand if nothing else needs ${it}.`);
+  // Of a disk it had let go of, or had only until it stopped, or a copy that somebody made.
+  if (layers.length > 0) left.push(`${listed(layers)} ${layers.length === 1 ? 'is' : 'are'} still there too, named like a file of its snapshots. What was written last to a disk that isn't its own any more can be in there.`);
+  return { failed, left };
 }
 
 /**
@@ -149,9 +246,12 @@ export async function deleteLeftDisks(vmUuidRaw: string, opts: { forget?: boolea
     if (!opts.forget) await storageService.assertVmDisksReachable(vmUuid);
     await assertDisksFree(vmUuid);
     const { left } = await storageService.deleteVmDir(vmUuid, opts);
+    // The record has the guest's password, and stays only while there is a disk that somebody may define it again with.
+    if (opts.forget || (await storageDirService.listDiskLocationsForVm(vmUuid)).length === 0) {
+      await deleteCloudInitArtifacts(vmUuid);
+      await deleteVmMeta(vmUuid);
+    }
     if (left.length > 0 && !opts.forget) throw conflict(`Some of its files could not be deleted. ${left.join(' ')}`);
-    await deleteCloudInitArtifacts(vmUuid);
-    await deleteVmMeta(vmUuid);
   });
 }
 

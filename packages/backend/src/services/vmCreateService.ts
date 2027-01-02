@@ -145,7 +145,7 @@ export async function createVm(req: CreateVmRequest): Promise<{ uuid: string; na
 export async function undoPartialVm(uuid: string): Promise<void> {
   const steps: Array<() => Promise<unknown>> = [
     // Never defined, mostly.
-    async () => { if (await findVm(uuid)) await deleteVm(uuid, true); },
+    async () => { if (await findVm(uuid)) await deleteVm(uuid); },
     () => storageService.deleteVmDir(uuid),
     () => networkService.deallocateVmIps(uuid),
     () => vmMetaService.deleteVmMeta(uuid),

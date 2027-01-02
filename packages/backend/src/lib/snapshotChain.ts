@@ -51,8 +51,13 @@ export const readIn = ({ disks, kept, holding }: ImageTree): string[] => [...dis
  */
 export function unread(tree: ImageTree, were: Iterable<string>): string[] {
   const read = new Set(readIn(tree).map((file) => path.basename(file)));
-  const ours = new Set([...were].map((file) => path.basename(file)));
-  return tree.layers.filter((file) => !read.has(path.basename(file)) && (ours.has(path.basename(file)) || GENERATED.test(path.basename(file))));
+  return madeByUs(tree.layers, were).filter((file) => !read.has(path.basename(file)));
+}
+
+/** Of files that go by a layer's name, those that are VirtPilot's to delete: the ones it knows of, and any by a name that only it gives. */
+export function madeByUs(files: readonly string[], known: Iterable<string>): string[] {
+  const names = new Set([...known].map((file) => path.basename(file)));
+  return files.filter((file) => names.has(path.basename(file)) || GENERATED.test(path.basename(file)));
 }
 
 /** For going back to a snapshot, and for a copy of a running VM's disks. A snapshot's own layer is named after it, by a person. */

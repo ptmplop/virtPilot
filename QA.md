@@ -204,6 +204,7 @@ Delete with "remove storage". Verify:
 - vm_disk_locations rows for that uuid are gone
 - cloud-init artefacts gone
 - **nothing else of it is left**, wherever there is a record. Give some VMs one of everything first: a port forward, an address locked with Lock IP on one without a forward, a firewall, a backup schedule, a fixed address on an OS bridge, a snapshot, a TPM. With the last VM deleted: `[]` in `port-forwards.json`, `dhcp-reservations.json`, `ip-allocations.json`, `seen-addresses.json` and `vm-metadata.json`, `{}` in `backup-schedules.json`, no `<host>` in `virsh net-dumpxml`, no `VP-IN-` or `vp-in-` chain, no `virtpilot-` rule, nothing in `swtpm`, `qemu/nvram`, `qemu/save`, `qemu/snapshot` and `qemu/checkpoint` under `/var/lib/libvirt`. Its log and its AppArmor profile are libvirt's, which leaves both
+- its entry in Logs is a success, and has no error and nothing to be removed by hand in it
 - a VM taken away with `virsh undefine` is still in `vm-metadata.json`, also after a restart, until its disk is deleted on the Storage page. One with no disk on record goes at the next start (put an entry with a made-up UUID in the file)
 
 ### 5.5 VMs made with other tools
@@ -222,12 +223,25 @@ What VirtPilot may not open itself, libvirt can. Make five with `virsh define`, 
 2. Snapshots, off: taken, gone back to (what came after is gone), deleted. Then the same running, with memory. The UEFI one is refused with a word on cloning it, as VirtPilot can't make a file in that folder.
 3. Off: growing a disk, a full backup (verify it), a restore into a new VM, a clone. They work for root's disks and are refused in words for those of somebody else that are closed; `0644` ones can be backed up and cloned.
 4. Somebody else's files are still theirs after all of it (`stat -c %U:%a`). Root's are `libvirt-qemu`'s after the first of 2 or 3, with a `chown` in Logs.
-5. `virsh start` still works at the end, and deleting the VM leaves its files.
+5. `virsh start` still works at the end, and deleting the VM leaves its files and names them, unless a pool of libvirt's has them.
 6. A template, and a disk kept from a VM, with an overlay on them that is root's alone or under `/home`: deleting either is refused naming that VM.
 7. A VM of VirtPilot's with a snapshot, a backup and a kept disk, given one more disk under `/home` with `virsh attach-disk`: it starts, the snapshot and the kept disk can be deleted, and the backup restored over it, leaving that disk as it is.
 8. The tool itself: `virt-install --import` with a guest that boots, plain and with `--boot uefi`, and one with `--disk size=3 --cdrom`, whose disk it makes (`root:root 0600` once off). All of 1 to 3, an incremental backup, a firewall, other resources, a restart. Deleted with its storage the disk goes, as `virt-install` has made a pool of that folder, and the ISO stays. On the one with `--cdrom`, Attach ISO uses the drive it has (`sda`), ejecting leaves that empty, and "Boot once from ISO" is offered and boots from it. The others have no CD drive, and say so. Up to 2.18.3 Attach ISO only ever asked for `sdb`.
-9. A BIOS VM whose qcow2 disk is no file: `<disk type='volume'>` in a pool of libvirt's (AppArmor needs a rule for the pool's folder in `/etc/apparmor.d/local/abstractions/libvirt-qemu`, or libvirt itself can't start it a second time), and `<disk type='block'>` on an LVM volume. The Disks tab says which volume and how big, off and running. Snapshots off and running, back to each (a pattern written with `qemu-io` tells), and deleted. Backups, clones and growing it are refused in words. Deleted with its storage, the pool's volume goes and the LVM volume stays.
+9. A BIOS VM whose qcow2 disk is no file: `<disk type='volume'>` in a pool of libvirt's (AppArmor needs a rule for the pool's folder in `/etc/apparmor.d/local/abstractions/libvirt-qemu`, or libvirt itself can't start it a second time), and `<disk type='block'>` on an LVM volume. The Disks tab says which volume and how big, off and running. Snapshots off and running, back to each (a pattern written with `qemu-io` tells), and deleted. Backups, clones and growing it are refused, saying what the disk is. Deleted with its storage, the pool's volume goes and the LVM volume stays.
 10. A disc that is missing, with `startupPolicy='optional'` in its `<source>`: the page says that the VM starts without it, and it does. With `requisite` it is refused.
+11. Deleted with its storage, a VM that has disks outside VirtPilot's folders:
+    - what one of libvirt's pools has goes, given as a file or as `type='volume'`. What is in none, a device of the host's too, stays and is named in the answer and in Logs. All of it in one VM: each as by itself.
+    - a disk in a pool that can't be deleted (`chattr +i`) on a VM with one of everything in 5.4: 200, the VM and all of that are gone, and the answer names the disk with libvirt's reason. Up to 2.18.4 it said 500, and only the VM was gone.
+    - a UEFI VM with its disk in a folder that VirtPilot may write to, two snapshots, and gone back to the first: the files they made go, those it isn't on right now too, and then the disk as above. A disk detached since stays, with the file its newest data is in, and so do both of a disk that the VM has with `--live` only. A copy that somebody made of one of those files (`<uuid>-vda-one.before-upgrade.qcow2`) stays and is named.
+    - an image that two other VMs are built on: the VM goes, and the image stays, named with both. Either of those two goes without it, and the last one's answer names it, as nobody needs it any more.
+    - a disk that two VMs have: one in no pool, a device of the host's, one on a server (`type='network'`), and a pool's volume, by `type='volume'` in both and in one of them by its path. The first VM's answer names the disk and the other VM, and the volume goes with the second one. Up to 2.18.4 the first one took it along. With a snapshot of one of the two, the file that started goes with that one.
+    - `<nvram>` of two VMs on one file, in either of its forms (`<nvram>path</nvram>`, `<nvram type='file'><source file='path'/></nvram>`), with the storage and without: it stays for the other VM, and goes with that.
+    - a file in the VM's own folder that the service user can't delete (in a folder of root's there): the VM goes, and the answer names it with the reason. One that it can goes without a word.
+    - an ISO of VirtPilot's as a hard disk, with a pool of libvirt's on that folder, and a disc that is in another VM's drive: both stay. So does what VirtPilot doesn't know to be the VM's: a file in `vms/<uuid>` of another storage folder that isn't on record, what is under an external snapshot made with `virsh`, a disk attached with `--live` only, or one the running VM has in place of the one it is saved with. Each is named, and so is one whose folder isn't there at the time.
+    - on the page, the message about what was left is still there after a minute, its path can be marked and copied, and its button closes it, by mouse and by keyboard. So with the warnings of a clone and of a restore.
+
+12. **A VM as Terraform's libvirt provider makes it:** i440FX, no CPU model, SPICE, its disk given by pool and volume and built on a base volume, its seed in a drive on IDE, and one like it with its disk in a file. Started, snapshots running and off, back to each, a disk and a NIC added while it runs and taken off, a firewall, Attach ISO in the drive on IDE, "Boot once from ISO", other resources. The one in a file is backed up, restored as new and cloned, and both copies run beside it; for the volume that is refused in words. Deleted with its storage the volume goes, the base volume is named, and the seed stays.
+13. **Copies of a VM with something that only one on a host can have:** a tap device by a name of its own, a fixed WebSocket port, a display or a serial port on a socket, a serial port on TCP, a serial log, a number on vsock, its UUID in `<sysinfo>`, `<genid>` and `<title>`, and its UEFI variables in each form of `<nvram>`. A clone of each runs beside its source, without it, and the result says so where somebody can miss it. Deleted, and made from its backup twice: the first has it all back with nothing to say, the second is a copy like any other, and both run.
 
 ### 5.6 More VMs than Linux has room for by itself
 
@@ -705,6 +719,19 @@ Clone a VM that uses systemd-networkd (Ubuntu's cloud images) on a NAT network, 
 addresses. Before 2.18.0 dnsmasq knew them by the machine-id both disks hold and gave them the same one. A network
 made before does it from the next time it starts.
 
+So once more on a host upgraded from 2.17.0 that hasn't restarted since (`virsh net-dumpxml` has no `dhcp-ignore-clid`,
+with `--inactive` it has):
+1. A clone of each starter image, with "own identity" on and off, beside its source. Each has an address of its own, as its
+   seed has the guest ask by its network card (`dhcp-identifier: mac`). Arch's hasn't, as its cloud-init drops that line, and
+   the clone's result says what to do.
+2. A VM from `virt-install` and one from an ISO have no seed. Clone one, run both: they have one address, and the source has
+   lost it. The clone's result said so, with a command. Run it in the clone as it stands there, restart the clone, start the
+   source: each has its own. So says a VM made from a backup of one. Once with a Debian that has `/var/lib/dbus/machine-id` as
+   a file: with only the other one removed, `systemd-machine-id-setup` gives the old ID back from there.
+3. The clone has two leases then. `ip neigh flush dev vp0`, and its Network tab still shows the newer one.
+4. Restart the host, or that network with nothing on it: the same clone has an address of its own, and its result doesn't
+   mention one. A VM on libvirt's own network, `default`, always does.
+
 ---
 
 ## 18. Device passthrough
@@ -953,7 +980,7 @@ iptables -I INPUT -i lo -p tcp --dport 3260 -j DROP; (sleep 120; iptables -D INP
 11. **Two hosts, one NFS folder.** Restart one's VirtPilot while the other is downloading an ISO into it: the download gets done. Kill the service in the middle of one: only its own host sweeps the half file, at its next start. With one `BACKUP_ROOT` between them and the other's backup two months old (`createdAt` in its `manifest.json`), a restart of either leaves it there, and the Backups page says which host it is from.
 12. **Disks of VMs this host doesn't know**, as in 11, or made by hand: `qemu-img create -f qcow2 -F qcow2 -b <a template here> <volume>/vms/<any UUID>/disk.qcow2`. Deleting or moving the template asks and says where the disk is, "Delete anyway" and "Move anyway" do it, and the disk isn't touched. With a VM of this host built on it as well, with the volume away too, or with disks kept from one, it is refused, with `anyway=true` as without.
 
-13. **Mounted on use**: `autofs` with an indirect map and a timeout of 4 s (`nas -fstype=nfs4,rw,nobind 127.0.0.2:/srv/x`; without `nobind` it binds a local folder instead), and in fstab `noauto,x-systemd.automount,x-systemd.idle-timeout=4`. After each idle spell: figures on the Storage page, a VM made there, started, its snapshot. While it runs the share stays. With the folder gone from the server, "not mounted", saying that the host mounts it when it is used and that this failed; with the automounter stopped, that it is to be mounted. Nothing else may look at the folders meanwhile, an open Storage page included, or they are never idle.
+13. **Mounted on use**: `autofs` with an indirect map and a timeout of 4 s (`nas -fstype=nfs4,rw,nobind 127.0.0.2:/srv/x`; without `nobind` it binds a local folder instead), and in fstab `noauto,x-systemd.automount,x-systemd.idle-timeout=4`. After each idle spell: figures on the Storage page, a VM made there, started, its snapshot. The same with `umount` a moment after the page has shown it, as autofs does by itself with `strictexpire`. While the VM runs the share stays. With the folder gone from the server, "not mounted", saying that the host mounts it when it is used and that this failed; with the automounter stopped, that it is to be mounted. Nothing else may look at the folders meanwhile, an open Storage page included, or they are never idle.
 14. **A file system without figures**: any FUSE file system without `statfs` (`stat -f -c '%b %a'` says `0 0`). Upload, download, VM, clone and a disk moved there and back; the Storage page says that it doesn't say how full it is.
 
 SMB: kernel 6.8's client can hang for good when the server goes in the middle of a write, with QEMU in state D and a reboot as the only way out. Do that one last.
@@ -1035,9 +1062,38 @@ On disposable VMs of Ubuntu 24.04, which `cloud-init` can set up like this from 
 
 ---
 
+## 27. One VirtPilot for hours
+
+Most of these checks restart it, or find it just started, and what piles up in it shows only after long use.
+
+1. `systemctl show virtpilot -p Environment` has `MALLOC_ARENA_MAX=2` after an install, and after an upgrade from 2.18.4. `update.sh` a second time leaves it in the unit once.
+2. `VmRSS` in `/proc/<pid>/status`, a hundred sign-ins, and again: below 200 MB on 40 CPUs (2.18.4: from 99 to 734), 130 to 150 on three (533). `GET /api/vms` takes as long as before.
+3. Sections 4 to 25 as far as they don't restart it, side by side, with one process under all of them. Every 30 seconds note its memory, open files and children, and how long `/health`, `/api/vms` and `/api/storage/dirs` take. Afterwards, with the VMs gone: no child is left, files and memory are about what they were ten minutes after it had started, and it answers as quickly.
+4. Leave a running VM's page for a minute after having looked at it for one, and open it again: its Live charts start over. Another page in between for a few seconds: they go on.
+
+---
+
 ## Findings log
 
 Append per-run findings here. Format: `### YYYY-MM-DD — vX.Y.Z (host)` then bullet list.
+
+### 2027-01-02 — 2.18.4 as released, and what 2.18.5 puts right (bp7 and a nested host)
+
+The released 2.18.4 went on by the dashboard's own button: from 2.17.0 on bare metal in 62 s, with a forwarded port answered every second of it, and from 2.18.3 on a nested host in 54 s. Everything of before was there and worked. Then that upgraded host ran every kind of check side by side, with one VirtPilot under all of them that nothing restarted. Section 27 is that check, and nobody had done it before.
+
+- **After 71 minutes VirtPilot held 1,009 MB, and its list of storage directories took 3 to 14 seconds.** Checking a password takes 16 MB in one of its 64 threads for files, glibc gives each thread a store of its own, and what has been in one stays there. New in 2.18.0, with those threads. Every pass until then had restarted VirtPilot between its suites, so none saw it. They share two stores now: 319 MB at the most in 58 minutes of the same, and level at the end. A hundred sign-ins on a host with three CPUs took the released version from 135 to 533 MB, and this one from 88 to 152.
+- **Two suites that had been whole on every other host were red on this one: a copy had taken its source's address.** Its network was from 2.17.0 and hadn't started again since, so its DHCP server still went by what a guest calls itself, and a copy calls itself what its source does. VirtPilot's own seeds have the guest ask by its network card, which eight of the nine starter images take up and Arch's doesn't. So it takes an Arch VM, or one without a seed, from an ISO or `virt-install`. A network can't be changed under running VMs, and a LAN's server isn't VirtPilot's, so the copy's result says it, with a command that puts it right (17.7: 43 checks, one with each image).
+- The check of that command found the next: a VM with two leases was shown with the older one, in Lock IP and new forwards too. Since 2.16.0.
+- **A red line that was the suites' own doing led to what deleting a VM leaves.** `virt-install` in one of them had made a storage pool of a folder that another one used, so a file went that should have stayed. Reading on from there: `virsh undefine --storage` takes the VM away first, and ends as failed if one of its disks can't go. VirtPilot then said that deleting had failed and did no more, and the VM's forwards, firewall, locked address and backup schedule stayed. In every version so far. And a disk that was left on purpose was named to nobody. 6 of 14 checks before, all of them now (5.5, item 11).
+- **That code, read once more before the commit, had a worse one in it, and that is an old one too:** the question whether another VM has a disk was only asked of disks given by their path. Terraform's libvirt provider gives every disk by pool and volume, so deleting such a VM took a disk that another one had too, or the base image that others are built on. A review by somebody who hadn't written it found the same by itself, and with it: disks left without a word where their storage was away or a snapshot was `virsh`'s, an ISO of VirtPilot's deleted for having been a VM's hard disk, and that the new code refused to delete a VM for sharing a device with another one, though nothing would have happened to that. Nothing outside a VM's own folders refuses its deletion now. What another VM needs stays, and every file that stays is named (50 checks). A VM made the way that provider makes it, started, backed up and taken apart from VirtPilot for the first time: 45 checks (5.5, item 12).
+- **What else can a copy not share with its source?** 13 VMs with something in them that only one on a host can have, each cloned and started beside the clone: 6 of them didn't, or couldn't be cloned at all. Now all do (5.5, item 13). Read again after that, the first cure took a tap device's name from a VM that was restored after it had been deleted, when nobody else has it any more; 2.18.4 gave it back. So a copy is without only what another VM here has (54 checks).
+- The command that gives a copy a machine ID of its own did nothing where D-Bus keeps that ID in a file of its own, as on many a Debian: `systemd-machine-id-setup` takes it from there. Tried in copies of eight distributions, two of them with that file as well: 42 checks. Not in a new VM: during its first boot the same program says "Reusing machine ID" and changes nothing.
+- That answer, like the one of a clone, has something for somebody to do in it, and was gone after 15 seconds.
+- **The pass on the finished version had five red lines that the one before hadn't, on the shares that are mounted on use.** They were mounted each time in a tenth of a second, and VirtPilot said that it had failed. It keeps a share's answer for two seconds, and the suite had taken the share off by hand within those, as another one had just looked at it. Asking is what has it mounted, so a good answer from before doesn't count once it is off (21, item 13). Since 2.18.3, and by itself only where autofs is told not to count a look as use (`strictexpire`): 27 of 125 looks within 45 seconds there said that it isn't mounted, and none of 134 as autofs comes. Now none of 142, though the share was taken off 15 times in them.
+- A VM's Live charts went on from the last visit, with a line across the time between. Found by reading everything that VirtPilot keeps in memory.
+- **A second review of the code that deletes, on a host of its own, found that it had taken on three ways to delete too much that 2.18.4 hasn't:** a copy that somebody had made of a snapshot's file, by its name; the newest data of a disk that the VM only had while it ran; and the UEFI variables of a VM that shares them. And it kept silent about a file in the VM's own folder that it can't delete. 6 of 18 checks before, all of them now. It also found older ones, which 2.18.5 doesn't touch: they come next.
+
+The whole pass, on the build before the last of these fixes: 70 suites, 2,115 of 2,120 checks, the five being that share. On the finished one: 71 suites, 2,164 of 2,164. One VirtPilot ran under the first 54 minutes of it, with between 92 and 422 MB, half of the time under 260 MB, and level at the end.
 
 ### 2027-01-01 — what the last look at the host after 2.18.3 found, and 2.18.4 puts right (bp7)
 

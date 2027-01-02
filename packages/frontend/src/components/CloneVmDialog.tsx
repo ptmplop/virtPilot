@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/Input';
 import { StorageDirSelect } from '@/components/StorageDirSelect';
 import { useCloneVm } from '@/hooks/useVms';
 import { failureToast } from '@/lib/api';
+import { UNTIL_CLOSED } from '@/lib/toasts';
 import type { VmStatus } from '@/types';
 
 interface Props {
@@ -42,7 +43,7 @@ export function CloneVmDialog({ open, vmUuid, vmName, vmStatus, onClose }: Props
         })
         .then((created) => {
           onClose();
-          created.warnings.forEach((w) => toast.warning(w, { duration: 15_000 }));
+          created.warnings.forEach((w) => toast.warning(w, UNTIL_CLOSED));
           navigate(`/vms/${created.uuid}`);
           return created;
         }),

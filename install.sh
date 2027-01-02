@@ -727,6 +727,11 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/packages/backend/dist/index.js
 EnvironmentFile=${INSTALL_DIR}/packages/backend/.env
+# glibc gives every thread a store of memory of its own, and keeps what it has been given. VirtPilot
+# has 64 for files that don't answer (lib/threadPool.ts), and checking a password takes 16 MB in one
+# of them: a gigabyte after some 64 sign-ins. Starting a process takes the longer the more there is,
+# and nothing else is served meanwhile (measured, 2.18.0 to 2.18.4). So they share two.
+Environment=MALLOC_ARENA_MAX=2
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

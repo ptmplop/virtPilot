@@ -14,6 +14,7 @@ import { isSeed } from './cloudInitService.js';
 import { agentAnswers, agentMayListen } from './guestAgent.js';
 import { ALL_DAY, asFile, assertMemoryNotSaved, changeDefinition, dropSavedMemory, findVm, getWholeXml, isLive, listDomains, needVm, parseDomInfo, parseStatus, readVmDisks, virsh, type VmBasics } from './domain.js';
 import { assertNothingBuiltOn, forgetCachedChain, mergeEverything } from './imageLayers.js';
+import { nvramIsShared } from './nvram.js';
 import { assertDisksReady, getVmDisks, whyPaused } from './vmDisks.js';
 import { heldBecause, holdVm, HOLD_FROM_CHANGE } from './vmHold.js';
 import { orderForOnce, withBootOrder, withNoneEmptyOnUsb } from '../lib/domainEdits.js';
@@ -578,20 +579,18 @@ export async function hardRebootVm(nameOrId: string): Promise<string> {
 }
 
 /**
- * Removes a VM from libvirt, running or not, its snapshots with it. With `deleteStorage` its disks
- * go too where they are in one of libvirt's own pools: those in VirtPilot's folders are the
- * caller's to delete. Without, each disk ends up whole in one file first, as what is in a layer
+ * Removes a VM from libvirt, running or not, its snapshots with it. Its disks are the caller's to delete
+ * afterwards: `undefine --storage` takes the VM away first, and then says that it failed if one of them
+ * can't be deleted. With `keepDisks` each ends up whole in one file before that, as what is in a layer
  * would be lost to whoever keeps the disk.
  */
-export async function deleteVm(vmUuid: string, deleteStorage = false): Promise<string> {
-  const trace: TraceEntry[] = [];
-  if (!deleteStorage) await assertNothingBuiltOn(vmUuid, await readVmDisks(vmUuid, 'saved'));
+export async function deleteVm(vmUuid: string, { keepDisks = false } = {}, trace: TraceEntry[] = []): Promise<void> {
+  if (keepDisks) await assertNothingBuiltOn(vmUuid, await readVmDisks(vmUuid, 'saved'));
+  const nvram = await nvramIsShared(vmUuid) ? '--keep-nvram' : '--nvram';
   await powerOff(vmUuid, trace);
-  const disks = (await readVmDisks(vmUuid, 'saved')).filter((disk) => disk.device === 'disk' && disk.source);
-  if (!deleteStorage && disks.some((disk) => layerTarget(disk.source, vmUuid))) await mergeEverything(vmUuid, trace);
+  if (keepDisks && (await readVmDisks(vmUuid, 'saved')).some((disk) => layerTarget(disk.source, vmUuid))) await mergeEverything(vmUuid, trace);
 
-  // Its disks by name. "All storage" to virsh is also the disc in its CD drive, which other VMs use.
-  const flags = ['--snapshots-metadata', '--nvram', '--tpm', ...(deleteStorage && disks.length > 0 ? ['--storage', disks.map((disk) => disk.target).join(',')] : [])];
+  const flags = ['--snapshots-metadata', nvram, '--tpm'];
   // Incremental backups leave checkpoints on the domain, and libvirt refuses to
   // undefine a domain that still has checkpoint metadata unless told to drop it
   // — most visibly on a "keep the storage" delete, where nothing else clears
@@ -603,7 +602,6 @@ export async function deleteVm(vmUuid: string, deleteStorage = false): Promise<s
     if (!/unsupported option|unrecognized option|command 'undefine' doesn't support/i.test(String(err))) throw err;
     await virsh(['undefine', vmUuid, ...flags], trace, 120_000);
   }
-  return formatTrace(trace);
 }
 
 // ─── NICs ─────────────────────────────────────────────────────────────────────
@@ -740,6 +738,7 @@ const vmStatsPrev = new Map<string, {
 }>();
 const vmStatsHistory = new Map<string, VmStatsSample[]>();
 const VM_STATS_HISTORY = 30;
+const VM_STATS_GAP_MS = 30_000;
 
 function parseDomStats(out: string): Map<string, number> {
   const result = new Map<string, number>();
@@ -810,6 +809,11 @@ export async function getVmStats(nameOrId: string): Promise<VmStatsResponse | nu
       vcpuCount,
     };
 
+    // An open page asks every three seconds. One that is opened again later starts its chart over,
+    // which would draw a line across the time between.
+    for (const [vm, samples] of vmStatsHistory) {
+      if (now - samples[samples.length - 1].timestamp > VM_STATS_GAP_MS) vmStatsHistory.delete(vm);
+    }
     const hist = vmStatsHistory.get(name) ?? [];
     hist.push(sample);
     if (hist.length > VM_STATS_HISTORY) hist.shift();

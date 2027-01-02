@@ -1,7 +1,8 @@
 // Changes to a libvirt definition, made as text so that whatever isn't being
 // changed stays exactly as libvirt wrote it.
 
-import { parseDomainDisks, type DomainDisk } from './domainDisks.js';
+import { randomUUID } from 'crypto';
+import { parseDomainDisks, unescapeXml, type DomainDisk } from './domainDisks.js';
 import { stripBackingStores } from './hostdevXml.js';
 import { escapeXml } from './validate.js';
 
@@ -19,6 +20,10 @@ export function withDiskSource(xml: string, target: string, file: string): strin
     // A function, as "$" means something in a replacement string and is allowed in a path.
     : stripBackingStores(block).replace(/(<source\b[^>]*?\bfile=)(['"]).*?\2/, (_all, before: string, quote: string) => `${before}${quote}${escapeXml(file)}${quote}`)));
 }
+
+/** Has a VM's UEFI variables in this file. libvirt takes two forms, and one for a device or a server has a `type` that a file's path doesn't go with. */
+export const withNvramAt = (xml: string, file: string): string => xml.replace(/<nvram\b([^>]*)(?<!\/)>[\s\S]*?<\/nvram>/, (_all, about: string) =>
+  `<nvram${about.replace(/\s+type=(['"]).*?\1/, '')}>${escapeXml(file)}</nvram>`);
 
 /** Which place a drive has on SATA, with six to a controller. Without an address it is the one its name says: `sdc` is third. */
 function placeOnSata({ target, xml }: DomainDisk): number {
@@ -71,6 +76,76 @@ export function orderForOnce(disks: readonly DomainDisk[], device: 'disk' | 'cdr
   const able = disks.filter((d) => d.source && !isSeed(d.source)).sort((a, b) => (a.bootOrder ?? Infinity) - (b.bootOrder ?? Infinity));
   const first = able.filter((d) => d.device === device);
   return first.length === 0 ? null : [...first, ...able.filter((d) => d.device !== device)].map((d) => d.target);
+}
+
+const SOURCE = /[ \t]*<source\b(?:[^>]*\/>|[^>]*>[\s\S]*?<\/source>)\n?/g;
+const valueOf = (tag: string, name: string): string => unescapeXml(tag.match(new RegExp(`\\b${name}=(['"])(.*?)\\1`))?.[2] ?? '');
+
+export interface Unclaimed {
+  xml: string;
+  /** What it lost that somebody may miss: names of tap devices, and what a serial port listened on or was written to. */
+  taps: string[];
+  ports: string[];
+  /** All that only one VM can have of what the definition asks for, in a form to compare. */
+  claims: string[];
+}
+
+/**
+ * A copy's definition without what only one VM on a host can have and, by `taken`, one there does: a tap device by a
+ * name of its own, ports and sockets to listen on, files to write to, a number on vsock. libvirt picks others where it
+ * can, and a serial port for which it can't is a plain one. Its guest is told that it is on another machine.
+ */
+export function withoutClaims(definition: string, uuid: string, taken: (claim: string) => boolean = () => true): Unclaimed {
+  const taps = new Set<string>();
+  const ports = new Set<string>();
+  const claims = new Set<string>();
+  const isTaken = (claim: string): boolean => {
+    claims.add(claim);
+    return taken(claim);
+  };
+  let xml = definition.replace(/<interface\b[^>]*>[\s\S]*?<\/interface>/g, (nic) => nic.replace(/[ \t]*<target\b[^>]*\bdev=[^>]*\/>\n?/, (tag) => {
+    // One that somebody makes for it beforehand is all it can use.
+    if (valueOf(tag, 'managed') === 'no') return tag;
+    const name = valueOf(tag, 'dev');
+    // One of libvirt's own, made at the last start of a VM that was running.
+    if (/^(?:vnet|macvtap|macvlan)\d+$/.test(name)) return '';
+    if (!isTaken(`tap ${name}`)) return tag;
+    taps.add(name);
+    return '';
+  }));
+
+  xml = xml.replace(/<(serial|parallel|console|channel)\b[^>]*>[\s\S]*?<\/\1>/g, (device, kind: string) => {
+    const quiet = device.replace(/[ \t]*<log\b[^>]*\/>\n?/, (log) => {
+      const file = valueOf(log, 'file');
+      if (!isTaken(file)) return log;
+      ports.add(file);
+      return '';
+    });
+    if (/^<\w+\b[^>]*\btype=['"]pty/.test(quiet)) return quiet;
+    // One that calls out can do so beside its source, and a pty is made at every start.
+    const own = (quiet.match(SOURCE) ?? []).filter((source) => /\b(?:path|service)=/.test(source) && valueOf(source, 'mode') !== 'connect');
+    if (!own.map((source) => isTaken(valueOf(source, 'path') || `port ${valueOf(source, 'service')}`)).some(Boolean)) return quiet;
+    const open = (type: string) => quiet.replace(/\btype=(['"]).*?\1/, `type='${type}'`).replace(SOURCE, '').replace(/[ \t]*<protocol\b[^>]*\/>\n?/, '');
+    // libvirt makes a socket for a channel that doesn't say which.
+    if (kind === 'channel') return /<target\b[^>]*\btype=['"]virtio/.test(quiet) ? open('unix') : quiet;
+    for (const source of own) ports.add(valueOf(source, 'path') || `${valueOf(source, 'host')}:${valueOf(source, 'service')}`);
+    return open('pty');
+  });
+
+  const withoutSocket = (tag: string) => tag.replace(/\s+socket=(['"])(.*?)\1/, (socket, _quote: string, file: string) => (isTaken(unescapeXml(file)) ? '' : socket));
+  xml = xml
+    .replace(/<graphics\b[^>]*>/g, (tag) => {
+      const any = withoutSocket(tag.replace(/\bport=['"][^'"]*['"]/, 'port="-1"').replace(/\bwebsocket=['"](\d+)['"]/, (port, number: string) => (isTaken(`port ${number}`) ? 'websocket="-1"' : port)));
+      return /\bautoport=/.test(any) ? any.replace(/\bautoport=['"][^'"]*['"]/, 'autoport="yes"') : any.replace(/^<graphics\b/, '<graphics autoport="yes"');
+    })
+    .replace(/<listen\b[^>]*\btype=['"]socket['"][^>]*>/g, withoutSocket)
+    .replace(/(<vsock\b[^>]*>\s*)(<cid\b[^>]*\/>)/, (both, vsock: string, cid: string) => (valueOf(cid, 'auto') === 'yes' || isTaken(`vsock ${valueOf(cid, 'address')}`) ? `${vsock}<cid auto="yes"/>` : both))
+    .replace(/(<entry name=['"]uuid['"]>)[^<]*/, `$1${uuid}`)
+    // By this Windows knows that it has been copied, which a domain controller has to.
+    .replace(/(<genid>)[^<]*/, `$1${randomUUID()}`)
+    // virt-manager shows it in place of the name.
+    .replace(/^ {2}<title>[\s\S]*?<\/title>\n/m, (title) => (isTaken(title.trim()) ? '' : title));
+  return { xml, taps: [...taps], ports: [...ports], claims: [...claims] };
 }
 
 const BOOT_NETWORK = 'io.systemd.credential.binary:network.network.zzzz-virtpilot=';

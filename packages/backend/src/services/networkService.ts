@@ -8,6 +8,7 @@ import { validateBridgeName, validateNicName, validateNetworkName, validateIpv4 
 import { readJsonList, writeJsonList } from '../lib/jsonFile.js';
 import {
   IGNORE_CLIENT_ID_FLAG,
+  goesByNics,
   natNetworkXml,
   parseDnsServers,
   parseHostRoutes,
@@ -752,6 +753,15 @@ export function updateNetworkDefinitions(): Promise<void> {
       }
     }
   });
+}
+
+/**
+ * Whether a copy on a NIC's network is sure to get an address of its own there. Only one of ours that has
+ * started since 2.18.0 is known to go by NICs: any other DHCP server may go by the machine-id, which copies share.
+ */
+export async function tellsCopiesApart(source: string): Promise<boolean> {
+  const name = (await readNetworks()).find((n) => n.libvirtName && (n.libvirtName === source || n.bridge === source))?.libvirtName;
+  return !!name && goesByNics(await virsh(['net-dumpxml', name]).catch(() => ''));
 }
 
 /**

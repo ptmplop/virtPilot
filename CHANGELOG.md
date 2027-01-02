@@ -3,6 +3,32 @@
 All notable changes to VirtPilot are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.18.5] - 2027-01-02
+
+**VirtPilot stays small and quick, however often somebody signs in.** Since 2.18.0 it kept more of the host's memory with each sign-in, and its pages got slower with it. The upgrade puts an end to that, and gives the memory back.
+
+**Coming from 2.17.0 or older?** Everything new is in [2.18.0](https://github.com/ptmplop/virtPilot/releases/tag/v2.18.0), most of the fixes since are in [2.18.4](https://github.com/ptmplop/virtPilot/releases/tag/v2.18.4), and two things matter before you upgrade:
+
+- **Do it before you next restart a host where you have used "Upgrade all" for its packages.** Since 1.21.0 that button could have the host's boot image rebuilt without a single driver, and a host whose system disk needs one then doesn't start again. This upgrade finds such an image and rebuilds it.
+- **With two-factor authentication on, the dashboard of 2.17.0 can't start the upgrade.** Run `sudo bash /usr/local/virtpilot/update.sh` on the host this once.
+
+### Fixed
+
+- **Signing in no longer costs VirtPilot memory that it never gives back.** Since 2.18.0, each sign-in, and each failed attempt, could leave it with another 16 MB until it was next restarted: 400 MB in all on a host with three CPUs, and up to a gigabyte on a large one. That memory was missing for VMs, and the more VirtPilot held, the longer everything took that runs a command on the host, which is most of what its pages show. Until you upgrade, `sudo systemctl restart virtpilot` gives it back, and VMs go on running.
+- **Deleting a VM no longer takes a disk that another VM needs.** A disk can be given to a VM by libvirt's storage pool and volume in place of its path, as Terraform does it, and VirtPilot didn't look at those when it asked whether another VM has the same one, or is built on it. Deleting a VM with its storage then deleted it from under the other one, and so did deleting the disks that a VM had left. Such a disk stays now, and the answer names it and the VM that needs it. Where VirtPilot did notice the other VM, it used to refuse the deletion altogether. An ISO or a template of VirtPilot's that a VM has as a hard disk stays too, and so do a VM's UEFI variables while another VM has them in the same file, as a copy made by hand can.
+- **A clone that can end up at its source's address says so.** Many Linux guests tell a DHCP server who they are by their machine ID, and a clone has its source's. VirtPilot has the VMs it sets up ask by their network card instead. One that was installed from an ISO, made with another tool, or runs Arch Linux goes on as it was, and where the DHCP server goes by that ID both got one address, and the source lost its connection. That can be a server on your LAN, or a network that VirtPilot made before 2.18.0 and that hasn't started again since, as it does when the host restarts. The result of such a clone now has the command that gives it an ID of its own. The same goes for a VM made from a backup.
+- **A VM that was installed anew shows the address it has.** For up to an hour it can have two DHCP leases, and VirtPilot went by the older one, so the Network tab, Lock IP and a new port forward could take an address that the VM no longer had.
+- **Deleting a VM with its storage is done in full, and says what is still there.** When libvirt couldn't delete one of a VM's disks, VirtPilot said that deleting had failed, although the VM was gone, and its port forwards, firewall rules, locked address and backup schedule stayed. They go now, and the disk is named, with the reason. So is every disk that VirtPilot leaves where it is, which it had said nothing about: one that another tool made and that is in none of libvirt's storage pools, what a disk was built on, one whose storage isn't there at the time, and whatever VirtPilot isn't allowed to delete in the VM's own folder. What snapshots added beside such a disk is deleted.
+- **A copy of a VM starts beside its source.** Where another tool had given a VM something that only one on a host can have, its clone kept it and couldn't start: a name for its tap device, a fixed port for VNC over WebSocket, a number on vsock, or a serial port that listens on the network or is written to a file. With the VM's own UUID in its SMBIOS table it couldn't be cloned at all, and said so only once its disks had been copied. And where its definition had its UEFI variables in the longer of libvirt's two forms, its clone went on with the same file. The copy gets others now, and its result says what it goes without. The same goes for a VM made from a backup, and where the original is gone by then, it has all of that back.
+- **A share that the host mounts when it is used isn't said to be away while all is well.** If the host took it off within two seconds after VirtPilot had looked at it, the next look said that mounting it had failed, and a VM with a disk there wasn't started. Since 2.18.3.
+- **Deleting a VM no longer leaves errors in the activity log for disks that are gone.** libvirt said of each one that it has to be removed by hand, which VirtPilot did a moment later.
+- **A backup or a clone that can't be made says why.** For a VM whose disks are volumes or devices it said that none of them is an image file, which for a volume often isn't so. Now it says what each disk is.
+- **A VM's Live charts start over when its page is opened again after a while.** They went on from the last visit, with a line drawn across the time between.
+
+### Changed
+
+- **A message that leaves you something to do stays until you close it.** After a clone, a restore, a deletion that left a file behind, or a starter set with downloads that failed, it was gone after 15 seconds, or had no button to close it.
+
 ## [2.18.4] - 2027-01-01
 
 **More than 64 VMs can run on a host, new ones come up right from more images and on more networks, and deleting a VM frees the address that was locked for it.** The upgrade raises the limit that stopped the 65th VM, and frees what VMs deleted earlier have left behind.

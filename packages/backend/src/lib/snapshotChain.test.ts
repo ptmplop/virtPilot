@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { foldable, isPassingLayer, layerTarget, unread, type ImageTree } from './snapshotChain.js';
+import { foldable, isPassingLayer, layerTarget, madeByUs, unread, type ImageTree } from './snapshotChain.js';
 
 const T = '/templates/noble.qcow2';
 const D = '/vms/u/disk.qcow2';
@@ -120,6 +120,20 @@ describe('unread, of what nobody can vouch for', () => {
     const [s1, again] = [at('s1'), at('s1', '/san/b')];
     expect(unread(tree([s1, D, T], [s1, again]), [s1, again])).toEqual([]);
     expect(unread(tree([D, T], [s1, again]), [s1])).toEqual([s1, again]);
+  });
+});
+
+describe('madeByUs', () => {
+  const U = '3633a961-f385-4494-8df1-237787710c4f';
+  const of = (...names: string[]) => names.map((name) => `/pool/${U}-vda-${name}.qcow2`);
+
+  it('takes the layers it knows of, by their names, and those that only VirtPilot names so', () => {
+    const files = of('one', 'revert-1766000000000', 'vpbk-20270102T030000Z-0a1b2c', 'vpclone-mjv3k2ab');
+    expect(madeByUs(files, [`/other/way/to/it/${U}-vda-one.qcow2`])).toEqual(files);
+  });
+
+  it('leaves a copy that somebody made of one, and a layer of a snapshot nobody knows of any more', () => {
+    expect(madeByUs(of('one.before-upgrade', 'one-copy', 'two', 'revert-old'), of('one'))).toEqual([]);
   });
 });
 

@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { useDeleteVm } from '@/hooks/useVms';
 import { apiErrorMessage, isStorageAway } from '@/lib/api';
+import { UNTIL_CLOSED } from '@/lib/toasts';
 
 // Deleting a VM always asks the same question, from the list or from the VM's own page:
 // undefine it, and keep or delete its disk images.
@@ -26,7 +27,7 @@ export function DeleteVmDialog({
   const run = async (deleteStorage: boolean, forget = false) => {
     try {
       const { warning } = await deleteVm.mutateAsync({ uuid: vmUuid, deleteStorage, ...(forget ? { forget } : {}) });
-      if (warning) toast.warning(warning, { duration: 15_000 });
+      if (warning) toast.warning(warning, UNTIL_CLOSED);
       else toast.success(`${vmName} deleted`);
       onClose();
       onDeleted?.();

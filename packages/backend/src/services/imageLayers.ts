@@ -15,7 +15,7 @@ import { assertRoom } from '../lib/diskRoom.js';
 import { withDiskSource } from '../lib/domainEdits.js';
 import { stripBackingStores } from '../lib/hostdevXml.js';
 import { conflict, failureOf, HttpError } from '../lib/httpError.js';
-import { foldable, isPassingLayer, layerTarget, readIn, unread, type Fold, type ImageTree } from '../lib/snapshotChain.js';
+import { foldable, isPassingLayer, layerTarget, madeByUs, readIn, unread, type Fold, type ImageTree } from '../lib/snapshotChain.js';
 import type { SnapshotRecord } from '../lib/snapshotXml.js';
 import { isKeptOut } from '../lib/storageErrors.js';
 import { assertCanWriteBeside, backingOf, chainOf, fileExists, mayBeThere } from './diskChain.js';
@@ -176,6 +176,28 @@ export async function filesOf(vmUuid: string, snapshots: readonly SnapshotRecord
   const disks = images([...now, ...saved, ...(await Promise.all(snapshots.map((snap) => asTaken(snap).catch(() => snap)))).flatMap((snap) => snap.disks)]);
   const chains = await Promise.all([...new Map(disks.map((disk) => [disk.source, disk])).values()].map((disk) => chainOf(disk, { asFarAsThere: true }).catch(() => [disk.source])));
   return [...chains.flat(), ...snapshots.flatMap((snap) => snap.layers.map(({ file }) => file))];
+}
+
+/**
+ * What a VM's disk is made of, as far as it can be read: the image it was before its snapshots, every layer they
+ * started on that, and what the image is built on itself. `beside` are all files there that go by the name of a layer
+ * of this VM's: some may be copies that somebody made.
+ */
+export async function partsOf(disk: DomainDisk, vmUuid: string, snapshots: readonly SnapshotRecord[]): Promise<{ image: string; layers: string[]; beside: string[]; under: string[] }> {
+  const chain = await chainOf(disk, { asFarAsThere: true, evenIfClosed: true });
+  const own = ownIn(chain, vmUuid);
+  const image = own[own.length - 1];
+  const layers = own.slice(0, -1);
+  const folder = path.dirname(image);
+  const beside = (await namesIn(folder)).map((name) => path.join(folder, name)).filter((file) => layerTarget(file, vmUuid) && file !== image);
+  // With several snapshots there are some it isn't on right now. One on another image is of a disk the VM has let go of,
+  // and what is newest of that disk is in it.
+  for (const file of madeByUs(beside, snapshots.flatMap((snap) => snap.layers.map((layer) => layer.file)))) {
+    if (layers.includes(file)) continue;
+    const its = await chainOf({ source: file, format: 'qcow2' }, { asFarAsThere: true, evenIfClosed: true }).catch(() => []);
+    if (ownIn(its, vmUuid).includes(image)) layers.push(file);
+  }
+  return { image, layers, beside, under: chain.slice(own.length) };
 }
 
 /** The name of another file on record that is built on this one, if there is any. */

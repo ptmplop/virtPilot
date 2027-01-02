@@ -53,6 +53,20 @@ export function withClientIdsIgnored(xml: string): string | null {
   return named.replace(/<\/network>/, `  <dnsmasq:options>\n    ${option}\n  </dnsmasq:options>\n</network>`);
 }
 
+/** Whether a network's DHCP server knows VMs by their NICs, going by the definition it runs with. */
+export function goesByNics(live: string): boolean {
+  return live.includes(IGNORE_CLIENT_ID);
+}
+
+/**
+ * Whether a copy of this VM asks for an address by its machine-id, which is its source's. A seed of ours has it ask by
+ * its network card instead (`dhcp-identifier`), but there is none for a VM with no user on record, and on Arch
+ * cloud-init writes systemd-networkd's files itself and leaves that line out (measured).
+ */
+export function asksByMachineId(source: { username?: string; sourceTemplateFilename?: string } | null): boolean {
+  return !source?.username || /^arch(linux)?[^a-z]/i.test(source.sourceTemplateFilename ?? '');
+}
+
 /** DNS servers as sent with a new network: none, or a list of addresses. */
 export function parseDnsServers(raw: unknown): string[] {
   if (raw === undefined || raw === null || raw === '') return [];

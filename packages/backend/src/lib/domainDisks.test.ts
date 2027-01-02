@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseDomainDisks, unescapeXml } from './domainDisks.js';
+import { parseDomainDisks, unescapeXml, volumeAt, whatItIs } from './domainDisks.js';
 
 const RUNNING = `<domain type='kvm' id='3'>
   <devices>
@@ -72,7 +72,8 @@ describe('parseDomainDisks', () => {
 
   it('says what kind of source one is', () => {
     expect(at('vdb')).toMatchObject({ sourceType: 'block', source: '/dev/mapper/mpatha' });
-    expect(at('vdc')).toMatchObject({ sourceType: 'network', source: 'pool/image' });
+    expect(at('vdc')).toMatchObject({ sourceType: 'network', source: 'rbd:pool/image' });
+    expect([at('vdb'), at('vdc')].map(whatItIs)).toEqual(['vdb (the device /dev/mapper/mpatha)', 'vdc (on a server)']);
   });
 
   it('names a volume by its pool', () => {
@@ -103,6 +104,22 @@ describe('parseDomainDisks', () => {
 
   it('finds none in a domain without any', () => {
     expect(parseDomainDisks('<domain><devices/></domain>')).toEqual([]);
+  });
+});
+
+describe('volumeAt', () => {
+  const [disk] = parseDomainDisks("<disk type='volume' device='disk'><driver name='qemu' type='raw'/><source pool='ssd' volume='web'/><target dev='vda' bus='virtio'/></disk>");
+  const as = (found: string) => { const { source, sourceType } = volumeAt(disk, found); return [sourceType, source]; };
+
+  it('has the name that another VM can have the same disk by', () => {
+    expect(as('/srv/pool/web.qcow2')).toEqual(['file', '/srv/pool/web.qcow2']);
+    expect(as('/dev/vg0/web')).toEqual(['block', '/dev/vg0/web']);
+    const [ceph] = parseDomainDisks("<disk type='network' device='disk'><driver name='qemu' type='raw'/><source protocol='rbd' name='libvirt/web'><host name='10.0.0.5'/></source><target dev='vda' bus='virtio'/></disk>");
+    expect(as('libvirt/web')).toEqual([ceph.sourceType, ceph.source]);
+  });
+
+  it('leaves it as it is where libvirt has no such name, or none at all', () => {
+    for (const found of ['', 'gluster://10.0.0.5/vol/web', 'ip-10.0.0.5:3260-iscsi-iqn.2026-01.a:b-lun-1']) expect(as(found)).toEqual(['volume', 'ssd/web']);
   });
 });
 

@@ -9,15 +9,27 @@ import path from 'path';
 import { unescapeXml } from '../lib/domainDisks.js';
 import { arrivingName } from '../lib/moveFile.js';
 import { fileExists } from './diskChain.js';
+import { getVmXml, savedDefinitions } from './domain.js';
 import { qemuImg } from './safeExec.js';
+import { identityOf } from './storageDirService.js';
 import { openToQemu } from './storageHealth.js';
 import { makeImage } from './storageService.js';
 import type { TraceEntry } from './traceService.js';
 
-/** Where a VM's definition says its UEFI variables are, or null for a BIOS VM. */
+/** The file a VM's definition has its UEFI variables in, or null for a BIOS VM, and for one that has them in no file. */
 export function nvramOf(domainXml: string): string | null {
-  const file = domainXml.match(/<nvram\b[^>]*>([^<]+)<\/nvram>/)?.[1];
-  return file ? unescapeXml(file.trim()) : null;
+  const it = domainXml.match(/<nvram\b[^>]*(?<!\/)>([\s\S]*?)<\/nvram>/)?.[1].trim() ?? '';
+  const file = it.startsWith('<') ? it.match(/<source\b[^>]*?\bfile=(['"])(.*?)\1/)?.[2] : it;
+  return file ? unescapeXml(file) : null;
+}
+
+/** Whether another VM has them in the same file, as one made by hand from a copied definition does. */
+export async function nvramIsShared(vmUuid: string): Promise<boolean> {
+  const mine = nvramOf(await getVmXml(vmUuid));
+  if (!mine) return false;
+  const theirs = (await savedDefinitions(vmUuid)).flatMap((xml) => nvramOf(xml) ?? []);
+  const it = await identityOf(mine);
+  return (await Promise.all(theirs.map(identityOf))).includes(it);
 }
 
 /**

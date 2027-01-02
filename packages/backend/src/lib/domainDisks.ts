@@ -5,7 +5,7 @@ export interface DomainDisk {
   target: string;
   device: 'disk' | 'cdrom';
   bus: string;
-  /** The file or device it reads, or `pool/volume` for one that is named that way. Empty for a drive with no disc in it. */
+  /** The file or device it reads, or `pool/volume` or `protocol:name` for one that is given that way. Empty for a drive with no disc in it. */
   source: string;
   /** What the source is to libvirt: 'file', 'block', 'network', 'volume'. */
   sourceType: string;
@@ -36,12 +36,26 @@ function attribute(tag: string | undefined, name: string): string | undefined {
 }
 
 function sourceOf(tag: string | undefined): string {
-  const volume = attribute(tag, 'volume');
-  return attribute(tag, 'file') ?? attribute(tag, 'dev') ?? attribute(tag, 'name') ?? (volume === undefined ? '' : `${attribute(tag, 'pool')}/${volume}`);
+  const [volume, name] = [attribute(tag, 'volume'), attribute(tag, 'name')];
+  const elsewhere = name !== undefined ? `${attribute(tag, 'protocol')}:${name}` : volume !== undefined ? `${attribute(tag, 'pool')}/${volume}` : '';
+  return attribute(tag, 'file') ?? attribute(tag, 'dev') ?? elsewhere;
 }
 
 /** Whether it is a disk kept in a file, which is what VirtPilot makes and all it can snapshot, grow or move. */
 export const isImage = (disk: DomainDisk): boolean => disk.device === 'disk' && disk.sourceType === 'file' && disk.source.startsWith('/');
+
+/** A disk that is given by a pool and a volume, by what `virsh vol-path` says that is: another VM can have it by that. */
+export function volumeAt(disk: DomainDisk, found: string): DomainDisk {
+  if (found.startsWith('/')) return { ...disk, source: found, sourceType: found.startsWith('/dev/') ? 'block' : 'file' };
+  // Ceph's, by the name that it has there. Every other kind has an address in front.
+  return /^[^/:]+\/[^/:]+$/.test(found) ? { ...disk, source: `rbd:${found}`, sourceType: 'network' } : disk;
+}
+
+/** What a disk is that isn't an image file, for a person. */
+export function whatItIs({ target, source, sourceType }: DomainDisk): string {
+  const what = { volume: `a volume in the storage pool ${source.split('/')[0]}`, block: `the device ${source}`, network: 'on a server' }[sourceType];
+  return what ? `${target} (${what})` : target;
+}
 
 /** What `parseDomainDisks` leaves out. libvirt has to be told to as well, or it takes "every disk" to mean these too. */
 export const otherTargets = (xml: string): string[] =>

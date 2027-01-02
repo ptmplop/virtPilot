@@ -87,7 +87,7 @@ async function mountsFor(wanted: string): Promise<Mount[]> {
   const mounts = readMounts();
   const on = mountOf(mounts, wanted);
   if (on?.fsType !== 'autofs') return mounts;
-  await answerOf({ ...on, mountPoint: wanted }, 'share', wanted);
+  await answerOf({ ...on, mountPoint: wanted }, 'share', wanted, false);
   return readMounts();
 }
 
@@ -171,12 +171,13 @@ async function atMost(ms: number, done: Promise<unknown>): Promise<void> {
 
 /**
  * A page takes the last answer if that was silence, and leaves finding out whether it is over to
- * the background: it asks again in a few seconds anyway.
+ * the background: it asks again in a few seconds anyway. Where an automounter has taken off what
+ * answered a moment ago, `isOn` is false and it is asked again, as that is what has it mounted.
  */
-async function answerOf(mount: Mount, as: 'share' | 'disk', folder: string): Promise<Answer> {
+async function answerOf(mount: Mount, as: 'share' | 'disk', folder: string, isOn = true): Promise<Answer> {
   const hurried = isForAPage();
   const known = answers.get(mount.mountPoint);
-  if (known && Date.now() - known.at < FRESH_MS && (hurried || known.state !== 'silent')) return known;
+  if (known && Date.now() - known.at < FRESH_MS && (known.state === 'ok' ? isOn : hurried || known.state !== 'silent')) return known;
   const question = ask(mount, as, folder);
   if (hurried) {
     if (known && known.state !== 'ok') return known;

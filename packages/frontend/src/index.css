@@ -364,6 +364,28 @@ html, body, #root { height: 100%; }
   margin-top: 1px !important;
 }
 
+/* One that stays until it is closed has a button for that (lib/toasts.ts), level with its first line. */
+[data-sonner-toast] [data-close-button] {
+  position: static !important;
+  order: 1;
+  flex-shrink: 0;
+  align-self: flex-start;
+  width: 24px !important;
+  height: 24px !important;
+  margin: -3px -6px 0 auto !important;
+  transform: none !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: hsl(var(--muted-foreground)) !important;
+}
+[data-sonner-toast] [data-close-button]:hover {
+  background: hsl(var(--muted)) !important;
+  color: hsl(var(--foreground)) !important;
+}
+[data-sonner-toast] [data-close-button]:focus-visible { box-shadow: none !important; outline-offset: -2px; }
+[data-sonner-toast] [data-close-button] svg { width: 14px; height: 14px; }
+
 /* VM console terminal: hide the xterm viewport scrollbar visually so it
    doesn't reserve horizontal space (wheel/keys still scroll). */
 .vp-terminal-host .xterm-viewport { scrollbar-width: none; }

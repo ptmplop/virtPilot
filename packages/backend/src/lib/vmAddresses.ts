@@ -32,16 +32,22 @@ export function parseDomIfAddr(output: string): NicAddress[] {
   return found;
 }
 
-/** `virsh net-dhcp-leases`: MAC to address, the newest row winning. */
+/**
+ * `virsh net-dhcp-leases`: MAC to address. A guest that was installed anew, or that calls itself something else
+ * than before, has two until the older one runs out, and virsh lists that one last (measured): the one it has is
+ * the one that lasts longer. Leases that never run out are listed as from 1970, with the newest last (measured).
+ */
 export function parseDhcpLeases(output: string): Map<string, string> {
-  const leases = new Map<string, string>();
+  const leases = new Map<string, { ip: string; until: string }>();
   for (const line of output.split('\n')) {
     const parts = line.trim().split(/\s+/);
-    const mac = parts.find((p) => MAC.test(p));
+    const mac = parts.find((p) => MAC.test(p))?.toLowerCase();
     const ip = parts.map((p) => p.match(IPV4)?.[1]).find(Boolean);
-    if (mac && ip) leases.set(mac.toLowerCase(), ip);
+    if (!mac || !ip) continue;
+    const until = line.match(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/)?.[0] ?? '';
+    if (until >= (leases.get(mac)?.until ?? '')) leases.set(mac, { ip, until });
   }
-  return leases;
+  return new Map([...leases].map(([mac, { ip }]) => [mac, ip]));
 }
 
 /** What a libvirt network's DHCP keeps for somebody (`<host mac= ip=>`): by MAC as a rule, or by a name or a client ID. */
